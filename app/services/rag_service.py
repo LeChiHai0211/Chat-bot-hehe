@@ -57,51 +57,55 @@ class RAGService:
         safe_team = re.sub(r"[^A-Za-z0-9._-]", "_", team_id.strip()) or "default"
         return self.faiss_dir / safe_team
 
+    def _rebuild_team_index_unlocked(self, team_id: str) -> int:
+        """Rebuild and persist the FAISS index for ``team_id`` (caller holds team lock)."""
+        items = self.db.get_active_indexable_items(team_id)
+        index_dir = self._team_index_dir(team_id)
+
+        if not items:
+            self._indexes.pop(team_id, None)
+            if index_dir.exists():
+                shutil.rmtree(index_dir, ignore_errors=True)
+            return 0
+
+        raw_docs: list[Document] = []
+        for item in items:
+            text = f"{item['title']}\n\n{item['content']}".strip()
+            if not text:
+                continue
+            raw_docs.append(
+                Document(
+                    page_content=text,
+                    metadata={
+                        "id": item["id"],
+                        "title": item["title"],
+                        "item_type": item["item_type"],
+                        "team_id": team_id,
+                    },
+                )
+            )
+
+        chunks = self._splitter.split_documents(raw_docs) if raw_docs else []
+        if not chunks:
+            self._indexes.pop(team_id, None)
+            if index_dir.exists():
+                shutil.rmtree(index_dir, ignore_errors=True)
+            return 0
+
+        vectorstore = FAISS.from_documents(
+            documents=chunks,
+            embedding=self._get_embeddings(),
+        )
+        index_dir.mkdir(parents=True, exist_ok=True)
+        vectorstore.save_local(str(index_dir))
+        self._indexes[team_id] = vectorstore
+        return len(chunks)
+
     def rebuild_team_index(self, team_id: str) -> int:
         """Rebuild and persist the FAISS index for ``team_id`` from active non-prompt items."""
         lock = self._get_team_lock(team_id)
         with lock:
-            items = self.db.get_active_indexable_items(team_id)
-            index_dir = self._team_index_dir(team_id)
-
-            if not items:
-                self._indexes.pop(team_id, None)
-                if index_dir.exists():
-                    shutil.rmtree(index_dir, ignore_errors=True)
-                return 0
-
-            raw_docs: list[Document] = []
-            for item in items:
-                text = f"{item['title']}\n\n{item['content']}".strip()
-                if not text:
-                    continue
-                raw_docs.append(
-                    Document(
-                        page_content=text,
-                        metadata={
-                            "id": item["id"],
-                            "title": item["title"],
-                            "item_type": item["item_type"],
-                            "team_id": team_id,
-                        },
-                    )
-                )
-
-            chunks = self._splitter.split_documents(raw_docs) if raw_docs else []
-            if not chunks:
-                self._indexes.pop(team_id, None)
-                if index_dir.exists():
-                    shutil.rmtree(index_dir, ignore_errors=True)
-                return 0
-
-            vectorstore = FAISS.from_documents(
-                documents=chunks,
-                embedding=self._get_embeddings(),
-            )
-            index_dir.mkdir(parents=True, exist_ok=True)
-            vectorstore.save_local(str(index_dir))
-            self._indexes[team_id] = vectorstore
-            return len(chunks)
+            return self._rebuild_team_index_unlocked(team_id)
 
     def search(self, team_id: str, query: str, k: int = 8) -> list[Document]:
         """Search a team's FAISS index and return top-k matching Documents."""
@@ -121,6 +125,11 @@ class RAGService:
                     )
                     self._indexes[team_id] = vectorstore
                 else:
-                    return []
+                    rebuilt = self._rebuild_team_index_unlocked(team_id)
+                    if rebuilt <= 0:
+                        return []
+                    vectorstore = self._indexes.get(team_id)
+                    if vectorstore is None:
+                        return []
 
             return vectorstore.similarity_search(query, k=k)

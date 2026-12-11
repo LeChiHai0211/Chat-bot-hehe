@@ -283,10 +283,42 @@ class ChatService:
                     if order_tool is not None:
                         tools.append(order_tool)
 
+                    prefetched_docs = self.rag_service.search(
+                        team_id,
+                        clean_question,
+                        k=self.settings.rag_top_k,
+                    )
+                    prefetched_context = ""
+                    if prefetched_docs:
+                        self._collect_sources(prefetched_docs, sources, seen_source_ids)
+                        prefetched_context = self._format_docs(
+                            prefetched_docs,
+                            self.settings.rag_max_context_chars,
+                        )
+
+                    if prefetched_context:
+                        agent_system_prompt = (
+                            f"{composed_prompt}\n\n"
+                            "# NGỮ CẢNH KHO KIẾN THỨC ĐƯỢC TRA CỨU SẴN\n"
+                            f"{prefetched_context}\n\n"
+                            "# LƯU Ý BẮT BUỘC KHI TRẢ LỜI\n"
+                            "- Thông tin liên quan từ kho kiến thức đã được tra cứu sẵn ở trên. "
+                            "Hãy trả lời trực tiếp và đầy đủ cho khách hàng ngay trong lượt này.\n"
+                            "- TUYỆT ĐỐI KHÔNG trả lời các câu chờ như 'Em xin phép tra cứu...' rồi dừng lại.\n"
+                            "- Chỉ gọi thêm `search_team_knowledge` nếu cần tìm thêm chi tiết chưa có trong ngữ cảnh trên."
+                        )
+                    else:
+                        agent_system_prompt = (
+                            f"{composed_prompt}\n\n"
+                            "# LƯU Ý BẮT BUỘC KHI TRẢ LỜI\n"
+                            "- Nếu cần tra cứu kho kiến thức, hãy gọi trực tiếp công cụ `search_team_knowledge`, "
+                            "KHÔNG nhắn câu chờ như 'Em xin phép tra cứu...' rồi dừng lại."
+                        )
+
                     agent = create_agent(
                         model=model,
                         tools=tools,
-                        system_prompt=composed_prompt,
+                        system_prompt=agent_system_prompt,
                     )
                     try:
                         result = agent.invoke(
