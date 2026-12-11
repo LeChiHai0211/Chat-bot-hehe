@@ -1,0 +1,10 @@
+.venv
+.git
+__pycache__
+*.pyc
+.env
+credentials.json
+storage
+faiss_index
+tests
+.pytest_cache

@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments & caches
+.venv
+.pytest_cache/
+
+# Secrets & local runtime data
+.env
+credentials.json
+storage/
+faiss_index/
+data
