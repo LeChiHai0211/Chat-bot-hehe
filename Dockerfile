@@ -10,7 +10,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 WORKDIR /app
 
 RUN useradd --create-home --shell /bin/bash appuser \
-    && mkdir -p /app/storage \
+    && mkdir -p /app/storage /app/data \
     && chown -R appuser:appuser /app
 
 USER appuser
@@ -23,7 +23,6 @@ RUN uv venv /app/.venv \
     && uv pip install --no-cache --python /app/.venv/bin/python --torch-backend=cpu -r pyproject.toml
 
 COPY --chown=appuser:appuser app ./app
-COPY --chown=appuser:appuser data ./data
 
 ENV PATH="/app/.venv/bin:$PATH" \
     HF_HOME="/app/storage/hf_cache" \
@@ -34,4 +33,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://localhost:8000/health || exit 1
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

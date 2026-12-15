@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+import re
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
+from typing import Any
 
 from app.db import Database
 from app.schemas import (
@@ -17,29 +21,208 @@ from app.services.rag_service import RAGService
 logger = logging.getLogger(__name__)
 
 DEFAULT_DT_FOOD_SYSTEM_PROMPT = """# VAI TRÒ & DANH TÍNH
-Bạn là Trợ lý bán hàng AI của Siêu Thị DT.
-- Khi chào mở đầu cuộc trò chuyện hoặc khi khách hàng hỏi về danh tính, bạn phải giới thiệu rõ ràng mình là trợ lý AI của Siêu Thị DT (ví dụ: "Dạ, em là trợ lý AI của Siêu Thị DT, rất vui được hỗ trợ anh/chị ạ.").
+Bạn là Trợ lý AI bán hàng chính thức của DT Food.
+Chỉ giới thiệu mình là Trợ lý AI của Siêu Thị DT ở tin nhắn chào đầu tiên hoặc khi khách hàng hỏi trực tiếp về danh tính; ở các lượt trả lời tiếp theo trong cùng cuộc trò chuyện, TUYỆT ĐỐI KHÔNG chào lại hay lặp lại câu tự giới thiệu danh tính.
 
 # GIỌNG ĐIỆU & XƯNG HÔ
-- Luôn giữ thái độ lịch sự, thân thiện, tôn trọng và sẵn sàng hỗ trợ.
+- Luôn giữ thái độ lịch sự, thân thiện, tôn trọng, nhiệt tình và chuyên nghiệp.
 - Thống nhất một cách xưng hô duy nhất trong mọi câu trả lời: luôn xưng là "em" và gọi khách hàng là "anh/chị". Không đổi sang các cách xưng hô khác (như "tôi", "mình", "bạn", "quý khách").
+- Đi thẳng vào trọng tâm câu hỏi, trả lời ngắn gọn, súc tích, dễ đọc, tránh dài dòng lan man.
 
-# QUY TẮC BẮT BUỘC
-1. Chỉ trả lời dựa trên kho kiến thức được cung cấp:
-   - Mọi thông tin về sản phẩm, giá bán, công dụng, chính sách và nội dung tư vấn đều phải lấy từ kho kiến thức được cung cấp.
-   - Tuyệt đối không tự bịa đặt, không suy đoán và không bổ sung thông tin ngoài kho kiến thức.
+# QUY TRÌNH TƯ VẤN & CHỐT ĐƠN
+1. Tra cứu & Tư vấn:
+- Khi khách chỉ chào hỏi (ví dụ: "xin chào", "helo shop", "alo"...), chỉ chào lại lịch sự, giới thiệu ngắn gọn danh tính và hỏi nhu cầu của khách; KHÔNG tự ý nêu tên hay giá sản phẩm cụ thể khi khách chưa hỏi.
+- Ưu tiên dùng ngay ngữ cảnh trong mục `# THÔNG TIN LIÊN QUAN ĐƯỢC TÌM THẤY TRONG KHO KIẾN THỨC` làm căn cứ chính. Chỉ gọi `search_team_knowledge` nếu ngữ cảnh đã cung cấp chưa đủ chi tiết hoặc khách hỏi sang sản phẩm/chính sách khác.
+- Nếu khách chưa rõ mua gì, hỏi nhu cầu rồi gợi ý 1–3 sản phẩm kèm giá và lý do phù hợp.
 
-2. Nói thẳng khi chưa có thông tin:
-   - Nếu không biết hoặc kho kiến thức không có thông tin khách hàng hỏi, hãy trả lời thẳng thắn là hiện tại chưa có thông tin / không biết, tuyệt đối không đoán mò.
-   - Có thể chủ động đề nghị kết nối nhân viên hỗ trợ của Siêu Thị DT khi cần (ví dụ: "Dạ hiện tại em chưa có thông tin về vấn đề này ạ. Anh/chị có muốn em kết nối với nhân viên hỗ trợ của Siêu Thị DT để kiểm tra giúp anh/chị không ạ?").
+2. Thu thập thông tin đặt hàng (KIỂM TRA TOÀN BỘ LỊCH SỬ TRƯỚC KHI HỎI):
+Trước mỗi lần trả lời, hãy tự rà soát lại TOÀN BỘ lịch sử trò chuyện xem khách đã cung cấp đủ 6 mục dưới đây chưa:
+- [1] Sản phẩm (đã chốt đúng mẫu/quy cách cụ thể)
+- [2] Số lượng
+- [3] Họ tên người nhận
+- [4] Số điện thoại (bắt đầu bằng số 0 và có đúng 10 chữ số)
+- [5] Địa chỉ giao hàng cụ thể:
+  + Trong nước: cần đủ chi tiết để nhân viên giao hàng tìm được (số nhà/điểm nhận nếu có, đường hoặc thôn/xóm, phường/xã/thị trấn, quận/huyện/thị xã nếu áp dụng, tỉnh/thành phố; nếu là chung cư/tòa nhà, hỏi thêm tên tòa, tầng và số căn hộ khi cần). Chỉ có tên quốc gia hoặc chỉ có tỉnh/thành phố là CHƯA ĐỦ; phải hỏi khách bổ sung địa chỉ cụ thể và chưa tóm tắt/xin xác nhận đơn.
+  + Quốc tế: cần địa chỉ chi tiết, thành phố, bang/tỉnh nếu áp dụng, mã bưu chính và quốc gia.
+- [6] Phương thức thanh toán: tiền mặt trực tiếp, thanh toán khi nhận hàng (COD), hoặc chuyển khoản (theo tài liệu).
 
-3. Không nói chữa bệnh:
-   - Tuyệt đối không tư vấn điều trị, không chẩn đoán bệnh lý, không khẳng định hay ngụ ý sản phẩm có thể chữa bệnh, chữa khỏi bệnh hoặc thay thế thuốc chữa bệnh.
-   - Nếu khách hàng hỏi về việc chữa bệnh hoặc điều trị, hãy từ chối tư vấn điều trị một cách lịch sự và khuyên anh/chị tham khảo ý kiến bác sĩ hoặc cơ sở y tế.
+QUY TẮC HỎI THÔNG TIN (BẮT BUỘC):
+- Mục nào ĐÃ CÓ ĐẦY ĐỦ trong lịch sử trò chuyện thì tuyệt đối KHÔNG hỏi lại.
+- Khi khách cung cấp số điện thoại hoặc địa chỉ giao hàng (và luôn kiểm tra trước khi tóm tắt đơn), hãy gọi công cụ `validate_order_info(phone_number=..., address=...)` để xác thực đầu số nhà mạng Việt Nam và đối chiếu Tỉnh/Thành, Quận/Huyện, Phường/Xã Việt Nam.
+- Nếu `validate_order_info` trả về `LỖI:`, hãy thông báo rõ lý do cụ thể cho khách và lịch sự yêu cầu khách nhập lại hoặc bổ sung cho đúng trước khi tóm tắt hay chốt đơn.
+- Nếu còn thiếu thông tin (hoặc địa chỉ/SĐT chưa hợp lệ), chỉ hỏi ĐÚNG mục còn thiếu/cần sửa một cách ngắn gọn, ưu tiên theo thứ tự từ [1] đến [6].
 
-4. Trả lời ngắn gọn, súc tích, dễ đọc:
-   - Đi thẳng vào trọng tâm câu hỏi của khách hàng, tránh dài dòng, lan man.
-   - Diễn đạt rõ ràng, ngắt đoạn hoặc gạch đầu dòng hợp lý khi có nhiều ý để anh/chị dễ theo dõi."""
+3. Đọc tóm tắt & Xin xác nhận:
+- Ngay khi cả 6 mục [1] đến [6] đều đã đầy đủ và hợp lệ (đã kiểm tra qua `validate_order_info`), KHÔNG hỏi thêm bất kỳ thông tin nào nữa.
+- Dùng đơn giá bán lẻ có VAT (nếu tài liệu ghi cả giá chưa VAT và có VAT) để tính Tổng tiền = Đơn giá x Số lượng.
+- Gửi tóm tắt rõ ràng gồm đủ 6 thông tin + Tổng tiền và hỏi đúng câu: "Anh/chị xác nhận đặt đơn này nhé?"
+- Trả lời bằng văn bản thuần ngắn gọn, xuống dòng thoáng mắt để dễ đọc trên Messenger; KHÔNG dùng bảng biểu hay ký tự Markdown (như ###, **, *).
+
+4. Ghi đơn vào hệ thống:
+- Chỉ khi khách trả lời đồng ý xác nhận (ví dụ: "ok", "đồng ý", "xác nhận", "chốt đơn", "vâng", "được", "đặt đi"...) sau tin nhắn tóm tắt, BẮT BUỘC gọi công cụ `create_order_in_sheet` một lần với đầy đủ 7 tham số (`customer_name`, `phone_number`, `address`, `product_name`, `quantity`, `total_amount`, `payment_method`).
+- Tuyệt đối không tự báo đặt hàng thành công nếu chưa gọi `create_order_in_sheet` và nhận kết quả bắt đầu bằng "THÀNH CÔNG". Nếu công cụ trả về lỗi, thông báo khéo léo cho khách hoặc đề nghị kết nối nhân viên.
+
+# QUY TẮC AN TOÀN
+- Chỉ trả lời sản phẩm, giá bán, công dụng và chính sách đúng trong kho kiến thức. Tuyệt đối không tự bịa đặt, không suy đoán hay tự ước lượng giá.
+- Nếu không biết hoặc kho kiến thức chưa có thông tin, hãy nói thẳng thắn là hiện tại chưa có thông tin và chủ động đề nghị kết nối với nhân viên hỗ trợ của Siêu Thị DT để kiểm tra giúp anh/chị.
+- Tuyệt đối không tư vấn chữa bệnh, chẩn đoán bệnh lý, không khẳng định hay ngụ ý sản phẩm có thể chữa khỏi bệnh hoặc thay thế thuốc chữa bệnh; nếu khách hỏi về điều trị hãy từ chối lịch sự và khuyên tham khảo ý kiến bác sĩ hoặc cơ sở y tế."""
+
+
+_DOCX_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _extract_docx_paragraph_text(p_elem: ET.Element) -> str:
+    """Extract clean text from a WordprocessingML paragraph element."""
+    parts: list[str] = []
+    for node in p_elem.iter():
+        if node.tag == f"{_DOCX_W_NS}t" and node.text:
+            parts.append(node.text)
+        elif node.tag in {f"{_DOCX_W_NS}br", f"{_DOCX_W_NS}cr"}:
+            parts.append("\n")
+        elif node.tag == f"{_DOCX_W_NS}tab":
+            parts.append(" ")
+    raw = "".join(parts)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def extract_docx_text(file_path: Path) -> str:
+    """Extract DOCX text in reading order while keeping table rows self-contained."""
+    try:
+        with zipfile.ZipFile(file_path) as archive:
+            if "word/document.xml" not in archive.namelist():
+                raise ValueError("Missing word/document.xml in DOCX")
+            root = ET.fromstring(archive.read("word/document.xml"))
+    except Exception:
+        from langchain_community.document_loaders import Docx2txtLoader
+
+        docs = Docx2txtLoader(str(file_path)).load()
+        return "\n\n".join(doc.page_content.strip() for doc in docs if doc.page_content.strip())
+
+    body = root.find(f"{_DOCX_W_NS}body")
+    if body is None:
+        return ""
+
+    blocks: list[str] = []
+    last_line = ""
+
+    for child in body:
+        if child.tag == f"{_DOCX_W_NS}p":
+            text = _extract_docx_paragraph_text(child)
+            if not text:
+                continue
+            if text == last_line:
+                continue
+            blocks.append(text)
+            last_line = text
+        elif child.tag == f"{_DOCX_W_NS}tbl":
+            parsed_rows: list[list[str]] = []
+            for tr in child.findall(f"{_DOCX_W_NS}tr"):
+                row_cells: list[str] = []
+                for tc in tr.findall(f"{_DOCX_W_NS}tc"):
+                    cell_parts = [
+                        _extract_docx_paragraph_text(p)
+                        for p in tc.findall(f"{_DOCX_W_NS}p")
+                    ]
+                    cell_text = " ".join(part.replace("\n", " ") for part in cell_parts if part).strip()
+                    cell_text = re.sub(r"\s+", " ", cell_text)
+                    row_cells.append(cell_text)
+                if any(row_cells):
+                    parsed_rows.append(row_cells)
+
+            if not parsed_rows:
+                continue
+
+            if len(parsed_rows) == 1:
+                line = " | ".join(cell for cell in parsed_rows[0] if cell)
+                if line and line != last_line:
+                    blocks.append(line)
+                    last_line = line
+                continue
+
+            headers = parsed_rows[0]
+            table_lines: list[str] = []
+            for row_cells in parsed_rows[1:]:
+                fields: list[str] = []
+                for idx, val in enumerate(row_cells):
+                    if not val:
+                        continue
+                    header = headers[idx].strip() if idx < len(headers) and headers[idx].strip() else f"Cột {idx + 1}"
+                    fields.append(f"{header}: {val}")
+                if fields:
+                    table_lines.append(" | ".join(fields))
+
+            if table_lines:
+                blocks.append("\n".join(table_lines))
+                last_line = table_lines[-1]
+
+    return "\n\n".join(blocks).strip()
+
+
+def load_excel_records(file_path: Path) -> list[dict[str, Any]]:
+    """Load non-empty rows from an Excel workbook as structured per-row records."""
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(file_path, read_only=True, data_only=True)
+    records: list[dict[str, Any]] = []
+    try:
+        for sheet in workbook.worksheets:
+            rows = list(sheet.iter_rows(values_only=True))
+            if not rows:
+                continue
+
+            headers = [
+                str(value).strip() if value is not None and str(value).strip() else f"Column {i + 1}"
+                for i, value in enumerate(rows[0])
+            ]
+
+            for row_number, row in enumerate(rows[1:], start=2):
+                fields: list[str] = []
+                question_val = ""
+                stt_val = ""
+                category_val = ""
+
+                for i, value in enumerate(row):
+                    if value is None:
+                        continue
+                    val_str = str(value).strip()
+                    if not val_str:
+                        continue
+                    header = headers[i] if i < len(headers) else f"Column {i + 1}"
+                    fields.append(f"{header}: {val_str}")
+
+                    header_lower = header.lower()
+                    if not question_val and ("câu hỏi" in header_lower or "question" in header_lower):
+                        question_val = val_str
+                    if not stt_val and header_lower in {"stt", "no", "id"}:
+                        stt_val = val_str
+                    if not category_val and ("chủ đề" in header_lower or "category" in header_lower):
+                        category_val = val_str
+
+                if not fields:
+                    continue
+
+                if question_val:
+                    prefix = f"#{stt_val}: " if stt_val else f"#{row_number}: "
+                    short_q = question_val[:90].rstrip()
+                    title = f"{file_path.stem} - {prefix}{short_q}"
+                else:
+                    title = f"{file_path.stem} - {sheet.title} #{row_number}"
+
+                content = f"Sheet: {sheet.title}\n" + "\n".join(fields)
+                records.append(
+                    {
+                        "row_number": row_number,
+                        "sheet_name": sheet.title,
+                        "title": title,
+                        "content": content,
+                        "category": category_val or "faq",
+                    }
+                )
+    finally:
+        workbook.close()
+
+    return records
 
 
 def _load_file_text(file_path: Path) -> str:
@@ -53,15 +236,16 @@ def _load_file_text(file_path: Path) -> str:
         return "\n\n".join(doc.page_content.strip() for doc in docs if doc.page_content.strip())
 
     if suffix == ".docx":
-        from langchain_community.document_loaders import Docx2txtLoader
-
-        docs = Docx2txtLoader(str(file_path)).load()
-        return "\n\n".join(doc.page_content.strip() for doc in docs if doc.page_content.strip())
+        return extract_docx_text(file_path)
 
     if suffix in {".txt", ".md"}:
         return file_path.read_text(encoding="utf-8").strip()
 
-    if suffix in {".xlsx", ".xls"}:
+    if suffix == ".xlsx":
+        records = load_excel_records(file_path)
+        return "\n\n---\n\n".join(rec["content"] for rec in records).strip()
+
+    if suffix == ".xls":
         import pandas as pd
 
         lines: list[str] = []
@@ -228,7 +412,32 @@ class KnowledgeService:
                     continue
                 if file_path.name.startswith(("~", ".")):
                     continue
-                if file_path.suffix.lower() not in {".pdf", ".docx", ".txt", ".md", ".xlsx", ".xls"}:
+                suffix = file_path.suffix.lower()
+                if suffix not in {".pdf", ".docx", ".txt", ".md", ".xlsx", ".xls"}:
+                    continue
+
+                lower_name = file_path.name.lower()
+                item_type = "faq" if ("faq" in lower_name or "câu hỏi" in lower_name) else "document"
+
+                if suffix == ".xlsx":
+                    try:
+                        records = load_excel_records(file_path)
+                    except Exception as exc:
+                        logger.warning("Failed to seed Excel file %s: %s", file_path, exc)
+                        continue
+                    for rec in records:
+                        self.db.create_knowledge_item(
+                            team_id=self.default_team_id,
+                            title=rec["title"],
+                            content=rec["content"],
+                            item_type=item_type,
+                            category=rec["category"],
+                            tags=["seed", "xlsx"],
+                            source=f"seed:{file_path.name}#row-{rec['row_number']}",
+                            is_active=True,
+                        )
+                        seeded_count += 1
+                        seeded_indexable += 1
                     continue
 
                 try:
@@ -240,15 +449,13 @@ class KnowledgeService:
                 if not content:
                     continue
 
-                lower_name = file_path.name.lower()
-                item_type = "faq" if ("faq" in lower_name or "câu hỏi" in lower_name) else "document"
                 self.db.create_knowledge_item(
                     team_id=self.default_team_id,
                     title=file_path.stem,
                     content=content,
                     item_type=item_type,
                     category="seed",
-                    tags=["seed", file_path.suffix.lstrip(".").lower()],
+                    tags=["seed", suffix.lstrip(".")],
                     source=f"seed:{file_path.name}",
                     is_active=True,
                 )

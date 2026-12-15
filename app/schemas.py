@@ -151,6 +151,7 @@ class ChatResponse(BaseModel):
     user_id: str
     conversation_id: str
     team_id: str
+    welcome_message: str | None = None
     answer: str
     sources: list[ChatSource] = Field(default_factory=list)
     created_at: str

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from typing import Any
 
 from fastapi import FastAPI
@@ -17,11 +18,47 @@ from app.services.knowledge_service import KnowledgeService
 from app.services.rag_service import RAGService
 
 
+logger = logging.getLogger(__name__)
+
+
 class _LazyChatService:
     """Delegates Messenger background chat calls to the lifespan-initialized ChatService."""
 
     def __init__(self, fastapi_app: FastAPI) -> None:
         self._app = fastapi_app
+
+    def get_conversation_lock(self, team_id: str, user_id: str, conversation_id: str) -> Any:
+        return self._app.state.chat_service.get_conversation_lock(
+            team_id=team_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+
+    def is_new_conversation(self, team_id: str, user_id: str, conversation_id: str) -> bool:
+        return self._app.state.chat_service.is_new_conversation(
+            team_id=team_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+
+    def is_pure_greeting(self, question: str) -> bool:
+        return self._app.state.chat_service.is_pure_greeting(question)
+
+    def record_direct_reply(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        question: str,
+        answer: str,
+    ) -> Any:
+        return self._app.state.chat_service.record_direct_reply(
+            team_id=team_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            question=question,
+            answer=answer,
+        )
 
     def chat(
         self,
@@ -29,12 +66,15 @@ class _LazyChatService:
         user_id: str,
         conversation_id: str,
         question: str,
+        *,
+        greeting_already_sent: bool = False,
     ) -> Any:
         return self._app.state.chat_service.chat(
             team_id=team_id,
             user_id=user_id,
             conversation_id=conversation_id,
             question=question,
+            greeting_already_sent=greeting_already_sent,
         )
 
 
@@ -64,6 +104,12 @@ def create_app(
         if resolved_settings.seed_on_startup:
             knowledge_service.seed_default_data()
 
+        if resolved_settings.warmup_on_startup:
+            try:
+                rag_service.warmup(team_id=resolved_settings.default_team_id)
+            except Exception as exc:
+                logger.warning("Startup RAG warm-up failed: %s", exc)
+
         chat_service = ChatService(
             db=db,
             knowledge_service=knowledge_service,
@@ -92,7 +138,7 @@ def create_app(
 
     fastapi_app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=resolved_settings.parse_cors_origins(),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
