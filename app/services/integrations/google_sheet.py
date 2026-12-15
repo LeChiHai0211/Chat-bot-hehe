@@ -82,3 +82,75 @@ def build_order_tool(settings: Settings) -> BaseTool | None:
             return f"LỖI HỆ THỐNG: Không thể ghi vào Sheet ({exc})."
 
     return create_order_in_sheet
+
+
+SUPPORT_SHEET_HEADERS = [
+    "Thời gian",
+    "Mã khách",
+    "Mã hội thoại",
+    "Kênh",
+    "Lý do",
+    "Nội dung & tóm tắt",
+    "Trạng thái",
+]
+
+
+def append_support_request_to_sheet(
+    settings: Settings,
+    *,
+    user_id: str,
+    conversation_id: str,
+    channel: str,
+    reason_label: str,
+    content_and_summary: str,
+    status: str = "Chờ xử lý",
+) -> tuple[bool, str]:
+    """Append a customer support escalation row to the configured Google Sheet tab."""
+    if not settings.enable_google_sheet:
+        return (False, "disabled")
+    if not settings.google_sheet_id or not settings.google_credentials_path:
+        return (False, "not_configured")
+
+    credentials_path = Path(settings.google_credentials_path)
+    if not credentials_path.exists():
+        logger.warning(
+            "Google Sheet support integration enabled, but credentials file was not found at %s",
+            credentials_path,
+        )
+        return (False, "credentials_not_found")
+
+    try:
+        import gspread
+
+        gc = gspread.service_account(filename=str(credentials_path))
+        sh = gc.open_by_key(settings.google_sheet_id)
+        sheet_name = (settings.google_support_sheet_name or "Cần hỗ trợ").strip() or "Cần hỗ trợ"
+
+        try:
+            worksheet = sh.worksheet(sheet_name)
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = sh.add_worksheet(
+                title=sheet_name,
+                rows=1000,
+                cols=len(SUPPORT_SHEET_HEADERS),
+            )
+            worksheet.append_row(SUPPORT_SHEET_HEADERS, value_input_option="RAW")
+        else:
+            if not worksheet.row_values(1):
+                worksheet.append_row(SUPPORT_SHEET_HEADERS, value_input_option="RAW")
+
+        now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        row_data = [
+            now_str,
+            user_id,
+            conversation_id,
+            channel,
+            reason_label,
+            content_and_summary,
+            status,
+        ]
+        worksheet.append_row(row_data, value_input_option="RAW")
+        return (True, "")
+    except Exception as exc:
+        logger.exception("Failed to append support request to Google Sheet")
+        return (False, str(exc))

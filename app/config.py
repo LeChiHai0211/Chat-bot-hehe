@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     enable_google_sheet: bool = False
     google_sheet_id: str = ""
     google_credentials_path: str = "credentials.json"
+    google_support_sheet_name: str = "Cần hỗ trợ"
+    escalation_cooldown_minutes: int = 30
 
     @field_validator("llm_provider")
     @classmethod

@@ -18,7 +18,16 @@ from langchain_openai import ChatOpenAI
 
 from app.config import Settings
 from app.db import Database, utc_now_iso
-from app.schemas import ChatResponse, ChatSource
+from app.schemas import ChatResponse, ChatSource, EscalationReason
+from app.services.escalation_service import (
+    DIRECT_HUMAN_HANDOFF_REPLY,
+    ESCALATION_SYSTEM_INSTRUCTION,
+    REASON_HUMAN_REQUEST,
+    EscalationService,
+    detect_direct_human_request,
+    ensure_escalation_notice,
+    parse_escalation_marker,
+)
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
 from app.services.rag_service import RAGService
@@ -117,6 +126,7 @@ class ChatService:
         self.rag_service = rag_service
         self.settings = settings
         self.llm = llm
+        self.escalation_service = EscalationService(db=db, settings=settings)
         self._locks_guard = threading.Lock()
         self._conv_locks: dict[tuple[str, str, str], threading.Lock] = defaultdict(threading.Lock)
 
@@ -329,6 +339,43 @@ class ChatService:
                 clean_conv_id,
                 limit=self.settings.chat_history_limit,
             )
+
+            if detect_direct_human_request(clean_question):
+                answer = DIRECT_HUMAN_HANDOFF_REPLY
+                escalation_reason = REASON_HUMAN_REQUEST
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
+                )
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_assistant = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=answer,
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=[],
+                    escalated=True,
+                    escalation_reason=escalation_reason,
+                    created_at=saved_assistant["created_at"],
+                )
+
             history_messages: list[HumanMessage | AIMessage] = []
             for row in recent_rows:
                 role = row.get("role")
@@ -346,6 +393,7 @@ class ChatService:
                 composed_prompt,
                 is_first_assistant_turn,
             )
+            composed_prompt = f"{composed_prompt}\n\n{ESCALATION_SYSTEM_INSTRUCTION}"
 
             try:
                 if self.settings.llm_use_tool_calling:
@@ -490,6 +538,21 @@ class ChatService:
             if answer and not is_first_assistant_turn:
                 answer = _strip_repeated_ai_intro(answer, clean_question)
 
+            escalation_reason: EscalationReason | None = None
+            if answer:
+                answer, escalation_reason = parse_escalation_marker(answer)
+
+            if escalation_reason is not None:
+                answer = ensure_escalation_notice(answer, escalation_reason)
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
+                )
+
             if not answer:
                 answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
 
@@ -514,5 +577,7 @@ class ChatService:
                 team_id=team_id,
                 answer=answer,
                 sources=sources,
+                escalated=escalation_reason is not None,
+                escalation_reason=escalation_reason,
                 created_at=saved_assistant["created_at"],
             )
