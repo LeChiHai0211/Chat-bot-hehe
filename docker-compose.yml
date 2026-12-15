@@ -3,12 +3,15 @@ services:
     build: .
     container_name: chatbot-api
     ports:
-      - "8000:8000"
+      - "${HOST_PORT:-8000}:8000"
     env_file:
       - ".env"
     volumes:
       - "chatbot_storage:/app/storage"
-      - "./credentials.json:/app/credentials.json:ro"
+      # Uncomment when ENABLE_GOOGLE_SHEET=true and credentials.json exists:
+      # - "./credentials.json:/app/credentials.json:ro"
+      # Uncomment to seed knowledge files from a local data/ directory:
+      # - "./data:/app/data:ro"
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health || exit 1"]

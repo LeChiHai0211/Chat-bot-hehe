@@ -374,3 +374,46 @@ def test_chat_agent_error_falls_back_to_direct_rag(
         assert hist.status_code == 200
         assert [m["role"] for m in hist.json()["messages"]] == ["user", "assistant"]
 
+
+def test_tool_calling_mode_prefetches_rag_when_model_skips_tool_call(
+    make_settings, fake_embeddings
+) -> None:
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from tests.conftest import FakeToolCallingChatModel
+
+    class NoToolCallChatModel(FakeToolCallingChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls.append(list(messages))
+            last_human = ""
+            for msg in reversed(messages):
+                if isinstance(msg, HumanMessage):
+                    last_human = str(msg.content)
+                    break
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(content=f"Direct answer for '{last_human}'")
+                    )
+                ]
+            )
+
+    llm = NoToolCallChatModel()
+    settings = make_settings(llm_use_tool_calling=True)
+    app = create_app(settings=settings, embeddings=fake_embeddings, llm=llm)
+
+    with TestClient(app) as c:
+        resp = c.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_prefetch",
+                "conversation_id": "c_prefetch",
+                "question": "Hạt điều giá bao nhiêu?",
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data["sources"]) >= 1
+        assert len(llm.calls) == 1
+        assert isinstance(llm.calls[0][0], SystemMessage)
+        assert "Hạt điều rang muối Bình Phước" in str(llm.calls[0][0].content)
+

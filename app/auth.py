@@ -4,10 +4,23 @@ from __future__ import annotations
 
 import hmac
 
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, Request, Security, status
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
+
+bearer_scheme = HTTPBearer(
+    scheme_name="BearerAuth",
+    description="Team API key via `Authorization: Bearer <api_key>`",
+    auto_error=False,
+)
+api_key_header_scheme = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ApiKeyAuth",
+    description="Team API key via `X-API-Key: <api_key>`",
+    auto_error=False,
+)
 
 
 class TeamContext(BaseModel):
@@ -51,7 +64,11 @@ def _lookup_team(token: str, api_keys: dict[str, str]) -> str | None:
     return matched_team
 
 
-def require_team_auth(request: Request) -> TeamContext:
+def require_team_auth(
+    request: Request,
+    _bearer: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+    _api_key: str | None = Security(api_key_header_scheme),
+) -> TeamContext:
     """Require a valid team API key via Authorization Bearer or X-API-Key."""
     token, header_present = _extract_token(request)
     if not header_present:
@@ -79,7 +96,11 @@ def require_team_auth(request: Request) -> TeamContext:
     return TeamContext(team_id=team_id)
 
 
-def optional_team_auth(request: Request) -> TeamContext:
+def optional_team_auth(
+    request: Request,
+    _bearer: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+    _api_key: str | None = Security(api_key_header_scheme),
+) -> TeamContext:
     """Validate API key if supplied; otherwise enforce require_auth_for_chat or use default team."""
     settings = _get_request_settings(request)
     token, header_present = _extract_token(request)

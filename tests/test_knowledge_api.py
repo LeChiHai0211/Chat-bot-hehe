@@ -222,3 +222,43 @@ def test_rag_sync_on_create_update_delete(client: TestClient) -> None:
     del_resp = client.delete(f"/v1/knowledge/{doc_id}", headers=TEAM_B_BEARER)
     assert del_resp.status_code == 200
     assert client.app.state.rag_service.search("team_b", "keyword_beta_two", k=5) == []
+
+
+def test_openapi_exposes_swagger_auth_schemes(client: TestClient) -> None:
+    resp = client.get("/openapi.json")
+    assert resp.status_code == 200
+    spec = resp.json()
+
+    schemes = spec["components"]["securitySchemes"]
+    assert schemes["BearerAuth"]["type"] == "http"
+    assert schemes["BearerAuth"]["scheme"] == "bearer"
+    assert schemes["ApiKeyAuth"]["type"] == "apiKey"
+    assert schemes["ApiKeyAuth"]["in"] == "header"
+    assert schemes["ApiKeyAuth"]["name"] == "X-API-Key"
+
+    post_security = spec["paths"]["/v1/knowledge"]["post"]["security"]
+    assert {"BearerAuth": []} in post_security
+    assert {"ApiKeyAuth": []} in post_security
+
+
+def test_rag_search_lazily_rebuilds_missing_faiss_index(client: TestClient) -> None:
+    db = client.app.state.db
+    rag = client.app.state.rag_service
+
+    team_id = "team_lazy_rebuild"
+    index_file = rag._team_index_dir(team_id) / "index.faiss"
+    assert not index_file.exists()
+
+    created = db.create_knowledge_item(
+        team_id=team_id,
+        title="Trà thảo mộc DT Food",
+        content="Trà hoa cúc mật ong hộp 20 túi lọc mã lazy_rebuild_token giá 95000đ.",
+        item_type="document",
+        is_active=True,
+    )
+
+    docs = rag.search(team_id, "lazy_rebuild_token giá bao nhiêu", k=3)
+    assert len(docs) == 1
+    assert docs[0].metadata["id"] == created["id"]
+    assert "lazy_rebuild_token" in docs[0].page_content
+    assert index_file.exists()

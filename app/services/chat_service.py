@@ -21,7 +21,8 @@ from app.db import Database, utc_now_iso
 from app.schemas import ChatResponse, ChatSource
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
-from app.services.rag_service import RAGService
+from app.services.rag_service import RAGService, strip_vietnamese_accents
+from app.services.validators import build_validation_tool
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,73 @@ def _extract_text(content: Any) -> str:
 class ChatService:
     """Orchestrates per-team chat turns, prompt composition, RAG search, and persistence."""
 
+    _FOLLOWUP_MARKERS = (
+        "loại đó",
+        "loại này",
+        "sản phẩm này",
+        "sản phẩm đó",
+        "hũ đó",
+        "hộp đó",
+        "cái đó",
+        "cái này",
+        "nó",
+        "giá bao nhiêu",
+        "bao nhiêu tiền",
+        "mấy tuổi",
+        "uống được không",
+        "ăn được không",
+        "dùng được không",
+        "khuyến mãi gì",
+        "thế còn",
+        "còn loại nào",
+        "còn không",
+        "mua mấy",
+        "tặng gì",
+        "thêm",
+        "nữa",
+    )
+    _ELLIPTICAL_INTERROGATIVES = {
+        "giá", "bao", "mấy", "sao", "đâu", "nào", "ship", "phí",
+        "gia", "may", "dau", "nao", "phi",
+    }
+    _GREETING_CORE_TOKENS = {
+        "hi", "hii", "hiii", "hello", "helo", "helloo", "halo", "alo",
+        "alooo", "chao", "hey", "yo", "morning", "afternoon", "evening",
+    }
+    _THANKS_FAREWELL_CORE_TOKENS = {
+        "cam", "thank", "thanks", "tks", "ty", "bye", "biet",
+    }
+    _SMALL_TALK_ALLOWED_TOKENS = (
+        _GREETING_CORE_TOKENS
+        | _THANKS_FAREWELL_CORE_TOKENS
+        | {
+            "xin", "shop", "ad", "admin", "em", "anh", "chi", "ban", "minh",
+            "oi", "a", "da", "nha", "nhe", "nhi", "voi", "ne", "hen", "cho",
+            "hoi", "tu", "van", "chut", "xiu", "on", "nhieu", "tam", "buoi",
+            "sang", "trua", "chieu", "toi", "good",
+        }
+    )
+    _GREETING_INTRO_ONLY_TOKENS = {
+        "da", "em", "chao", "xin", "anh", "chi", "ban", "la", "tro", "ly", "ai",
+        "cua", "sieu", "thi", "dt", "dtfood", "food", "rat", "vui", "duoc",
+        "ho", "tro", "a", "nhe", "nha", "oi", "cam", "on", "shop", "helo",
+        "hello", "hi", "alo", "long", "kinh",
+    }
+    _IDENTITY_QUERY_MARKERS = (
+        "la ai", "ban la", "em la", "ten gi", "danh tinh", "bot a",
+        "ai vay", "ai day", "robot",
+    )
+    _ORDER_CONFIRM_PHRASES = {
+        "ok", "ok em", "ok shop", "ok nhe", "ok nha", "ok a",
+        "dong y", "xac nhan", "xac nhan lai", "xac nhan don",
+        "chot", "chot don", "chot nhe", "chot di",
+        "dat di", "dat luon", "dat don",
+        "vang", "duoc", "dung roi", "chuan roi", "u", "uh", "yes", "confirm",
+    }
+    _ORDER_CONFIRM_PREFIXES = (
+        "xac nhan", "dong y", "chot don", "ok chot", "dat don", "dat luon",
+    )
+
     def __init__(
         self,
         db: Database,
@@ -66,11 +134,82 @@ class ChatService:
         self.settings = settings
         self.llm = llm
         self._locks_guard = threading.Lock()
-        self._conv_locks: dict[tuple[str, str, str], threading.Lock] = defaultdict(threading.Lock)
+        self._conv_locks: dict[tuple[str, str, str], threading.RLock] = defaultdict(threading.RLock)
+        self._model_lock = threading.Lock()
+        self._cached_model: Any = None
+        self._cached_model_key: tuple[Any, ...] | None = None
 
-    def _get_lock(self, team_id: str, user_id: str, conversation_id: str) -> threading.Lock:
+    def _get_lock(self, team_id: str, user_id: str, conversation_id: str) -> threading.RLock:
         with self._locks_guard:
             return self._conv_locks[(team_id, user_id, conversation_id)]
+
+    def get_conversation_lock(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+    ) -> threading.RLock:
+        """Return the re-entrant lock guarding a team-scoped conversation."""
+        clean_user_id = user_id.strip() or "anonymous"
+        clean_conv_id = conversation_id.strip()
+        return self._get_lock(team_id, clean_user_id, clean_conv_id)
+
+    def is_new_conversation(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+    ) -> bool:
+        """Return True when the conversation has no prior messages in SQLite."""
+        clean_user_id = user_id.strip() or "anonymous"
+        clean_conv_id = conversation_id.strip()
+        if not clean_conv_id:
+            return True
+        return not self.db.has_any_messages(team_id, clean_user_id, clean_conv_id)
+
+    @classmethod
+    def is_pure_greeting(cls, question: str) -> bool:
+        """Return True when the message is purely a greeting without a product query."""
+        return cls._classify_small_talk(question.strip()) == "greeting"
+
+    def record_direct_reply(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        question: str,
+        answer: str,
+    ) -> ChatResponse:
+        """Persist a direct user/assistant turn without invoking the LLM."""
+        clean_user_id = user_id.strip() or "anonymous"
+        clean_conv_id = conversation_id.strip() or str(uuid.uuid4())
+        clean_question = question.strip()
+        clean_answer = answer.strip()
+        lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
+        with lock:
+            self.db.append_message(
+                team_id=team_id,
+                user_id=clean_user_id,
+                conversation_id=clean_conv_id,
+                role="user",
+                content=clean_question,
+            )
+            saved_assistant = self.db.append_message(
+                team_id=team_id,
+                user_id=clean_user_id,
+                conversation_id=clean_conv_id,
+                role="assistant",
+                content=clean_answer,
+            )
+            return ChatResponse(
+                user_id=clean_user_id,
+                conversation_id=clean_conv_id,
+                team_id=team_id,
+                welcome_message=clean_answer,
+                answer=clean_answer,
+                sources=[],
+                created_at=saved_assistant["created_at"],
+            )
 
     def _resolve_model(self) -> Any:
         if self.llm is not None:
@@ -97,23 +236,35 @@ class ChatService:
             if not base_url:
                 return None
             api_key = self.settings.llm_api_key.strip() or "not-needed"
-            return ChatOpenAI(
-                model=model_name,
-                base_url=base_url,
-                api_key=api_key,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            cache_key = (provider, base_url, model_name, temperature, max_tokens, api_key)
+            with self._model_lock:
+                if self._cached_model is not None and self._cached_model_key == cache_key:
+                    return self._cached_model
+                self._cached_model = ChatOpenAI(
+                    model=model_name,
+                    base_url=base_url,
+                    api_key=api_key,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                self._cached_model_key = cache_key
+                return self._cached_model
 
         api_key = self.settings.groq_api_key.strip()
         if not api_key:
             return None
-        return ChatGroq(
-            model=model_name,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            api_key=api_key,
-        )
+        cache_key = (provider, "", model_name, temperature, max_tokens, api_key)
+        with self._model_lock:
+            if self._cached_model is not None and self._cached_model_key == cache_key:
+                return self._cached_model
+            self._cached_model = ChatGroq(
+                model=model_name,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                api_key=api_key,
+            )
+            self._cached_model_key = cache_key
+            return self._cached_model
 
     def _build_system_prompt(self, team_id: str) -> str:
         prompts = self.knowledge_service.get_active_prompts(team_id)
@@ -156,6 +307,199 @@ class ChatService:
             used += prefix_len + len(text)
         return separator.join(parts)
 
+    @classmethod
+    def _classify_small_talk(cls, clean_question: str) -> str | None:
+        """Classify pure greeting or thanks/farewell messages without product intent."""
+        if not clean_question or any(ch.isdigit() for ch in clean_question):
+            return None
+        ascii_lower = strip_vietnamese_accents(clean_question).lower()
+        tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
+        if not tokens or len(tokens) > 8:
+            return None
+        if not all(tok in cls._SMALL_TALK_ALLOWED_TOKENS for tok in tokens):
+            return None
+        if any(tok in cls._GREETING_CORE_TOKENS for tok in tokens):
+            return "greeting"
+        if any(tok in cls._THANKS_FAREWELL_CORE_TOKENS for tok in tokens):
+            return "thanks_farewell"
+        return None
+
+    @staticmethod
+    def _is_phone_only_message(clean_question: str) -> bool:
+        """Return True when the user message is only a phone number / numeric slot."""
+        return bool(re.fullmatch(r"[\d\s.\-+]{8,15}", clean_question))
+
+    @classmethod
+    def _is_identity_question(cls, question: str) -> bool:
+        """Return True when the user explicitly asks who the assistant is."""
+        ascii_lower = strip_vietnamese_accents(question).lower()
+        return any(marker in ascii_lower for marker in cls._IDENTITY_QUERY_MARKERS)
+
+    @classmethod
+    def _is_pure_greeting_or_intro_block(cls, text: str) -> bool:
+        """Return True when text contains only greeting/self-introduction phrases."""
+        ascii_lower = strip_vietnamese_accents(text).lower()
+        tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
+        return bool(tokens) and all(tok in cls._GREETING_INTRO_ONLY_TOKENS for tok in tokens)
+
+    @classmethod
+    def _strip_redundant_greeting_prefix(cls, text: str) -> str:
+        """Remove leading greeting/intro paragraphs when real content follows."""
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+        while len(paragraphs) >= 2 and cls._is_pure_greeting_or_intro_block(paragraphs[0]):
+            paragraphs.pop(0)
+        return "\n\n".join(paragraphs) if paragraphs else text.strip()
+
+    @classmethod
+    def _is_order_confirmation_message(cls, clean_question: str) -> bool:
+        """Return True when the customer message is a short order confirmation."""
+        ascii_lower = strip_vietnamese_accents(clean_question).lower()
+        tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
+        if not tokens or len(tokens) > 5:
+            return False
+        normalized = " ".join(tokens)
+        if normalized in cls._ORDER_CONFIRM_PHRASES:
+            return True
+        return normalized.startswith(cls._ORDER_CONFIRM_PREFIXES)
+
+    @classmethod
+    def _is_order_summary_message(cls, text: str) -> bool:
+        """Return True when an assistant message looks like an order summary awaiting confirmation."""
+        ascii_lower = strip_vietnamese_accents(text).lower()
+        if "xac nhan dat don" in ascii_lower or "tom tat don hang" in ascii_lower:
+            return True
+        return (
+            "so dien thoai" in ascii_lower
+            and "dia chi" in ascii_lower
+            and "tong tien" in ascii_lower
+        )
+
+    @classmethod
+    def _is_order_confirmation_turn(
+        cls,
+        clean_question: str,
+        history_messages: list[HumanMessage | AIMessage],
+    ) -> bool:
+        """Return True when user confirms immediately after an assistant order summary."""
+        if not cls._is_order_confirmation_message(clean_question):
+            return False
+        for msg in reversed(history_messages):
+            if isinstance(msg, AIMessage):
+                return cls._is_order_summary_message(_extract_text(msg.content))
+        return False
+
+    @staticmethod
+    def _is_missing_order_tool_reply(text: str) -> bool:
+        """Detect stale pre-setup replies claiming the system lacked an order tool."""
+        ascii_lower = strip_vietnamese_accents(text).lower()
+        return "chua co cong cu ghi don" in ascii_lower
+
+    @classmethod
+    def _build_retrieval_query(
+        cls,
+        clean_question: str,
+        history_messages: list[HumanMessage | AIMessage],
+    ) -> str:
+        """Enrich short or referential follow-up questions with recent conversation context."""
+        if not history_messages or not clean_question:
+            return clean_question
+        if cls._classify_small_talk(clean_question) is not None:
+            return clean_question
+        if cls._is_phone_only_message(clean_question):
+            return clean_question
+
+        lower_q = clean_question.lower()
+        tokens = re.findall(r"[^\W_]+", lower_q, flags=re.UNICODE)
+        has_marker = any(marker in lower_q for marker in cls._FOLLOWUP_MARKERS)
+        is_elliptical_question = len(tokens) <= 4 and (
+            "?" in clean_question
+            or any(tok in cls._ELLIPTICAL_INTERROGATIVES for tok in tokens)
+        )
+        if not (has_marker or is_elliptical_question):
+            return clean_question
+
+        last_human = ""
+        last_ai = ""
+        for msg in reversed(history_messages):
+            if not last_ai and isinstance(msg, AIMessage):
+                last_ai = _extract_text(msg.content)
+            elif not last_human and isinstance(msg, HumanMessage):
+                candidate_human = str(msg.content).strip()
+                if cls._classify_small_talk(candidate_human) is None:
+                    last_human = candidate_human
+            if last_human and last_ai:
+                break
+
+        snippet_parts: list[str] = []
+        if last_human:
+            snippet_parts.append(last_human[:90].strip())
+        if last_ai and len(" ".join(snippet_parts)) < 90:
+            remaining = 155 - len(" ".join(snippet_parts))
+            if remaining > 20:
+                snippet_parts.append(last_ai[:remaining].strip())
+
+        prior_snippet = " / ".join(part for part in snippet_parts if part)[:160].strip()
+        if not prior_snippet:
+            return clean_question
+        return f"{clean_question} | Ngữ cảnh trước: {prior_snippet}"
+
+    @staticmethod
+    def _prompt_with_knowledge(
+        composed_prompt: str,
+        docs: list[Any],
+        max_chars: int,
+    ) -> str:
+        """Add retrieved facts and grounding rules to the system prompt."""
+        context_text = ChatService._format_docs(docs, max_chars)
+        if not context_text:
+            return (
+                f"{composed_prompt}\n\n"
+                "# THÔNG TIN LIÊN QUAN ĐƯỢC TÌM THẤY TRONG KHO KIẾN THỨC\n"
+                "Không tìm thấy thông tin phù hợp trong kho kiến thức.\n\n"
+                "# CÁCH DÙNG THÔNG TIN TRA CỨU\n"
+                "- Nếu cần tra cứu thêm, hãy gọi trực tiếp công cụ `search_team_knowledge`, "
+                "TUYỆT ĐỐI KHÔNG nhắn câu chờ như 'Em xin phép tra cứu...' rồi dừng lại.\n"
+                "- Không tự bịa sản phẩm hay giá bán; nếu không có thông tin hãy báo chưa có thông tin "
+                "và đề nghị kết nối nhân viên."
+            )
+
+        corrections = sorted(
+            {
+                (str(original), str(corrected))
+                for doc in docs
+                for original, corrected in (doc.metadata or {}).get("query_corrections", [])
+            }
+        )
+        correction_guidance = ""
+        if corrections:
+            correction_text = ", ".join(
+                f"{original} → {corrected}" for original, corrected in corrections
+            )
+            correction_guidance = (
+                "\n\n# TỪ KHÓA CÓ THỂ BỊ GÕ SAI\n"
+                f"Kho kiến thức có thuật ngữ gần với cách khách nhập: {correction_text}.\n"
+                "Không khẳng định khách chắc chắn đã gõ sai. Hãy hỏi xác nhận ngắn gọn theo cách lịch sự, "
+                "đồng thời cho biết đã tìm thấy sản phẩm/thông tin phù hợp với cách viết gần nhất. "
+                "Không trả lời rằng danh mục không có thông tin khi kết quả tra cứu bên trên có sản phẩm phù hợp."
+            )
+
+        return (
+            f"{composed_prompt}\n\n"
+            "# THÔNG TIN LIÊN QUAN ĐƯỢC TÌM THẤY TRONG KHO KIẾN THỨC\n"
+            f"{context_text}\n\n"
+            "# CÁCH DÙNG THÔNG TIN TRA CỨU\n"
+            "- Ngữ cảnh trên đã được truy xuất sẵn cho lượt hỏi hiện tại; hãy dùng nó làm căn cứ chính để trả lời.\n"
+            "- TUYỆT ĐỐI KHÔNG trả lời các câu chờ như 'Em xin phép tra cứu...' rồi dừng lại; "
+            "hãy trả lời trực tiếp và đầy đủ ngay trong lượt này.\n"
+            "- Chỉ gọi `search_team_knowledge` nếu thông tin trên còn thiếu chi tiết cần thiết hoặc khách hỏi sang sản phẩm/chính sách khác.\n"
+            "- Nếu nội dung có thông tin phù hợp, hãy trả lời trực tiếp và nêu đúng tên sản phẩm, "
+            "độ tuổi hoặc chính sách được ghi trong đó. Không nói rằng hệ thống không có thông tin.\n"
+            "- Câu trả lời cũ của trợ lý trong lịch sử không phải nguồn dữ liệu và không được "
+            "dùng để phủ định thông tin tra cứu mới.\n"
+            "- Chỉ nói chưa có thông tin khi phần tra cứu thực sự không chứa câu trả lời."
+            f"{correction_guidance}"
+        )
+
     def _invoke_direct_rag(
         self,
         model: Any,
@@ -166,6 +510,8 @@ class ChatService:
         sources: list[ChatSource],
         seen_source_ids: set[str],
         *,
+        retrieved_docs: list[Any] | None = None,
+        retrieval_query: str | None = None,
         top_k: int | None = None,
         max_chars: int | None = None,
         max_tokens_override: int | None = None,
@@ -176,24 +522,21 @@ class ChatService:
             max_chars if max_chars is not None else self.settings.rag_max_context_chars
         )
 
-        docs = self.rag_service.search(
-            team_id,
-            clean_question,
-            k=resolved_k,
-        )
+        docs = retrieved_docs
+        if docs is None:
+            docs = self.rag_service.search(
+                team_id,
+                retrieval_query or clean_question,
+                k=resolved_k,
+                typo_query=clean_question,
+            )
         if docs:
             self._collect_sources(docs, sources, seen_source_ids)
-            context_text = (
-                self._format_docs(docs, resolved_max_chars)
-                or "Không tìm thấy thông tin phù hợp trong kho kiến thức."
-            )
-        else:
-            context_text = "Không tìm thấy thông tin phù hợp trong kho kiến thức."
 
-        direct_prompt = (
-            f"{composed_prompt}\n\n"
-            "# NGỮ CẢNH KHO KIẾN THỨC ĐƯỢC TRA CỨU\n"
-            f"{context_text}"
+        direct_prompt = self._prompt_with_knowledge(
+            composed_prompt,
+            docs,
+            resolved_max_chars,
         )
 
         invokable = model
@@ -219,6 +562,8 @@ class ChatService:
         user_id: str,
         conversation_id: str,
         question: str,
+        *,
+        greeting_already_sent: bool = False,
     ) -> ChatResponse:
         """Process a single user chat turn for a team and persist history."""
         clean_user_id = user_id.strip() or "anonymous"
@@ -227,6 +572,11 @@ class ChatService:
 
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
+            is_brand_new = not self.db.has_any_messages(
+                team_id,
+                clean_user_id,
+                clean_conv_id,
+            )
             model = self._resolve_model()
             if model is None:
                 missing_msg = (
@@ -248,12 +598,31 @@ class ChatService:
             sources: list[ChatSource] = []
             seen_source_ids: set[str] = set()
             composed_prompt = self._build_system_prompt(team_id)
+            if greeting_already_sent:
+                composed_prompt = (
+                    f"{composed_prompt}\n\n"
+                    "# ĐÃ GỬI LỜI CHÀO ĐẦU TIÊN\n"
+                    "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
+                    "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
+                )
+            elif not is_brand_new and not self._is_identity_question(clean_question):
+                composed_prompt = (
+                    f"{composed_prompt}\n\n"
+                    "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
+                    "Đã chào và giới thiệu danh tính với khách ở lượt trước. "
+                    "TUYỆT ĐỐI KHÔNG lặp lại câu chào (\"Dạ em chào anh/chị...\") hay tự giới thiệu danh tính "
+                    "(\"Em là Trợ lý AI của Siêu Thị DT...\") ở đầu câu trả lời; "
+                    "hãy đi thẳng vào trả lời câu hỏi hiện tại của khách."
+                )
+
+            order_tool = build_order_tool(self.settings)
 
             recent_rows = self.db.get_recent_messages(
                 team_id,
                 clean_user_id,
                 clean_conv_id,
                 limit=self.settings.chat_history_limit,
+                max_age_hours=self.settings.chat_history_ttl_hours,
             )
             history_messages: list[HumanMessage | AIMessage] = []
             for row in recent_rows:
@@ -262,14 +631,245 @@ class ChatService:
                 if role == "user":
                     history_messages.append(HumanMessage(content=content))
                 elif role == "assistant":
+                    last_msg = history_messages[-1] if history_messages else None
+                    if isinstance(last_msg, HumanMessage):
+                        prev_user_text = str(last_msg.content).strip()
+                        if order_tool is not None and self._is_missing_order_tool_reply(content):
+                            # Drop stale pre-setup replies once Google Sheets order tool is active.
+                            history_messages.pop()
+                            continue
+                        if (
+                            self._classify_small_talk(prev_user_text) is None
+                            and not self._is_identity_question(prev_user_text)
+                        ):
+                            if self._is_pure_greeting_or_intro_block(content):
+                                # Drop broken greeting-only turn so it cannot poison subsequent replies.
+                                history_messages.pop()
+                                continue
+                            content = self._strip_redundant_greeting_prefix(content)
                     history_messages.append(AIMessage(content=content))
+
+            small_talk_kind = self._classify_small_talk(clean_question)
+            is_phone_only = self._is_phone_only_message(clean_question)
+            is_order_confirm = (
+                order_tool is not None
+                and self._is_order_confirmation_turn(clean_question, history_messages)
+            )
+
+            if is_order_confirm and self.settings.llm_use_tool_calling:
+                try:
+                    confirm_system = (
+                        f"{composed_prompt}\n\n"
+                        "# LƯỢT XÁC NHẬN CHỐT ĐƠN\n"
+                        "Khách hàng vừa xác nhận đặt đơn hàng sau bảng tóm tắt trong lịch sử. "
+                        "BẮT BUỘC gọi ngay công cụ `create_order_in_sheet` một lần với đầy đủ 7 tham số "
+                        "(`customer_name`, `phone_number`, `address`, `product_name`, `quantity`, `total_amount`, `payment_method`) "
+                        "lấy chính xác từ bảng tóm tắt gần nhất."
+                    )
+                    forced_model = model.bind_tools([order_tool], tool_choice="required")
+                    tool_resp = forced_model.invoke(
+                        [
+                            SystemMessage(content=confirm_system),
+                            *history_messages,
+                            HumanMessage(content=clean_question),
+                        ]
+                    )
+                    tool_calls = getattr(tool_resp, "tool_calls", None) or []
+                    order_call = next(
+                        (tc for tc in tool_calls if tc.get("name") == "create_order_in_sheet"),
+                        None,
+                    )
+                    if order_call is not None:
+                        args = dict(order_call.get("args") or {})
+                        tool_output = str(order_tool.invoke(args))
+                        if tool_output.startswith("THÀNH CÔNG"):
+                            prod = str(args.get("product_name", "")).strip()
+                            qty = args.get("quantity", "")
+                            name = str(args.get("customer_name", "")).strip()
+                            phone = str(args.get("phone_number", "")).strip()
+                            addr = str(args.get("address", "")).strip()
+                            pay = str(args.get("payment_method", "")).strip() or "Theo thỏa thuận"
+                            total = str(args.get("total_amount", "")).strip()
+                            confirm_answer = (
+                                "Dạ em đã ghi nhận đơn hàng của anh/chị vào hệ thống thành công rồi ạ!\n\n"
+                                f"- Sản phẩm: {prod} (SL: {qty})\n"
+                                f"- Người nhận: {name} - {phone}\n"
+                                f"- Địa chỉ: {addr}\n"
+                                f"- Thanh toán: {pay}\n"
+                                f"- Tổng tiền: {total}\n\n"
+                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị. "
+                                "Em cảm ơn anh/chị đã tin tưởng ủng hộ shop ạ!"
+                            )
+                        elif tool_output.startswith("LỖI HỆ THỐNG"):
+                            logger.warning("Order sheet write system error: %s", tool_output)
+                            confirm_answer = (
+                                "Dạ hiện hệ thống lưu đơn tự động đang gặp sự cố kết nối tạm thời nên em chưa ghi được đơn ạ. "
+                                "Em xin phép chuyển thông tin sang nhân viên hỗ trợ của Siêu Thị DT liên hệ xác nhận giúp anh/chị ngay nhé!"
+                            )
+                        else:
+                            clean_err = re.sub(r"^LỖI:\s*", "", tool_output).strip()
+                            confirm_answer = f"Dạ để hoàn tất đơn hàng, anh/chị vui lòng kiểm tra giúp em: {clean_err}"
+
+                        self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="user",
+                            content=clean_question,
+                        )
+                        saved_assistant = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=confirm_answer,
+                        )
+                        return ChatResponse(
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            team_id=team_id,
+                            welcome_message=(
+                                self.settings.first_time_greeting_with_question_text
+                                if (is_brand_new and not greeting_already_sent)
+                                else None
+                            ),
+                            answer=confirm_answer,
+                            sources=sources,
+                            created_at=saved_assistant["created_at"],
+                        )
+                    logger.warning(
+                        "Forced order tool call returned no create_order_in_sheet call for team=%s conv=%s; falling back to agent",
+                        team_id,
+                        clean_conv_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Forced order tool call failed for team=%s conv=%s (%s); falling back to agent",
+                        team_id,
+                        clean_conv_id,
+                        exc,
+                    )
+
+            if small_talk_kind is not None:
+                try:
+                    if small_talk_kind == "greeting":
+                        small_talk_prompt = (
+                            f"{composed_prompt}\n\n"
+                            "# LƯỢT CHÀO HỎI\n"
+                            "Khách hàng chỉ đang chào hỏi và chưa hỏi sản phẩm cụ thể. "
+                            "Hãy chào lại lịch sự, giới thiệu ngắn gọn danh tính và hỏi anh/chị đang cần tư vấn gì. "
+                            "KHÔNG tự ý liệt kê tên hoặc giá một sản phẩm cụ thể khi khách chưa hỏi."
+                        )
+                        invoke_messages = [
+                            SystemMessage(content=small_talk_prompt),
+                            HumanMessage(content=clean_question),
+                        ]
+                    else:
+                        small_talk_prompt = (
+                            f"{composed_prompt}\n\n"
+                            "# LƯỢT CẢM ƠN / TẠM BIỆT\n"
+                            "Khách hàng đang cảm ơn hoặc chào tạm biệt. "
+                            "Hãy phản hồi ngắn gọn, lịch sự, thân thiện theo ngữ cảnh cuộc trò chuyện."
+                        )
+                        invoke_messages = [
+                            SystemMessage(content=small_talk_prompt),
+                            *history_messages,
+                            HumanMessage(content=clean_question),
+                        ]
+                    ai_message = model.invoke(invoke_messages)
+                    answer = _extract_text(getattr(ai_message, "content", ai_message))
+                except Exception:
+                    logger.exception(
+                        "Small-talk execution failed for team=%s user=%s conv=%s",
+                        team_id,
+                        clean_user_id,
+                        clean_conv_id,
+                    )
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        answer="Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!",
+                        sources=sources,
+                        created_at=utc_now_iso(),
+                    )
+
+                if not answer:
+                    answer = "Dạ em chào anh/chị ạ, anh/chị cần em tư vấn thông tin gì ạ?"
+
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_assistant = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=answer,
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=sources,
+                    created_at=saved_assistant["created_at"],
+                )
+
+            if is_phone_only or is_order_confirm:
+                retrieval_query = clean_question
+                retrieved_docs: list[Any] = []
+                grounded_prompt = (
+                    f"{composed_prompt}\n\n"
+                    "# LƯỢT XÁC NHẬN CHỐT ĐƠN\n"
+                    "Khách hàng vừa xác nhận đặt đơn hàng sau bảng tóm tắt. "
+                    "Nếu có công cụ `create_order_in_sheet`, BẮT BUỘC gọi ngay công cụ này với đủ 7 tham số."
+                    if is_order_confirm
+                    else composed_prompt
+                )
+                pre_retrieved_text = ""
+                normalized_initial_queries: set[str] = set()
+            else:
+                # Retrieve against the current question (enriched with recent context on follow-ups).
+                retrieval_query = self._build_retrieval_query(clean_question, history_messages)
+                retrieved_docs = self.rag_service.search(
+                    team_id,
+                    retrieval_query,
+                    k=self.settings.rag_top_k,
+                    typo_query=clean_question,
+                )
+                if retrieved_docs:
+                    self._collect_sources(retrieved_docs, sources, seen_source_ids)
+                grounded_prompt = self._prompt_with_knowledge(
+                    composed_prompt,
+                    retrieved_docs,
+                    self.settings.rag_max_context_chars,
+                )
+                pre_retrieved_text = self._format_docs(
+                    retrieved_docs,
+                    self.settings.rag_max_context_chars,
+                )
+                normalized_initial_queries = {
+                    clean_question.lower(),
+                    retrieval_query.lower(),
+                }
 
             try:
                 if self.settings.llm_use_tool_calling:
                     @tool
                     def search_team_knowledge(query: str) -> str:
                         """Tra cứu thông tin sản phẩm, giá bán, quy cách, FAQ và chính sách từ kho kiến thức của đội ngũ."""
-                        docs = self.rag_service.search(team_id, query, k=self.settings.rag_top_k)
+                        cleaned_tool_query = query.strip()
+                        if cleaned_tool_query.lower() in normalized_initial_queries:
+                            return (
+                                pre_retrieved_text
+                                or "Không tìm thấy thông tin phù hợp trong kho kiến thức."
+                            )
+                        docs = self.rag_service.search(team_id, cleaned_tool_query, k=self.settings.rag_top_k)
                         if not docs:
                             return "Không tìm thấy thông tin phù hợp trong kho kiến thức."
                         self._collect_sources(docs, sources, seen_source_ids)
@@ -278,15 +878,14 @@ class ChatService:
                             or "Không tìm thấy thông tin phù hợp trong kho kiến thức."
                         )
 
-                    tools: list[Any] = [search_team_knowledge]
-                    order_tool = build_order_tool(self.settings)
+                    tools: list[Any] = [search_team_knowledge, build_validation_tool()]
                     if order_tool is not None:
                         tools.append(order_tool)
 
                     agent = create_agent(
                         model=model,
                         tools=tools,
-                        system_prompt=composed_prompt,
+                        system_prompt=grounded_prompt,
                     )
                     try:
                         result = agent.invoke(
@@ -322,6 +921,7 @@ class ChatService:
                                 clean_question=clean_question,
                                 sources=sources,
                                 seen_source_ids=seen_source_ids,
+                                retrieved_docs=retrieved_docs,
                             )
                         elif is_payload_too_large or is_rate_limit:
                             logger.warning(
@@ -340,12 +940,22 @@ class ChatService:
                                 clean_question=clean_question,
                                 sources=sources,
                                 seen_source_ids=seen_source_ids,
+                                retrieval_query=retrieval_query,
                                 top_k=min(3, self.settings.rag_top_k),
                                 max_chars=min(2000, self.settings.rag_max_context_chars),
                                 max_tokens_override=450,
                             )
                         else:
                             raise
+                elif is_phone_only:
+                    ai_message = model.invoke(
+                        [
+                            SystemMessage(content=composed_prompt),
+                            *history_messages,
+                            HumanMessage(content=clean_question),
+                        ]
+                    )
+                    answer = _extract_text(getattr(ai_message, "content", ai_message))
                 else:
                     answer = self._invoke_direct_rag(
                         model=model,
@@ -355,6 +965,7 @@ class ChatService:
                         clean_question=clean_question,
                         sources=sources,
                         seen_source_ids=seen_source_ids,
+                        retrieved_docs=retrieved_docs,
                     )
             except Exception:
                 logger.exception(
@@ -371,6 +982,48 @@ class ChatService:
                     sources=sources,
                     created_at=utc_now_iso(),
                 )
+
+            if (
+                not is_phone_only
+                and not self._is_identity_question(clean_question)
+            ):
+                if self._is_pure_greeting_or_intro_block(answer):
+                    logger.warning(
+                        "Detected degenerate greeting-only reply for team=%s conv=%s; retrying with direct RAG",
+                        team_id,
+                        clean_conv_id,
+                    )
+                    corrective_prompt = (
+                        f"{composed_prompt}\n\n"
+                        "# SỬA LỖI TRẢ LỜI\n"
+                        "Không lặp lại câu chào hay tự giới thiệu. "
+                        "Hãy trả lời trực tiếp câu hỏi hiện tại của khách hàng dựa trên thông tin đã tra cứu ở trên."
+                    )
+                    try:
+                        retried = self._invoke_direct_rag(
+                            model=model,
+                            team_id=team_id,
+                            composed_prompt=corrective_prompt,
+                            history_messages=history_messages,
+                            clean_question=clean_question,
+                            sources=sources,
+                            seen_source_ids=seen_source_ids,
+                            retrieved_docs=retrieved_docs,
+                        )
+                        if retried and not self._is_pure_greeting_or_intro_block(retried):
+                            answer = retried
+                    except Exception:
+                        logger.exception(
+                            "Direct RAG retry failed after degenerate greeting reply for team=%s conv=%s",
+                            team_id,
+                            clean_conv_id,
+                        )
+
+                if (
+                    (greeting_already_sent or not is_brand_new)
+                    and not self._is_pure_greeting_or_intro_block(answer)
+                ):
+                    answer = self._strip_redundant_greeting_prefix(answer)
 
             if not answer:
                 answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
@@ -390,10 +1043,16 @@ class ChatService:
                 content=answer,
             )
 
+            welcome_message = (
+                self.settings.first_time_greeting_with_question_text
+                if (is_brand_new and not greeting_already_sent)
+                else None
+            )
             return ChatResponse(
                 user_id=clean_user_id,
                 conversation_id=clean_conv_id,
                 team_id=team_id,
+                welcome_message=welcome_message,
                 answer=answer,
                 sources=sources,
                 created_at=saved_assistant["created_at"],
