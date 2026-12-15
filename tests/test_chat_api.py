@@ -417,3 +417,126 @@ def test_tool_calling_mode_prefetches_rag_when_model_skips_tool_call(
         assert isinstance(llm.calls[0][0], SystemMessage)
         assert "Hạt điều rang muối Bình Phước" in str(llm.calls[0][0].content)
 
+
+@pytest.mark.parametrize("use_tool_calling", [False, True])
+def test_chat_self_intro_only_on_first_turn_or_identity_question(
+    make_settings, fake_embeddings, use_tool_calling: bool
+) -> None:
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from tests.conftest import FakeToolCallingChatModel
+
+    class AlwaysIntroChatModel(FakeToolCallingChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls.append(list(messages))
+            last_human = ""
+            for msg in reversed(messages):
+                if isinstance(msg, HumanMessage):
+                    last_human = str(msg.content)
+                    break
+            reply = (
+                "Dạ, em là trợ lý AI của Siêu Thị DT, rất vui được hỗ trợ anh/chị ạ. "
+                f"Thông tin cho '{last_human}' đã sẵn sàng."
+            )
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=reply))])
+
+    llm = AlwaysIntroChatModel()
+    settings = make_settings(llm_use_tool_calling=use_tool_calling)
+    app = create_app(settings=settings, embeddings=fake_embeddings, llm=llm)
+
+    with TestClient(app) as c:
+        # Turn 1 in conv-intro-1 -> keeps intro, system prompt says ĐẦU TIÊN
+        r1 = c.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_intro",
+                "conversation_id": "conv-intro-1",
+                "question": "Xin chào, hạt điều giá bao nhiêu?",
+            },
+        )
+        assert r1.status_code == 200
+        a1 = r1.json()["answer"]
+        assert "Dạ, em là trợ lý AI của Siêu Thị DT" in a1
+        assert "ĐẦU TIÊN" in str(llm.calls[0][0].content)
+
+        # Turn 2 in same conversation -> strips repeated intro, system prompt forbids repeating
+        calls_before_turn2 = len(llm.calls)
+        r2 = c.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_intro",
+                "conversation_id": "conv-intro-1",
+                "question": "Sản phẩm có giao hàng không?",
+            },
+        )
+        assert r2.status_code == 200
+        a2 = r2.json()["answer"]
+        assert "TUYỆT ĐỐI KHÔNG lặp lại" in str(llm.calls[calls_before_turn2][0].content)
+        assert "em là trợ lý AI của Siêu Thị DT" not in a2
+        assert a2 == "Thông tin cho 'Sản phẩm có giao hàng không?' đã sẵn sàng."
+
+        # Turn 3 in same conversation asking identity -> keeps intro
+        r3 = c.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_intro",
+                "conversation_id": "conv-intro-1",
+                "question": "Bạn là ai vậy?",
+            },
+        )
+        assert r3.status_code == 200
+        a3 = r3.json()["answer"]
+        assert "Dạ, em là trợ lý AI của Siêu Thị DT" in a3
+
+        # Turn 1 in a NEW conversation for same user -> keeps intro again
+        calls_before_new_conv = len(llm.calls)
+        r4 = c.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_intro",
+                "conversation_id": "conv-intro-2",
+                "question": "Chào shop",
+            },
+        )
+        assert r4.status_code == 200
+        a4 = r4.json()["answer"]
+        assert "ĐẦU TIÊN" in str(llm.calls[calls_before_new_conv][0].content)
+        assert "Dạ, em là trợ lý AI của Siêu Thị DT" in a4
+
+        # Saved history in conv-intro-1 reflects stripped turn-2 answer
+        hist = c.get("/v1/conversations/conv-intro-1?user_id=u_intro")
+        assert hist.status_code == 200
+        assistant_msgs = [m["content"] for m in hist.json()["messages"] if m["role"] == "assistant"]
+        assert assistant_msgs == [a1, a2, a3]
+
+
+def test_strip_repeated_ai_intro_edge_cases() -> None:
+    from app.services.chat_service import _strip_repeated_ai_intro
+
+    # Sentence form
+    assert (
+        _strip_repeated_ai_intro(
+            "Dạ, em là trợ lý AI của Siêu Thị DT, rất vui được hỗ trợ anh/chị ạ. Sản phẩm giá 185.000đ ạ.",
+            "Giá bao nhiêu?",
+        )
+        == "Sản phẩm giá 185.000đ ạ."
+    )
+
+    # Comma-clause form with multiple sentences (must preserve first clause!)
+    assert (
+        _strip_repeated_ai_intro(
+            "Dạ, em là trợ lý AI của Siêu Thị DT, hiện tại bên em chưa có thông tin. Anh/chị để lại SĐT nhé.",
+            "Có bán mật ong không?",
+        )
+        == "Hiện tại bên em chưa có thông tin. Anh/chị để lại SĐT nhé."
+    )
+
+    # Intro-only string must never be blanked out
+    assert (
+        _strip_repeated_ai_intro(
+            "Dạ, em là trợ lý AI của Siêu Thị DT ạ.",
+            "Xin chào",
+        )
+        == "Dạ, em là trợ lý AI của Siêu Thị DT ạ."
+    )
+
+

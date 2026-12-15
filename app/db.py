@@ -456,6 +456,28 @@ class Database:
             finally:
                 self._close_conn(conn)
 
+    def has_assistant_message(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+    ) -> bool:
+        """Return True if the assistant has already replied in this conversation."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM chat_messages
+                    WHERE team_id = ? AND user_id = ? AND conversation_id = ? AND role = 'assistant'
+                    LIMIT 1
+                    """,
+                    (team_id, user_id, conversation_id),
+                ).fetchone()
+                return row is not None
+            finally:
+                self._close_conn(conn)
+
     def clear_conversation(
         self,
         team_id: str,

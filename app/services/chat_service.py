@@ -49,6 +49,58 @@ def _extract_text(content: Any) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
+_IDENTITY_QUESTION_RE = re.compile(
+    r"(?:"
+    r"em\s+là\s+ai|"
+    r"bạn\s+là\s+ai|"
+    r"shop\s+là\s+ai|"
+    r"tên\s+gì|"
+    r"danh\s+tính|"
+    r"người\s+thật|"
+    r"(?:người|nhân\s+viên)\s+hay\s+(?:ai|bot|máy)|"
+    r"(?:ai|bot|máy)\s+hay\s+(?:người|nhân\s+viên)|"
+    r"là\s+(?:bot|chatbot|robot|máy|trợ\s+lý\s+(?:ai|ảo))|"
+    r"\b(?:chatbot|robot|trợ\s+lý\s+(?:ai|ảo))\b|"
+    r"^\s*(?:ai\s+(?:đấy|vậy|đó)|là\s+ai)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_LEADING_AI_INTRO_RE = re.compile(
+    r"^\s*"
+    r"(?:(?:dạ|vâng|(?:xin\s+)?chào(?:\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách))?)[,!.\s]*)*"
+    r"(?:em|mình|tôi)\s+là\s+trợ\s+lý(?:\s+bán\s+hàng)?\s+ai"
+    r"(?:\s+(?:bán\s+hàng\s+)?(?:chính\s+thức\s+)?của\s+(?:siêu\s+thị\s+dt|dt\s+food))?"
+    r"(?:\s*,?\s*(?:rất\s+vui\s+được\s+(?:hỗ\s+trợ|phục\s+vụ|đồng\s+hành\s+cùng)\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách)|sẵn\s+sàng\s+hỗ\s+trợ\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách)))?"
+    r"(?:\s+(?:nhé|ạ))*(?:\s+ạ)?"
+    r"\s*(?:[.!?\n]+|[,;:\-–—])\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_identity_question(question: str) -> bool:
+    """Return True when the customer is directly asking who the assistant is."""
+    if not question:
+        return False
+    return bool(
+        _IDENTITY_QUESTION_RE.search(question)
+        or re.search(r"\blà\s+AI\b", question)
+    )
+
+
+def _strip_repeated_ai_intro(answer: str, user_question: str) -> str:
+    """Remove a repeated leading AI self-introduction on follow-up turns."""
+    if not answer or _is_identity_question(user_question):
+        return answer
+    match = _LEADING_AI_INTRO_RE.match(answer)
+    if not match:
+        return answer
+    remainder = answer[match.end():].lstrip()
+    if not remainder:
+        return answer
+    return remainder[0].upper() + remainder[1:]
+
+
 class ChatService:
     """Orchestrates per-team chat turns, prompt composition, RAG search, and persistence."""
 
@@ -119,6 +171,28 @@ class ChatService:
         prompts = self.knowledge_service.get_active_prompts(team_id)
         joined = "\n\n".join(p.strip() for p in prompts if p and p.strip())
         return joined if joined else FALLBACK_SYSTEM_PROMPT
+
+    @staticmethod
+    def _append_turn_state_instruction(
+        composed_prompt: str,
+        is_first_assistant_turn: bool,
+    ) -> str:
+        """Append explicit first-turn vs follow-up self-introduction guidance."""
+        if is_first_assistant_turn:
+            turn_note = (
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Đây là câu trả lời ĐẦU TIÊN của bạn trong cuộc trò chuyện này. "
+                "Hãy tự giới thiệu ngắn gọn mình là trợ lý AI của Siêu Thị DT trước khi trả lời khách hàng."
+            )
+        else:
+            turn_note = (
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Bạn ĐÃ trả lời và tự giới thiệu ở lượt trước trong cùng cuộc trò chuyện này rồi.\n"
+                "- TUYỆT ĐỐI KHÔNG lặp lại lời chào hay câu tự giới thiệu bản thân "
+                "(như 'Dạ, em là trợ lý AI của Siêu Thị DT...') ở đầu câu trả lời; "
+                "hãy đi thẳng vào nội dung cần giải đáp (chỉ nhắc lại danh tính nếu khách hỏi trực tiếp bạn là ai)."
+            )
+        return f"{composed_prompt}\n\n{turn_note}"
 
     @staticmethod
     def _collect_sources(docs: list[Any], sources: list[ChatSource], seen_source_ids: set[str]) -> None:
@@ -264,6 +338,15 @@ class ChatService:
                 elif role == "assistant":
                     history_messages.append(AIMessage(content=content))
 
+            has_prior_assistant_reply = any(
+                row.get("role") == "assistant" for row in recent_rows
+            ) or self.db.has_assistant_message(team_id, clean_user_id, clean_conv_id)
+            is_first_assistant_turn = not has_prior_assistant_reply
+            composed_prompt = self._append_turn_state_instruction(
+                composed_prompt,
+                is_first_assistant_turn,
+            )
+
             try:
                 if self.settings.llm_use_tool_calling:
                     @tool
@@ -403,6 +486,9 @@ class ChatService:
                     sources=sources,
                     created_at=utc_now_iso(),
                 )
+
+            if answer and not is_first_assistant_turn:
+                answer = _strip_repeated_ai_intro(answer, clean_question)
 
             if not answer:
                 answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
