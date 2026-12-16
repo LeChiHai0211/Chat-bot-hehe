@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from app.db_migrations import run_migrations
+
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format."""
@@ -46,6 +48,7 @@ class Database:
                 conn = sqlite3.connect(":memory:", check_same_thread=False)
                 conn.row_factory = sqlite3.Row
                 conn.create_function("PY_LOWER", 1, _py_lower)
+                conn.execute("PRAGMA foreign_keys = ON;")
                 self._memory_conn = conn
             return self._memory_conn
 
@@ -53,6 +56,7 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.create_function("PY_LOWER", 1, _py_lower)
         conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     def _close_conn(self, conn: sqlite3.Connection) -> None:
@@ -100,6 +104,7 @@ class Database:
                     """
                 )
                 conn.commit()
+                run_migrations(conn, self.db_path)
             finally:
                 self._close_conn(conn)
 
