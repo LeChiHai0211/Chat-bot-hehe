@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -68,7 +69,17 @@ class Database:
             conn = self._connect()
             try:
                 if not self._is_memory:
-                    conn.execute("PRAGMA journal_mode = WAL;")
+                    for attempt in range(8):
+                        try:
+                            cur_mode = conn.execute("PRAGMA journal_mode;").fetchone()
+                            if cur_mode and str(cur_mode[0]).lower() == "wal":
+                                break
+                            conn.execute("PRAGMA journal_mode = WAL;")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if "locked" not in str(exc).lower() or attempt == 7:
+                                raise
+                            time.sleep(0.05 * (attempt + 1))
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.executescript(
                     """
@@ -649,14 +660,20 @@ class Database:
         team_id: str,
         conversation_id: str,
         tool_name: str,
+        lease_owner: str | None = None,
+        lease_seconds: float = 60.0,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Atomically claim a tool execution slot.
+        """Atomically claim a tool execution slot with unique owner token & lease expiry recovery.
 
-        Returns ``(True, None)`` if this caller won the claim (including retrying a prior
-        ``'failed'`` attempt), or ``(False, existing_row)`` when already ``'completed'``
-        or currently ``'running'``.
+        Returns ``(True, current_row)`` if this caller won the claim (including retrying
+        a prior ``'failed'`` attempt or recovering an expired ``'running'`` lease),
+        or ``(False, existing_row)`` when already ``'completed'`` or actively ``'running'``
+        under a valid lease.
         """
-        now = utc_now_iso()
+        owner_token = (lease_owner or "").strip() or uuid.uuid4().hex
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
         with self._lock:
             conn = self._connect()
             try:
@@ -665,14 +682,19 @@ class Database:
                     """
                     INSERT OR IGNORE INTO tool_executions (
                         idempotency_key, team_id, conversation_id, tool_name,
-                        status, result_json, error_text, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?)
+                        status, result_json, error_text, lease_owner, lease_expires_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)
                     """,
-                    (idempotency_key, team_id, conversation_id, tool_name, now, now),
+                    (idempotency_key, team_id, conversation_id, tool_name, owner_token, lease_exp, now, now),
                 )
                 if cur.rowcount == 1:
+                    new_row = conn.execute(
+                        "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
                     conn.commit()
-                    return True, None
+                    return True, dict(new_row) if new_row is not None else {"lease_owner": owner_token}
 
                 row = conn.execute(
                     "SELECT * FROM tool_executions WHERE idempotency_key = ?",
@@ -682,19 +704,72 @@ class Database:
                     conn.execute(
                         """
                         UPDATE tool_executions
-                        SET status = 'running', error_text = NULL, updated_at = ?
+                        SET status = 'running', error_text = NULL, lease_owner = ?, lease_expires_at = ?, updated_at = ?
                         WHERE idempotency_key = ? AND status = 'failed'
                         """,
-                        (now, idempotency_key),
+                        (owner_token, lease_exp, now, idempotency_key),
                     )
+                    updated_row = conn.execute(
+                        "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
                     conn.commit()
-                    return True, dict(row)
+                    return True, dict(updated_row) if updated_row is not None else {"lease_owner": owner_token}
+
+                if row is not None and row["status"] == "running":
+                    existing_exp = row["lease_expires_at"]
+                    if not existing_exp or str(existing_exp) <= now:
+                        reclaimed = conn.execute(
+                            """
+                            UPDATE tool_executions
+                            SET lease_owner = ?, lease_expires_at = ?, updated_at = ?
+                            WHERE idempotency_key = ? AND status = 'running'
+                              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                            """,
+                            (owner_token, lease_exp, now, idempotency_key, now),
+                        )
+                        if reclaimed.rowcount == 1:
+                            reclaimed_row = conn.execute(
+                                "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                                (idempotency_key,),
+                            ).fetchone()
+                            conn.commit()
+                            return True, dict(reclaimed_row) if reclaimed_row is not None else {"lease_owner": owner_token}
 
                 conn.commit()
                 return False, dict(row) if row is not None else None
             except Exception:
                 conn.rollback()
                 raise
+            finally:
+                self._close_conn(conn)
+
+    def heartbeat_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        lease_owner: str,
+        lease_seconds: float = 60.0,
+    ) -> bool:
+        """Extend lease expiry ONLY if the caller still owns the active 'running' lease."""
+        if not lease_owner:
+            return False
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET lease_expires_at = ?, updated_at = ?
+                    WHERE idempotency_key = ? AND status = 'running' AND lease_owner = ?
+                    """,
+                    (lease_exp, now, idempotency_key, lease_owner),
+                )
+                conn.commit()
+                return cur.rowcount == 1
             finally:
                 self._close_conn(conn)
 
@@ -705,21 +780,35 @@ class Database:
         status: str,
         result_json: str | None = None,
         error_text: str | None = None,
-    ) -> None:
-        """Persist final status/output for a claimed tool execution."""
+        lease_owner: str | None = None,
+    ) -> bool:
+        """Persist final status/output with owner fencing when lease_owner is provided."""
         now = utc_now_iso()
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute(
-                    """
-                    UPDATE tool_executions
-                    SET status = ?, result_json = ?, error_text = ?, updated_at = ?
-                    WHERE idempotency_key = ?
-                    """,
-                    (status, result_json, error_text, now, idempotency_key),
-                )
+                if lease_owner is not None:
+                    cur = conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = ?, result_json = ?, error_text = ?,
+                            lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'running' AND lease_owner = ?
+                        """,
+                        (status, result_json, error_text, now, idempotency_key, lease_owner),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = ?, result_json = ?, error_text = ?,
+                            lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'running'
+                        """,
+                        (status, result_json, error_text, now, idempotency_key),
+                    )
                 conn.commit()
+                return cur.rowcount == 1
             finally:
                 self._close_conn(conn)
 

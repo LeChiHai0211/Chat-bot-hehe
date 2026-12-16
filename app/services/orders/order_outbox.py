@@ -36,6 +36,7 @@ class OrderOutboxWorker:
         self.base_backoff_seconds = max(0.2, float(base_backoff_seconds))
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._process_lock = threading.Lock()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -177,12 +178,10 @@ class OrderOutboxWorker:
         statuses = {str(r["status"]) for r in rows}
         if statuses == {"delivered"}:
             sync_status = "synced"
-        elif "delivered" in statuses and ("pending" in statuses or "retry" in statuses or "processing" in statuses):
-            sync_status = "partial"
         elif statuses == {"dead_letter"}:
             sync_status = "failed"
-        elif "dead_letter" in statuses:
-            sync_status = "partial" if "delivered" in statuses else "failed"
+        elif "delivered" in statuses or "dead_letter" in statuses:
+            sync_status = "partial"
         else:
             sync_status = "pending"
 
@@ -245,6 +244,11 @@ class OrderOutboxWorker:
 
     def process_once(self, *, limit: int = 10) -> int:
         """Recover expired leases and process up to ``limit`` due outbox items."""
+        with self._process_lock:
+            return self._process_once_unlocked(limit=limit)
+
+    def _process_once_unlocked(self, *, limit: int = 10) -> int:
+        """Execute one pass of outbox processing (caller holds _process_lock)."""
         self.recover_expired_leases()
         processed = 0
         for _ in range(limit):
@@ -281,7 +285,17 @@ class OrderOutboxWorker:
                 )
                 continue
 
-            result = sink.send_order(payload, idempotency_key=idem_key)
+            try:
+                result = sink.send_order(payload, idempotency_key=idem_key)
+            except Exception as exc:
+                from app.services.integrations.google_sheet import _is_retryable_sink_error
+                from app.services.providers.order_sink import OrderDeliveryResult
+
+                result = OrderDeliveryResult(
+                    success=False,
+                    retryable=_is_retryable_sink_error(exc),
+                    error=str(exc),
+                )
             if result.success:
                 self._finalize_claimed(
                     outbox_id=outbox_id,

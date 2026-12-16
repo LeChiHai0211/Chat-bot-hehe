@@ -171,6 +171,28 @@ class ResponseGuardrail:
                     phrase = f"mua {m.group(1)} tang {m.group(2)}"
                     if phrase not in facts_ascii:
                         return ("PROMO_MISMATCH", f"Chương trình '{phrase}' không khớp CTKM đã xác minh.")
+
+        # Enforce deterministic gift & total-received math when PromotionCalculator produced a breakdown
+        bd = getattr(decision, "computed_breakdown", None)
+        if bd is not None:
+            for m_gift in re.finditer(
+                r"\b(?:duoc\s+)?tang(?:\s+them)?\s+(\d+)\s+(?:tho|hu|chen|loc|hop|goi|san pham)\b",
+                ascii_lower,
+            ):
+                if int(m_gift.group(1)) != int(bd.gift_quantity):
+                    return (
+                        "PROMO_MATH_MISMATCH",
+                        f"Số lượng tặng {m_gift.group(1)} khác kết quả tính toán ({bd.gift_quantity}).",
+                    )
+            for m_tot in re.finditer(
+                r"\b(?:tong\s*(?:cong|so luong)?(?:\s*thuc)?\s*(?:nhan(?:\s+duoc)?|giao)|=\s*)\s*(?:la\s*)?(\d+)\s+(?:tho|hu|chen|loc|hop|goi|san pham)\b",
+                ascii_lower,
+            ):
+                if int(m_tot.group(1)) != int(bd.total_delivered_quantity):
+                    return (
+                        "PROMO_MATH_MISMATCH",
+                        f"Tổng thực nhận {m_tot.group(1)} khác kết quả tính toán ({bd.total_delivered_quantity}).",
+                    )
         return None
 
     @classmethod

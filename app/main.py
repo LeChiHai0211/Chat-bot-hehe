@@ -160,12 +160,6 @@ def create_app(
             except Exception as exc:
                 logger.warning("Startup RAG warm-up failed: %s", exc)
 
-        if resolved_settings.warmup_on_startup:
-            try:
-                rag_service.warmup(team_id=resolved_settings.default_team_id)
-            except Exception as exc:
-                logger.warning("Startup RAG warm-up failed: %s", exc)
-
         order_sinks: dict[str, Any] = {}
         if resolved_settings.enable_google_sheet and resolved_settings.google_sheet_id:
             order_sinks["google_sheet"] = GoogleSheetOrderSink(
@@ -206,6 +200,15 @@ def create_app(
             rag_service=rag_service,
             semantic_cache=semantic_cache,
         )
+        if not knowledge_catalog.search_products(resolved_settings.default_team_id, limit=1) and (
+            resolved_settings.seed_on_startup
+            or resolved_settings.app_env.strip().lower() != "test"
+        ):
+            try:
+                if db.get_active_indexable_items(resolved_settings.default_team_id):
+                    knowledge_catalog.import_from_knowledge_items(resolved_settings.default_team_id)
+            except Exception as exc:
+                logger.warning("Startup knowledge catalog import failed: %s", exc)
         product_understanding = ProductUnderstandingService(db=db, catalog=knowledge_catalog)
         context_manager = ConversationContextManager(
             db=db, default_ttl_hours=resolved_settings.chat_history_ttl_hours

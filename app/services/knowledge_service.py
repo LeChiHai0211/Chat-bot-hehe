@@ -42,7 +42,7 @@ Trước mỗi lần trả lời, hãy tự rà soát lại TOÀN BỘ lịch s�
 - [3] Họ tên người nhận
 - [4] Số điện thoại (bắt đầu bằng số 0 và có đúng 10 chữ số)
 - [5] Địa chỉ giao hàng cụ thể:
-  + Trong nước: cần đủ chi tiết để nhân viên giao hàng tìm được (số nhà/điểm nhận nếu có, đường hoặc thôn/xóm, phường/xã/thị trấn, quận/huyện/thị xã nếu áp dụng, tỉnh/thành phố; nếu là chung cư/tòa nhà, hỏi thêm tên tòa, tầng và số căn hộ khi cần). Chỉ có tên quốc gia hoặc chỉ có tỉnh/thành phố là CHƯA ĐỦ; phải hỏi khách bổ sung địa chỉ cụ thể và chưa tóm tắt/xin xác nhận đơn.
+  + Trong nước: chấp nhận cả địa chỉ đô thị (số nhà, đường, phường/xã, quận/huyện, tỉnh/thành phố) LẪN địa chỉ nông thôn không có số nhà/không cần ghi quận (ví dụ: Thôn/Xóm/Ấp, Xã/Phường/Thị trấn, Tỉnh/Thành phố). Nếu `validate_order_info` trả về `HỢP LỆ:` thì CHẤP NHẬN NGAY, tuyệt đối không tự hỏi thêm số nhà hay quận/huyện nữa. Chỉ có tên quốc gia hoặc chỉ có tỉnh/thành phố là CHƯA ĐỦ; nếu khách báo không có số nhà hoặc thiếu xã/tỉnh thì hỏi phần địa lý còn thiếu hoặc điểm mốc gần nhà.
   + Quốc tế: cần địa chỉ chi tiết, thành phố, bang/tỉnh nếu áp dụng, mã bưu chính và quốc gia.
 - [6] Phương thức thanh toán: tiền mặt trực tiếp, thanh toán khi nhận hàng (COD), hoặc chuyển khoản (theo tài liệu).
 

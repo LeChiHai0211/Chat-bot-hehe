@@ -783,7 +783,7 @@ class KnowledgeCatalogService:
                         (v for k, v in fields.items() if k.lower().startswith("khuyến mãi")),
                         "",
                     )
-                    if promo_text and promo_text not in {"—", "-", "Không", "Không áp dụng"}:
+                    if promo_text and promo_text not in {"—", "-", "Không", "Không áp dụng"} and "mã bổ sung" not in promo_text.lower():
                         self.upsert_promotion(
                             team_id=team_id,
                             title=f"CTKM T12/2026 - {sku or prod_name}",

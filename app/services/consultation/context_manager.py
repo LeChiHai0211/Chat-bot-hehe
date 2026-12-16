@@ -43,12 +43,12 @@ class ConversationContextManager:
             return "handoff_intent"
         if any(k in ascii_lower for k in ("dat hang", "dat don", "chot don", "mua ")):
             return "order_intent"
-        if any(k in ascii_lower for k in ("gia", "bao nhieu", "nhieu tien", "menu")):
+        if any(k in ascii_lower for k in ("ship", "giao hang", "doi tra", "thanh toan", "bao quan")):
+            return "policy_inquiry"
+        if re.search(r"\bgia\b", ascii_lower) or any(k in ascii_lower for k in ("bao nhieu", "nhieu tien", "menu")):
             return "price_inquiry"
         if any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")):
             return "promotion_inquiry"
-        if any(k in ascii_lower for k in ("ship", "giao hang", "doi tra", "thanh toan", "bao quan")):
-            return "policy_inquiry"
         return "product_inquiry"
 
     def get_context(

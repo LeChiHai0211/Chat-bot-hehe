@@ -380,11 +380,46 @@ def _migration_004_handoff_requests(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_005_tool_execution_lease(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(tool_executions)").fetchall()
+    }
+    if "lease_owner" not in cols:
+        conn.execute("ALTER TABLE tool_executions ADD COLUMN lease_owner TEXT")
+    if "lease_expires_at" not in cols:
+        conn.execute("ALTER TABLE tool_executions ADD COLUMN lease_expires_at TEXT")
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_tool_exec_status_lease
+            ON tool_executions (status, lease_expires_at)
+        """
+    )
+
+
+def _migration_006_orders_draft_order_id(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(orders)").fetchall()
+    }
+    if "draft_order_id" not in cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN draft_order_id TEXT")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_team_draft
+            ON orders (team_id, draft_order_id)
+            WHERE draft_order_id IS NOT NULL AND draft_order_id != ''
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
     ("003", "conversation_contexts", _migration_003_conversation_contexts),
     ("004", "handoff_requests", _migration_004_handoff_requests),
+    ("005", "tool_execution_lease", _migration_005_tool_execution_lease),
+    ("006", "orders_draft_order_id", _migration_006_orders_draft_order_id),
 ]
 
 

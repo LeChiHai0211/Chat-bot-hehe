@@ -8,6 +8,13 @@ from typing import Any, Literal
 
 from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME, KnowledgeCatalogService
 from app.services.consultation.product_understanding import ProductCandidate, ProductUnderstandingResult
+from app.services.consultation.promotion_engine import (
+    OrderLineItem,
+    PriceBreakdown,
+    PriceCalculator,
+    PromotionRule,
+    extract_requested_quantity,
+)
 from app.services.consultation.response_guardrail import ResponseGuardrail
 from app.services.rag_service import strip_vietnamese_accents
 
@@ -29,6 +36,8 @@ class DecisionResult:
     source_refs: list[str] = field(default_factory=list)
     controlled_fallback_reply: str = ""
     never_conclude_not_sold: bool = False
+    proactive_promotions: list[dict[str, Any]] = field(default_factory=list)
+    computed_breakdown: PriceBreakdown | None = None
 
 
 class ResponseDecisionEngine:
@@ -70,6 +79,7 @@ class ResponseDecisionEngine:
             "wants_promo": any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")),
             "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")),
             "wants_policy": any(k in ascii_lower for k in ("doi tra", "hoan tra", "giao hang", "ship", "thanh toan", "bao hanh")),
+            "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
         }
 
     def decide(
@@ -81,6 +91,7 @@ class ResponseDecisionEngine:
         conv_ctx: dict[str, Any] | None = None,
         rag_docs: list[Any] | None = None,
         as_of_date: str | None = None,
+        requested_quantity: int | None = None,
     ) -> DecisionResult:
         needs = self._detect_query_needs(query)
         docs = rag_docs or []
@@ -127,15 +138,41 @@ class ResponseDecisionEngine:
             q = pu_res.clarification_question or (
                 f"Dạ quý khách cho {BRAND_DISPLAY_NAME} xin thêm tên sản phẩm hoặc quy cách cụ thể để em kiểm tra chính xác nhé ạ!"
             )
+            clarif_facts: list[str] = []
+            proactive_promos: list[dict[str, Any]] = []
+            if pu_res.entities.raw_fresh_ambiguous and pu_res.candidates:
+                names = ", ".join(c.name for c in pu_res.candidates[:3])
+                clarif_facts.append(
+                    f"Sản phẩm thành phẩm liên quan hiện có trong danh mục: {names}. "
+                    "Lưu ý: chưa có dữ liệu xác nhận bán nguyên liệu yến tươi thô tự chưng."
+                )
+                first_detail = self.catalog.get_product_detail(
+                    team_id, pu_res.candidates[0].product_id, as_of_date=as_of_date
+                )
+                for p in (first_detail or {}).get("prices", [])[:2]:
+                    clarif_facts.append(f"Giá {p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ")
+                proactive_promos = list((first_detail or {}).get("active_promotions", []))
+                if proactive_promos:
+                    pr = proactive_promos[0]
+                    clarif_facts.append(
+                        f"Khuyến mãi còn hiệu lực: {pr['title']} — {pr['conditions']} ({pr['valid_from']} đến {pr['valid_to']})"
+                    )
+                q = (
+                    f"Dạ {BRAND_DISPLAY_NAME} hiện có sản phẩm thành phẩm {names} ạ (chưa có dữ liệu xác nhận bán yến tươi thô tự chưng). "
+                    + (f"Hiện đang có ưu đãi {proactive_promos[0]['title']} ({proactive_promos[0]['conditions']}). " if proactive_promos else "")
+                    + q
+                )
             return DecisionResult(
                 decision="ASK_CLARIFICATION",
                 reason=f"product_understanding:{pu_res.status}",
                 confidence=pu_res.confidence,
                 matched_product=None,
+                verified_facts=clarif_facts,
                 missing_information=list(pu_res.unclear_attributes),
                 clarification_question=q,
                 source_refs=pu_res.sources or doc_sources,
                 controlled_fallback_reply=q,
+                proactive_promotions=proactive_promos,
             )
 
         # 3. Product not found in verified catalog
@@ -246,6 +283,70 @@ class ResponseDecisionEngine:
 
             if mp.verification_status == "pending_verification" and not missing:
                 missing.append("trạng thái xác minh đầy đủ của sản phẩm")
+            if needs["wants_inventory"]:
+                missing.append("tình trạng tồn kho thực tế")
+
+            # Avoid spamming the same promotion if already mentioned in recent summary
+            prev_summary = str((conv_ctx or {}).get("summary") or "").lower()
+            proactive_promos = [
+                pr for pr in active_promos
+                if str(pr.get("title", "")).lower() not in prev_summary
+            ]
+
+            # Resolve requested quantity (from current query or prior turn context) & compute deterministic totals
+            qty = requested_quantity or extract_requested_quantity(query)
+            if qty is None and conv_ctx:
+                for pq in conv_ctx.get("pending_questions", []) or []:
+                    if str(pq).startswith("qty:"):
+                        try:
+                            qty = int(str(pq).split(":", 1)[1])
+                        except ValueError:
+                            pass
+                        break
+
+            computed_bd: PriceBreakdown | None = None
+            retail_unit_price = 0
+            for p in prices:
+                if "retail" in str(p.get("price_type", "")).lower():
+                    retail_unit_price = int(p.get("amount_vnd", 0) or 0)
+                    break
+            if retail_unit_price <= 0 and len(prices) == 1:
+                retail_unit_price = int(prices[0].get("amount_vnd", 0) or 0)
+
+            promo_rules = [
+                r
+                for pr in active_promos
+                if (r := PromotionRule.from_catalog_row(pr, product_id=mp.product_id, product_name=mp.name)) is not None
+            ]
+            calc_fallback_reply = ""
+            if qty and qty > 0 and retail_unit_price > 0 and not missing:
+                computed_bd = PriceCalculator.calculate(
+                    items=[OrderLineItem(mp.product_id, mp.name, retail_unit_price, qty)],
+                    promotions=promo_rules or None,
+                    as_of_date=as_of_date,
+                )
+                facts.append(
+                    f"Tính toán xác minh cho số lượng {qty}: "
+                    f"Mua {computed_bd.purchased_quantity}, Tặng {computed_bd.gift_quantity}, "
+                    f"Tổng thực nhận {computed_bd.total_delivered_quantity}, "
+                    f"Đơn giá {computed_bd.unit_price_vnd:,}đ, Tổng thanh toán {computed_bd.total_payable_vnd:,}đ."
+                )
+                unit_label = mp.attributes.get("package_form") or mp.spec_unit or "sản phẩm"
+                if computed_bd.gift_quantity > 0:
+                    promo_desc = ", ".join(computed_bd.applied_promotion_names) or "CTKM hiện hành"
+                    calc_fallback_reply = (
+                        f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
+                        f"khi anh/chị mua {computed_bd.purchased_quantity} {unit_label} theo chương trình {promo_desc}, "
+                        f"anh/chị được tặng thêm {computed_bd.gift_quantity} {unit_label}, "
+                        f"tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
+                        f"(tổng tiền thanh toán cho {computed_bd.billable_quantity} {unit_label} mua là {computed_bd.total_payable_vnd:,}đ) ạ."
+                    )
+                else:
+                    calc_fallback_reply = (
+                        f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
+                        f"khi mua {computed_bd.purchased_quantity} {unit_label}, tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
+                        f"và tổng thanh toán là {computed_bd.total_payable_vnd:,}đ ạ."
+                    )
 
             if missing:
                 return DecisionResult(
@@ -256,6 +357,8 @@ class ResponseDecisionEngine:
                     verified_facts=facts,
                     missing_information=missing,
                     source_refs=sources,
+                    proactive_promotions=proactive_promos,
+                    computed_breakdown=computed_bd,
                     controlled_fallback_reply=(
                         f"Dạ sản phẩm {mp.name} có thông tin cơ bản trong danh mục của {BRAND_DISPLAY_NAME}, "
                         f"tuy nhiên hiện chưa có dữ liệu xác minh về {', '.join(missing)}. "
@@ -270,6 +373,9 @@ class ResponseDecisionEngine:
                 matched_product=mp,
                 verified_facts=facts,
                 source_refs=sources,
+                proactive_promotions=proactive_promos,
+                computed_breakdown=computed_bd,
+                controlled_fallback_reply=calc_fallback_reply,
             )
 
         # 5. General / Policy / FAQ query without a specific product

@@ -47,7 +47,11 @@ class OrderService:
         product_name: str,
         quantity: int,
         address: str,
+        draft_order_id: str | None = None,
     ) -> str:
+        clean_draft = (draft_order_id or "").strip()
+        if clean_draft:
+            return f"ord:{team_id.strip()}:draft:{clean_draft}"
         raw = "|".join(
             [
                 team_id.strip(),
@@ -85,9 +89,10 @@ class OrderService:
         quantity: int,
         total_amount: str,
         payment_method: str = "",
+        draft_order_id: str | None = None,
         destinations_override: list[str] | None = None,
     ) -> OrderCreateResult:
-        """Validate and atomically commit orders + order_outbox + close order_drafts."""
+        """Validate and atomically commit orders + order_outbox + close matching order_draft."""
         phone_res = validate_phone_number(phone_number)
         if not phone_res.is_valid:
             return OrderCreateResult(success=False, error=phone_res.error)
@@ -96,13 +101,19 @@ class OrderService:
         if not addr_res.is_valid:
             return OrderCreateResult(success=False, error=addr_res.error)
 
+        clean_qty = int(quantity)
+        if clean_qty <= 0 or clean_qty > 1000:
+            return OrderCreateResult(success=False, error="Số lượng đặt hàng không hợp lệ.")
+
         clean_name = customer_name.strip()
+        if not clean_name:
+            return OrderCreateResult(success=False, error="Tên khách hàng không được để trống.")
         clean_addr = address.strip()
         clean_prod = product_name.strip()
-        clean_qty = int(quantity)
         clean_total = str(total_amount).strip()
         clean_pay = payment_method.strip() or "Chưa xác định"
         norm_phone = phone_res.normalized
+        clean_draft_id = (draft_order_id or "").strip() or None
 
         idem_key = self.build_order_idempotency_key(
             team_id=team_id,
@@ -111,6 +122,7 @@ class OrderService:
             product_name=clean_prod,
             quantity=clean_qty,
             address=clean_addr,
+            draft_order_id=clean_draft_id,
         )
         destinations = (
             list(destinations_override)
@@ -143,9 +155,9 @@ class OrderService:
                     """
                     INSERT INTO orders (
                         order_id, team_id, user_id, conversation_id, idempotency_key,
-                        customer_name, phone_number, address, product_name, quantity,
+                        draft_order_id, customer_name, phone_number, address, product_name, quantity,
                         total_amount, payment_method, status, sync_status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -153,6 +165,7 @@ class OrderService:
                         user_id,
                         conversation_id,
                         idem_key,
+                        clean_draft_id,
                         clean_name,
                         norm_phone,
                         clean_addr,
@@ -196,14 +209,32 @@ class OrderService:
                     if cur.lastrowid is not None:
                         outbox_ids.append(int(cur.lastrowid))
 
-                conn.execute(
+                open_drafts = conn.execute(
                     """
-                    UPDATE order_drafts
-                    SET status = 'committed', updated_at = ?
+                    SELECT team_id, user_id, conversation_id, payload_json FROM order_drafts
                     WHERE team_id = ? AND user_id = ? AND conversation_id = ? AND status = 'open'
                     """,
-                    (now, team_id, user_id, conversation_id),
-                )
+                    (team_id, user_id, conversation_id),
+                ).fetchall()
+                for dr in open_drafts:
+                    should_close = True
+                    if clean_draft_id is not None:
+                        try:
+                            dp = json.loads(dr["payload_json"])
+                        except json.JSONDecodeError:
+                            dp = {}
+                        existing_did = str((dp or {}).get("draft_order_id", "") or "").strip()
+                        if existing_did and existing_did != clean_draft_id:
+                            should_close = False
+                    if should_close:
+                        conn.execute(
+                            """
+                            UPDATE order_drafts
+                            SET status = 'committed', updated_at = ?
+                            WHERE team_id = ? AND user_id = ? AND conversation_id = ? AND status = 'open'
+                            """,
+                            (now, team_id, user_id, conversation_id),
+                        )
 
                 conn.commit()
                 return OrderCreateResult(
