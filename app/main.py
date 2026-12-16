@@ -117,6 +117,12 @@ def create_app(
             except Exception as exc:
                 logger.warning("Startup RAG warm-up failed: %s", exc)
 
+        if resolved_settings.warmup_on_startup:
+            try:
+                rag_service.warmup(team_id=resolved_settings.default_team_id)
+            except Exception as exc:
+                logger.warning("Startup RAG warm-up failed: %s", exc)
+
         chat_service = ChatService(
             db=db,
             knowledge_service=knowledge_service,

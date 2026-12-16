@@ -186,6 +186,50 @@ class _BM25Corpus:
     ascii_bigrams: list[set[tuple[str, str]]]
 
 
+def strip_vietnamese_accents(text: str) -> str:
+    """Convert Vietnamese text to accent-stripped lowercase/preserved form."""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    normalized = unicodedata.normalize("NFD", replaced)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+
+
+class _E5PrefixEmbeddings(Embeddings):
+    """Adds E5 'passage: ' / 'query: ' prefixes when using multilingual-e5 models."""
+
+    def __init__(self, inner: Embeddings) -> None:
+        self._inner = inner
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        prefixed = [
+            text if text.startswith("passage: ") else f"passage: {text}"
+            for text in texts
+        ]
+        return self._inner.embed_documents(prefixed)
+
+    def embed_query(self, text: str) -> list[float]:
+        prefixed = text if text.startswith("query: ") else f"query: {text}"
+        return self._inner.embed_query(prefixed)
+
+
+@dataclass
+class _BM25Corpus:
+    """In-memory Okapi BM25 index for a team's chunks."""
+
+    docs: list[Document]
+    doc_tf: list[Counter[str]]
+    doc_ascii_tf: list[Counter[str]]
+    doc_lens: list[int]
+    doc_ascii_lens: list[int]
+    avgdl: float
+    avgdl_ascii: float
+    df: Counter[str]
+    df_ascii: Counter[str]
+    title_tokens: list[set[str]]
+    title_ascii_tokens: list[set[str]]
+    bigrams: list[set[tuple[str, str]]]
+    ascii_bigrams: list[set[tuple[str, str]]]
+
+
 class RAGService:
     """Manages per-team pure-Python cosine vector + BM25 indexes backed by SQLite knowledge items."""
 
