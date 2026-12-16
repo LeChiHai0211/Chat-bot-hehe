@@ -14,7 +14,7 @@ class EmbeddingCapabilities(ProviderCapabilities):
     """Capabilities & vector metadata contract for an embedding provider."""
 
     model_name: str = ""
-    dimension: int = 384
+    dimension: int | None = None
     normalize_embeddings: bool = True
     query_prefix: str = ""
     document_prefix: str = ""
@@ -48,15 +48,20 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         self,
         *,
         model_name: str,
-        dimension: int = 384,
+        dimension: int | None = None,
         normalize_embeddings: bool = True,
         embeddings: Any = None,
     ) -> None:
         is_e5 = "e5" in model_name.lower()
+        inferred_dim = dimension
+        if inferred_dim is None and embeddings is None and (
+            "minilm" in model_name.lower() or "e5-small" in model_name.lower()
+        ):
+            inferred_dim = 384
         self._caps = EmbeddingCapabilities(
             provider_name="huggingface",
             model_name=model_name,
-            dimension=dimension,
+            dimension=inferred_dim,
             normalize_embeddings=normalize_embeddings,
             query_prefix="query: " if is_e5 else "",
             document_prefix="passage: " if is_e5 else "",

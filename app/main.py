@@ -15,6 +15,7 @@ from app.routers import chat_router, health_router, knowledge_router
 from app.services.chat_service import ChatService
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
+from app.services.providers.embedding import HuggingFaceEmbeddingProvider
 from app.services.rag_service import RAGService
 
 
@@ -89,11 +90,21 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
         db = Database(resolved_settings.db_path)
+        embedding_provider = (
+            HuggingFaceEmbeddingProvider(
+                model_name=resolved_settings.embedding_model,
+            )
+            if embeddings is None and resolved_settings.embedding_provider == "huggingface"
+            else None
+        )
         rag_service = RAGService(
             db=db,
             faiss_dir=resolved_settings.faiss_dir,
             embedding_model=resolved_settings.embedding_model,
             embeddings=embeddings,
+            embedding_provider=embedding_provider,
+            rag_cache_enabled=resolved_settings.rag_cache_enabled,
+            rag_cache_ttl=resolved_settings.rag_cache_ttl,
         )
         knowledge_service = KnowledgeService(
             db=db,

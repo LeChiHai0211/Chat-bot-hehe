@@ -333,8 +333,10 @@ class KnowledgeService:
             source=payload.source,
             is_active=payload.is_active,
         )
-        if sync_index and payload.item_type != "prompt" and payload.is_active:
-            self.rag_service.rebuild_team_index(team_id)
+        if payload.item_type != "prompt":
+            self.db.bump_knowledge_version(team_id)
+            if sync_index and payload.is_active:
+                self.rag_service.rebuild_team_index(team_id)
         return KnowledgeResponse.model_validate(row)
 
     def update_item(
@@ -357,10 +359,10 @@ class KnowledgeService:
         if updated is None:
             return None
 
-        if sync_index and (
-            existing["item_type"] != "prompt" or updated["item_type"] != "prompt"
-        ):
-            self.rag_service.rebuild_team_index(team_id)
+        if existing["item_type"] != "prompt" or updated["item_type"] != "prompt":
+            self.db.bump_knowledge_version(team_id)
+            if sync_index:
+                self.rag_service.rebuild_team_index(team_id)
 
         return KnowledgeResponse.model_validate(updated)
 
@@ -377,8 +379,10 @@ class KnowledgeService:
             return False
 
         deleted = self.db.delete_knowledge_item(team_id, item_id)
-        if deleted and sync_index and existing["item_type"] != "prompt":
-            self.rag_service.rebuild_team_index(team_id)
+        if deleted and existing["item_type"] != "prompt":
+            self.db.bump_knowledge_version(team_id)
+            if sync_index:
+                self.rag_service.rebuild_team_index(team_id)
         return deleted
 
     def get_active_prompts(self, team_id: str) -> list[str]:

@@ -518,3 +518,78 @@ class Database:
                 return cur.rowcount
             finally:
                 self._close_conn(conn)
+
+    def get_team_state(self, team_id: str) -> dict[str, Any]:
+        """Return or initialize versioned state (knowledge_version, active_index_version) for a team."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 1, 0, ?)
+                    """,
+                    (team_id, now),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM team_state WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()
+                return {
+                    "team_id": row["team_id"],
+                    "knowledge_version": int(row["knowledge_version"]),
+                    "active_index_version": int(row["active_index_version"]),
+                    "updated_at": row["updated_at"],
+                }
+            finally:
+                self._close_conn(conn)
+
+    def bump_knowledge_version(self, team_id: str) -> int:
+        """Atomically increment knowledge_version for a team and return the new version."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 2, 0, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        knowledge_version = team_state.knowledge_version + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (team_id, now),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT knowledge_version FROM team_state WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()
+                return int(row["knowledge_version"]) if row is not None else 1
+            finally:
+                self._close_conn(conn)
+
+    def set_active_index_version(self, team_id: str, index_version: int) -> None:
+        """Persist the active FAISS index version for a team."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 1, ?, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        active_index_version = excluded.active_index_version,
+                        updated_at = excluded.updated_at
+                    """,
+                    (team_id, int(index_version), now),
+                )
+                conn.commit()
+            finally:
+                self._close_conn(conn)
