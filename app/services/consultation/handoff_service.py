@@ -119,13 +119,18 @@ class HandoffService:
         confirmed_info: list[str] | None = None,
         open_questions: list[str] | None = None,
         idempotency_key: str | None = None,
+        event_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Create a deduplicated pending_agent handoff request with 6-part summary."""
+        """Create a deduplicated pending_agent handoff request with per-mid batch idempotency."""
         clean_need = _mask_pii(customer_need) or "Cần nhân viên hỗ trợ"
         clean_reason = _mask_pii(reason) or "Chuyển nhân viên"
         prods = list(related_products or [])
         conf = [_mask_pii(str(x)) for x in (confirmed_info or []) if str(x).strip()]
         opens = [_mask_pii(str(x)) for x in (open_questions or []) if str(x).strip()]
+
+        clean_event_ids = [str(eid).strip() for eid in (event_ids or []) if str(eid).strip()]
+        if not clean_event_ids and idempotency_key and idempotency_key.strip():
+            clean_event_ids = [idempotency_key.strip()]
 
         summary = self.build_handoff_summary(
             team_id=team_id,
@@ -137,14 +142,44 @@ class HandoffService:
             open_questions=opens,
             reason=clean_reason,
         )
-        idem = self._build_idempotency_key(team_id, idempotency_key)
         now = utc_now_iso()
 
         with self.db._lock:
             conn = self.db._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                if idempotency_key and idempotency_key.strip():
+
+                unseen_event_ids: list[str] = []
+                first_existing_handoff_id: str | None = None
+
+                for eid in clean_event_ids:
+                    mid_key = f"ho_mid:{team_id.strip()}:{eid}"
+                    seen_row = conn.execute(
+                        "SELECT result_json FROM tool_executions WHERE idempotency_key = ? AND status = 'completed'",
+                        (mid_key,),
+                    ).fetchone()
+                    if seen_row is not None and seen_row["result_json"]:
+                        if first_existing_handoff_id is None:
+                            first_existing_handoff_id = str(seen_row["result_json"])
+                    else:
+                        unseen_event_ids.append(eid)
+
+                # If all event_ids in this batch were already processed -> return existing handoff (no duplicate!)
+                if clean_event_ids and not unseen_event_ids and first_existing_handoff_id:
+                    existing = conn.execute(
+                        "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
+                        (team_id, first_existing_handoff_id),
+                    ).fetchone()
+                    if existing is not None:
+                        conn.commit()
+                        out = self._row_to_dict(existing)
+                        out["duplicate"] = True
+                        return out
+
+                idem_source = "|".join(unseen_event_ids) if unseen_event_ids else idempotency_key
+                idem = self._build_idempotency_key(team_id, idem_source)
+
+                if idem_source and idem_source.strip():
                     existing = conn.execute(
                         """
                         SELECT * FROM handoff_requests
@@ -186,6 +221,19 @@ class HandoffService:
                         now,
                     ),
                 )
+
+                for eid in unseen_event_ids:
+                    mid_key = f"ho_mid:{team_id.strip()}:{eid}"
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO tool_executions (
+                            idempotency_key, team_id, conversation_id, tool_name,
+                            status, result_json, error_text, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'handoff_mid', 'completed', ?, NULL, ?, ?)
+                        """,
+                        (mid_key, team_id, conversation_id, handoff_id, now, now),
+                    )
+
                 row = conn.execute(
                     "SELECT * FROM handoff_requests WHERE id = ? AND team_id = ?",
                     (handoff_id, team_id),

@@ -1058,6 +1058,7 @@ class ChatService:
         *,
         greeting_already_sent: bool = False,
         event_id: str | None = None,
+        event_ids: list[str] | None = None,
     ) -> ChatResponse:
         """Process a single user chat turn for a team and persist history."""
         clean_user_id = user_id.strip() or "anonymous"
@@ -1539,6 +1540,7 @@ class ChatService:
                             confirmed_info=decision_res.verified_facts,
                             open_questions=decision_res.missing_information,
                             idempotency_key=event_id,
+                            event_ids=event_ids,
                         )
                         handoff_answer = (
                             f"{decision_res.controlled_fallback_reply} "

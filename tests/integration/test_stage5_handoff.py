@@ -178,3 +178,85 @@ def test_handoff_chat_integration_complaints_db_failure_and_replay(
         ins1, _ = store.enqueue(team_id="dtfood", sender_id="fb_h1", mid="mid_ho_1", meta_timestamp=100, payload={"text": "Cho tôi gặp nhân viên"})
         ins2, _ = store.enqueue(team_id="dtfood", sender_id="fb_h1", mid="mid_ho_1", meta_timestamp=100, payload={"text": "Cho tôi gặp nhân viên"})
         assert ins1 is True and ins2 is False
+
+
+def test_messenger_batch_handoff_idempotency_across_splits_and_intersections(
+    make_settings, fake_embeddings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.queue import MessengerDispatcher, MessengerQueueWorker
+
+    llm = FakeToolCallingChatModel()
+    app = create_app(
+        settings=make_settings(enable_messenger=True, page_access_token="tok"),
+        embeddings=fake_embeddings,
+        llm=llm,
+    )
+    with TestClient(app) as c:
+        hs: HandoffService = c.app.state.handoff_service
+
+        # 1. Batch [mid_A, mid_B] creates 1 handoff H1
+        h1 = hs.create_handoff(
+            team_id="dtfood", user_id="u_b", conversation_id="fb:u_b",
+            customer_need="Cần nhân viên hỗ trợ", reason="Yêu cầu nhân viên",
+            event_ids=["mid_A", "mid_B"],
+        )
+        assert h1["duplicate"] is False
+
+        # Replay intact [mid_A, mid_B] -> duplicate
+        h1_intact = hs.create_handoff(
+            team_id="dtfood", user_id="u_b", conversation_id="fb:u_b",
+            customer_need="Cần nhân viên hỗ trợ", reason="Yêu cầu nhân viên",
+            event_ids=["mid_A", "mid_B"],
+        )
+        assert h1_intact["id"] == h1["id"] and h1_intact["duplicate"] is True
+
+        # 2 & 3. Split into [mid_A] and [mid_B] after [mid_A, mid_B] -> both deduplicated!
+        h1_a = hs.create_handoff(
+            team_id="dtfood", user_id="u_b", conversation_id="fb:u_b",
+            customer_need="Cần nhân viên hỗ trợ", reason="Yêu cầu nhân viên",
+            event_ids=["mid_A"],
+        )
+        h1_b = hs.create_handoff(
+            team_id="dtfood", user_id="u_b", conversation_id="fb:u_b",
+            customer_need="Cần nhân viên hỗ trợ", reason="Yêu cầu nhân viên",
+            event_ids=["mid_B"],
+        )
+        assert h1_a["id"] == h1["id"] and h1_a["duplicate"] is True
+        assert h1_b["id"] == h1["id"] and h1_b["duplicate"] is True
+
+        # 4. Intersecting batch [mid_A, mid_C] -> mid_A skipped, only mid_C creates H2
+        h2 = hs.create_handoff(
+            team_id="dtfood", user_id="u_b", conversation_id="fb:u_b",
+            customer_need="Cần nhân viên hỗ trợ", reason="Yêu cầu nhân viên",
+            event_ids=["mid_A", "mid_C"],
+        )
+        assert h2["id"] != h1["id"] and h2["duplicate"] is False
+
+        # 5. Different event_ids with identical wording -> 2 independent handoffs
+        h3 = hs.create_handoff(
+            team_id="dtfood", user_id="u_b", conversation_id="fb:u_b",
+            customer_need="Cần nhân viên hỗ trợ", reason="Yêu cầu nhân viên",
+            event_ids=["mid_D"],
+        )
+        assert h3["id"] not in {h1["id"], h2["id"]} and h3["duplicate"] is False
+
+        # 6. End-to-end MessengerDispatcher batch preserves all messages in [mid_X, mid_Y]
+        sent: list[str] = []
+
+        class _Resp:
+            status_code = 200
+            text = "ok"
+
+        monkeypatch.setattr(
+            "app.services.integrations.messenger.requests.post",
+            lambda url, params=None, json=None, headers=None, timeout=15: sent.append(json["message"]["text"]) or _Resp(),
+        )
+        store: MessengerQueueStore = c.app.state.messenger_queue_store
+        store.enqueue(team_id="dtfood", sender_id="fb_batch_1", mid="mid_X", meta_timestamp=100, payload={"text": "Đơn hàng của tôi bị lỗi"})
+        store.enqueue(team_id="dtfood", sender_id="fb_batch_1", mid="mid_Y", meta_timestamp=200, payload={"text": "Cho tôi gặp nhân viên"})
+        worker = MessengerQueueWorker(store, MessengerDispatcher(c.app.state.settings, c.app.state.chat_service))
+        assert worker.process_once(ignore_debounce=True) == 1
+        fb_hoffs = hs.get_customer_handoffs("dtfood", "fb_batch_1")
+        assert len(fb_hoffs) == 1
+        assert "Đơn hàng của tôi bị lỗi" in fb_hoffs[0]["customer_need"]
+        assert "Cho tôi gặp nhân viên" in fb_hoffs[0]["customer_need"]

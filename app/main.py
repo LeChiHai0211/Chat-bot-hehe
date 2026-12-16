@@ -89,6 +89,7 @@ class _LazyChatService:
         *,
         greeting_already_sent: bool = False,
         event_id: str | None = None,
+        event_ids: list[str] | None = None,
     ) -> Any:
         return self._app.state.chat_service.chat(
             team_id=team_id,
@@ -97,6 +98,7 @@ class _LazyChatService:
             question=question,
             greeting_already_sent=greeting_already_sent,
             event_id=event_id,
+            event_ids=event_ids,
         )
 
 
