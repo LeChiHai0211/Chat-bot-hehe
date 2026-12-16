@@ -593,3 +593,97 @@ class Database:
                 conn.commit()
             finally:
                 self._close_conn(conn)
+
+    def get_tool_execution(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted tool execution record by idempotency key."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                self._close_conn(conn)
+
+    def claim_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        team_id: str,
+        conversation_id: str,
+        tool_name: str,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically claim a tool execution slot.
+
+        Returns ``(True, None)`` if this caller won the claim (including retrying a prior
+        ``'failed'`` attempt), or ``(False, existing_row)`` when already ``'completed'``
+        or currently ``'running'``.
+        """
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tool_executions (
+                        idempotency_key, team_id, conversation_id, tool_name,
+                        status, result_json, error_text, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?)
+                    """,
+                    (idempotency_key, team_id, conversation_id, tool_name, now, now),
+                )
+                if cur.rowcount == 1:
+                    conn.commit()
+                    return True, None
+
+                row = conn.execute(
+                    "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if row is not None and row["status"] == "failed":
+                    conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = 'running', error_text = NULL, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'failed'
+                        """,
+                        (now, idempotency_key),
+                    )
+                    conn.commit()
+                    return True, dict(row)
+
+                conn.commit()
+                return False, dict(row) if row is not None else None
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._close_conn(conn)
+
+    def complete_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        status: str,
+        result_json: str | None = None,
+        error_text: str | None = None,
+    ) -> None:
+        """Persist final status/output for a claimed tool execution."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET status = ?, result_json = ?, error_text = ?, updated_at = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (status, result_json, error_text, now, idempotency_key),
+                )
+                conn.commit()
+            finally:
+                self._close_conn(conn)

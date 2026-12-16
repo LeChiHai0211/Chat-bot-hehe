@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_core.tools import tool
+from langchain_core.tools import BaseTool, StructuredTool, tool
 from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
 
@@ -21,6 +23,17 @@ from app.db import Database, utc_now_iso
 from app.schemas import ChatResponse, ChatSource
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
+from app.services.llm_router import (
+    LLMCandidate,
+    LLMRouter,
+    SideEffectAmbiguousError,
+    classify_llm_error,
+)
+from app.services.providers.llm import (
+    GroqLLMProvider,
+    LLMCapabilities,
+    OpenAICompatibleLLMProvider,
+)
 from app.services.rag_service import RAGService, strip_vietnamese_accents
 from app.services.validators import build_validation_tool
 
@@ -127,21 +140,43 @@ class ChatService:
         rag_service: RAGService,
         settings: Settings,
         llm: Any = None,
+        llm_router: LLMRouter | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
         self.rag_service = rag_service
         self.settings = settings
         self.llm = llm
+        self._injected_router = llm_router
         self._locks_guard = threading.Lock()
-        self._conv_locks: dict[tuple[str, str, str], threading.RLock] = defaultdict(threading.RLock)
+        self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
+        self._max_conv_locks = 2048
         self._model_lock = threading.Lock()
         self._cached_model: Any = None
         self._cached_model_key: tuple[Any, ...] | None = None
+        self._cached_router: LLMRouter | None = None
+        self._cached_router_key: tuple[Any, ...] | None = None
 
     def _get_lock(self, team_id: str, user_id: str, conversation_id: str) -> threading.RLock:
+        key = (team_id, user_id, conversation_id)
         with self._locks_guard:
-            return self._conv_locks[(team_id, user_id, conversation_id)]
+            lock = self._conv_locks.get(key)
+            if lock is not None:
+                self._conv_locks.move_to_end(key)
+                return lock
+            lock = threading.RLock()
+            self._conv_locks[key] = lock
+            if len(self._conv_locks) > self._max_conv_locks:
+                # Evict oldest idle lock entry
+                for old_key, old_lock in list(self._conv_locks.items()):
+                    if old_key == key:
+                        continue
+                    acquired = old_lock.acquire(blocking=False)
+                    if acquired:
+                        old_lock.release()
+                        self._conv_locks.pop(old_key, None)
+                        break
+            return lock
 
     def get_conversation_lock(
         self,
@@ -270,6 +305,264 @@ class ChatService:
         prompts = self.knowledge_service.get_active_prompts(team_id)
         joined = "\n\n".join(p.strip() for p in prompts if p and p.strip())
         return joined if joined else FALLBACK_SYSTEM_PROMPT
+
+    def _get_router(self, primary_model: Any) -> LLMRouter:
+        if self._injected_router is not None:
+            return self._injected_router
+
+        provider = (self.settings.llm_provider or "groq").strip().lower()
+        model_name = self.settings.llm_model.strip() or self.settings.groq_model
+        temperature = (
+            self.settings.llm_temperature
+            if self.settings.llm_temperature is not None
+            else self.settings.groq_temperature
+        )
+        max_tokens = (
+            self.settings.llm_max_tokens
+            if self.settings.llm_max_tokens is not None
+            else self.settings.groq_max_tokens
+        )
+        router_key = (
+            id(primary_model),
+            provider,
+            model_name,
+            self.settings.llm_fallback_enabled,
+            self.settings.llm_fallback_models,
+            self.settings.llm_fallback_providers,
+            self.settings.llm_max_retries,
+            self.settings.llm_circuit_breaker_enabled,
+        )
+        with self._model_lock:
+            if self._cached_router is not None and self._cached_router_key == router_key:
+                return self._cached_router
+
+            candidates: list[LLMCandidate] = [
+                LLMCandidate(
+                    provider_name=provider,
+                    model_name=model_name,
+                    capabilities=LLMCapabilities(
+                        provider_name=provider,
+                        model_name=model_name,
+                        supports_tool_calling=self.settings.llm_use_tool_calling,
+                        supports_json_mode=True,
+                        max_context_tokens=32768,
+                    ),
+                    model_factory=lambda m=primary_model: m,
+                    _cached_model=primary_model,
+                )
+            ]
+
+            if self.llm is None and self.settings.llm_fallback_enabled:
+                fallback_models = [
+                    m.strip()
+                    for m in self.settings.llm_fallback_models.split(",")
+                    if m.strip() and m.strip() != model_name
+                ]
+                for fb_model in fallback_models:
+                    if provider == "groq" and self.settings.groq_api_key.strip():
+                        p = GroqLLMProvider(
+                            api_key=self.settings.groq_api_key.strip(),
+                            model=fb_model,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            timeout_seconds=self.settings.llm_timeout_seconds,
+                        )
+                        candidates.append(
+                            LLMCandidate(
+                                provider_name=p.capabilities.provider_name,
+                                model_name=p.capabilities.model_name,
+                                capabilities=p.capabilities,
+                                model_factory=p.build_chat_model,
+                            )
+                        )
+                    elif provider == "openai_compatible" and self.settings.normalized_llm_base_url():
+                        p = OpenAICompatibleLLMProvider(
+                            base_url=self.settings.normalized_llm_base_url(),
+                            api_key=self.settings.llm_api_key.strip(),
+                            model=fb_model,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            timeout_seconds=self.settings.llm_timeout_seconds,
+                        )
+                        candidates.append(
+                            LLMCandidate(
+                                provider_name=p.capabilities.provider_name,
+                                model_name=p.capabilities.model_name,
+                                capabilities=p.capabilities,
+                                model_factory=p.build_chat_model,
+                            )
+                        )
+
+                fallback_providers = [
+                    p.strip().lower()
+                    for p in self.settings.llm_fallback_providers.split(",")
+                    if p.strip()
+                ]
+                for fb_prov in fallback_providers:
+                    if fb_prov in {"openai", "openai_compatible"} and provider != "openai_compatible":
+                        base_url = self.settings.openai_base_url.strip() or self.settings.normalized_llm_base_url()
+                        api_key = self.settings.openai_api_key.strip() or self.settings.llm_api_key.strip()
+                        fb_model = self.settings.llm_model.strip() or model_name
+                        if base_url:
+                            p = OpenAICompatibleLLMProvider(
+                                base_url=base_url,
+                                api_key=api_key,
+                                model=fb_model,
+                                temperature=temperature,
+                                max_tokens=max_tokens,
+                                timeout_seconds=self.settings.llm_timeout_seconds,
+                                is_paid=bool(self.settings.openai_api_key.strip()),
+                            )
+                            candidates.append(
+                                LLMCandidate(
+                                    provider_name=p.capabilities.provider_name,
+                                    model_name=p.capabilities.model_name,
+                                    capabilities=p.capabilities,
+                                    model_factory=p.build_chat_model,
+                                )
+                            )
+
+            router = LLMRouter(
+                candidates,
+                fallback_enabled=self.settings.llm_fallback_enabled,
+                max_retries=self.settings.llm_max_retries,
+                circuit_breaker_enabled=self.settings.llm_circuit_breaker_enabled,
+            )
+            self._cached_router = router
+            self._cached_router_key = router_key
+            return router
+
+    @classmethod
+    def _has_order_or_validation_intent(
+        cls,
+        clean_question: str,
+        history_messages: list[HumanMessage | AIMessage],
+    ) -> bool:
+        """Detect whether the turn involves ordering, phone/address validation, or checkout."""
+        ascii_lower = strip_vietnamese_accents(clean_question).lower()
+        order_markers = (
+            "dat hang", "dat don", "mua ", "chot don", "giao hang", "dia chi",
+            "so dien thoai", "sdt", "thanh toan", "cod", "chuyen khoan", "tien mat",
+            "phuong ", "xa ", "quan ", "huyen ", "tinh ", "thanh pho",
+        )
+        if any(m in ascii_lower for m in order_markers):
+            return True
+        if re.search(r"\b0\d{8,10}\b", ascii_lower):
+            return True
+        for msg in history_messages[-4:]:
+            if isinstance(msg, AIMessage) and cls._is_order_summary_message(_extract_text(msg.content)):
+                return True
+        return False
+
+    def _compose_modular_prompt(
+        self,
+        *,
+        team_id: str,
+        is_brand_new: bool,
+        greeting_already_sent: bool,
+        clean_question: str,
+        history_messages: list[HumanMessage | AIMessage],
+    ) -> str:
+        """Compose system prompt preserving business rules while adding only relevant turn modules."""
+        base_prompt = self._build_system_prompt(team_id)
+        modules: list[str] = [base_prompt]
+
+        if greeting_already_sent:
+            modules.append(
+                "# ĐÃ GỬI LỜI CHÀO ĐẦU TIÊN\n"
+                "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
+                "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
+            )
+        elif not is_brand_new and not self._is_identity_question(clean_question):
+            modules.append(
+                "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
+                "Đã chào và giới thiệu danh tính với khách ở lượt trước. "
+                "TUYỆT ĐỐI KHÔNG lặp lại câu chào (\"Dạ em chào anh/chị...\") hay tự giới thiệu danh tính "
+                "(\"Em là Trợ lý AI của Siêu Thị DT...\") ở đầu câu trả lời; "
+                "hãy đi thẳng vào trả lời câu hỏi hiện tại của khách."
+            )
+
+        if self._has_order_or_validation_intent(clean_question, history_messages):
+            modules.append(
+                "# NGỮ CẢNH ĐƠN HÀNG ĐANG HOẠT ĐỘNG\n"
+                "Ưu tiên kiểm tra đủ 6 thông tin đơn hàng và xác thực SĐT/địa chỉ qua `validate_order_info` trước khi tóm tắt."
+            )
+
+        return "\n\n".join(modules)
+
+    def _wrap_idempotent_order_tool(
+        self,
+        order_tool: BaseTool,
+        *,
+        team_id: str,
+        conversation_id: str,
+        committed_flag: list[bool],
+    ) -> BaseTool:
+        """Guard order side-effect execution with SQLite tool_executions idempotency."""
+        db = self.db
+
+        def _make_key(args: dict[str, Any]) -> str:
+            fingerprint = "|".join(
+                [
+                    str(args.get("phone_number", "")).strip(),
+                    str(args.get("product_name", "")).strip().lower(),
+                    str(args.get("quantity", "")).strip(),
+                    str(args.get("address", "")).strip().lower(),
+                ]
+            )
+            digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16]
+            return f"order:{team_id}:{conversation_id}:{digest}"
+
+        def _execute_idempotent(
+            customer_name: str,
+            phone_number: str,
+            address: str,
+            product_name: str,
+            quantity: int,
+            total_amount: str,
+            payment_method: str = "",
+        ) -> str:
+            args = {
+                "customer_name": customer_name,
+                "phone_number": phone_number,
+                "address": address,
+                "product_name": product_name,
+                "quantity": quantity,
+                "total_amount": total_amount,
+                "payment_method": payment_method,
+            }
+            idem_key = _make_key(args)
+            claimed, existing = db.claim_tool_execution(
+                idem_key,
+                team_id=team_id,
+                conversation_id=conversation_id,
+                tool_name=order_tool.name,
+            )
+            if not claimed:
+                if existing and existing.get("status") == "completed" and existing.get("result_json"):
+                    committed_flag[0] = True
+                    return str(existing["result_json"])
+                return "THÔNG BÁO: Đơn hàng này đang được hệ thống xử lý, vui lòng chờ giây lát."
+
+            try:
+                result = str(order_tool.invoke(args))
+            except Exception as exc:
+                db.complete_tool_execution(idem_key, status="failed", error_text=str(exc))
+                raise
+
+            if result.startswith("THÀNH CÔNG"):
+                committed_flag[0] = True
+                db.complete_tool_execution(idem_key, status="completed", result_json=result)
+            else:
+                db.complete_tool_execution(idem_key, status="failed", error_text=result)
+            return result
+
+        return StructuredTool.from_function(
+            func=_execute_idempotent,
+            name=order_tool.name,
+            description=order_tool.description,
+            args_schema=getattr(order_tool, "args_schema", None),
+        )
 
     @staticmethod
     def _collect_sources(docs: list[Any], sources: list[ChatSource], seen_source_ids: set[str]) -> None:
@@ -597,25 +890,18 @@ class ChatService:
 
             sources: list[ChatSource] = []
             seen_source_ids: set[str] = set()
-            composed_prompt = self._build_system_prompt(team_id)
-            if greeting_already_sent:
-                composed_prompt = (
-                    f"{composed_prompt}\n\n"
-                    "# ĐÃ GỬI LỜI CHÀO ĐẦU TIÊN\n"
-                    "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
-                    "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
-                )
-            elif not is_brand_new and not self._is_identity_question(clean_question):
-                composed_prompt = (
-                    f"{composed_prompt}\n\n"
-                    "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
-                    "Đã chào và giới thiệu danh tính với khách ở lượt trước. "
-                    "TUYỆT ĐỐI KHÔNG lặp lại câu chào (\"Dạ em chào anh/chị...\") hay tự giới thiệu danh tính "
-                    "(\"Em là Trợ lý AI của Siêu Thị DT...\") ở đầu câu trả lời; "
-                    "hãy đi thẳng vào trả lời câu hỏi hiện tại của khách."
-                )
+            order_committed = [False]
 
             order_tool = build_order_tool(self.settings)
+            if order_tool is not None:
+                order_tool = self._wrap_idempotent_order_tool(
+                    order_tool,
+                    team_id=team_id,
+                    conversation_id=clean_conv_id,
+                    committed_flag=order_committed,
+                )
+
+            router = self._get_router(model)
 
             recent_rows = self.db.get_recent_messages(
                 team_id,
@@ -649,6 +935,14 @@ class ChatService:
                             content = self._strip_redundant_greeting_prefix(content)
                     history_messages.append(AIMessage(content=content))
 
+            composed_prompt = self._compose_modular_prompt(
+                team_id=team_id,
+                is_brand_new=is_brand_new,
+                greeting_already_sent=greeting_already_sent,
+                clean_question=clean_question,
+                history_messages=history_messages,
+            )
+
             small_talk_kind = self._classify_small_talk(clean_question)
             is_phone_only = self._is_phone_only_message(clean_question)
             is_order_confirm = (
@@ -666,14 +960,18 @@ class ChatService:
                         "(`customer_name`, `phone_number`, `address`, `product_name`, `quantity`, `total_amount`, `payment_method`) "
                         "lấy chính xác từ bảng tóm tắt gần nhất."
                     )
-                    forced_model = model.bind_tools([order_tool], tool_choice="required")
-                    tool_resp = forced_model.invoke(
-                        [
-                            SystemMessage(content=confirm_system),
-                            *history_messages,
-                            HumanMessage(content=clean_question),
-                        ]
+                    forced_route = router.execute(
+                        lambda cand, _reduce: cand.get_model().bind_tools([order_tool], tool_choice="required").invoke(
+                            [
+                                SystemMessage(content=confirm_system),
+                                *history_messages,
+                                HumanMessage(content=clean_question),
+                            ]
+                        ),
+                        require_tools=True,
+                        side_effect_committed=lambda: order_committed[0],
                     )
+                    tool_resp = forced_route.value
                     tool_calls = getattr(tool_resp, "tool_calls", None) or []
                     order_call = next(
                         (tc for tc in tool_calls if tc.get("name") == "create_order_in_sheet"),
@@ -776,7 +1074,13 @@ class ChatService:
                             *history_messages,
                             HumanMessage(content=clean_question),
                         ]
-                    ai_message = model.invoke(invoke_messages)
+                    small_route = router.execute(
+                        lambda cand, reduce_ctx: cand.get_model().invoke(
+                            invoke_messages if not reduce_ctx else [invoke_messages[0], invoke_messages[-1]]
+                        ),
+                        require_tools=False,
+                    )
+                    ai_message = small_route.value
                     answer = _extract_text(getattr(ai_message, "content", ai_message))
                 except Exception:
                     logger.exception(
@@ -858,8 +1162,15 @@ class ChatService:
                     retrieval_query.lower(),
                 }
 
+            use_single_pass_info = (
+                self.settings.llm_single_pass_info_rag
+                and not is_phone_only
+                and not is_order_confirm
+                and not self._has_order_or_validation_intent(clean_question, history_messages)
+            )
+
             try:
-                if self.settings.llm_use_tool_calling:
+                if self.settings.llm_use_tool_calling and not use_single_pass_info:
                     @tool
                     def search_team_knowledge(query: str) -> str:
                         """Tra cứu thông tin sản phẩm, giá bán, quy cách, FAQ và chính sách từ kho kiến thức của đội ngũ."""
@@ -882,91 +1193,129 @@ class ChatService:
                     if order_tool is not None:
                         tools.append(order_tool)
 
-                    agent = create_agent(
-                        model=model,
-                        tools=tools,
-                        system_prompt=grounded_prompt,
-                    )
-                    try:
+                    def _run_agent_candidate(cand: LLMCandidate, reduce_ctx: bool) -> str:
+                        cand_model = cand.get_model()
+                        hist = history_messages[-6:] if reduce_ctx else history_messages
+                        prompt_text = (
+                            self._prompt_with_knowledge(
+                                composed_prompt,
+                                retrieved_docs[: min(3, len(retrieved_docs))],
+                                min(2000, self.settings.rag_max_context_chars),
+                            )
+                            if (reduce_ctx and not (is_phone_only or is_order_confirm))
+                            else grounded_prompt
+                        )
+                        agent = create_agent(
+                            model=cand_model,
+                            tools=tools,
+                            system_prompt=prompt_text,
+                        )
                         result = agent.invoke(
-                            {"messages": history_messages + [HumanMessage(content=clean_question)]},
+                            {"messages": hist + [HumanMessage(content=clean_question)]},
                             config={"recursion_limit": 12},
                         )
                         messages = result.get("messages", []) if isinstance(result, dict) else []
-                        answer = _extract_text(messages[-1].content) if messages else ""
+                        return _extract_text(messages[-1].content) if messages else ""
+
+                    try:
+                        route_res = router.execute(
+                            _run_agent_candidate,
+                            require_tools=True,
+                            side_effect_committed=lambda: order_committed[0],
+                        )
+                        answer = route_res.value
+                    except SideEffectAmbiguousError:
+                        logger.warning(
+                            "Timeout after order side-effect committed for team=%s conv=%s",
+                            team_id,
+                            clean_conv_id,
+                        )
+                        answer = (
+                            "Dạ em đã ghi nhận đơn hàng của anh/chị vào hệ thống rồi ạ! "
+                            "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận với anh/chị nhé."
+                        )
                     except Exception as exc:
-                        err_lower = str(exc).lower()
-                        is_tool_error = (
-                            "tool_use_failed" in err_lower
-                            or "tool call validation failed" in err_lower
-                        )
-                        is_payload_too_large = (
-                            "413" in err_lower or "request too large" in err_lower
-                        )
-                        is_rate_limit = (
-                            not is_payload_too_large
-                            and ("429" in err_lower or "rate_limit_exceeded" in err_lower)
-                        )
-                        if is_tool_error:
+                        err_info = classify_llm_error(exc)
+                        if err_info.category == "tool_use_failed":
                             logger.warning(
                                 "Tool-calling validation failed for team=%s; falling back to direct RAG: %s",
                                 team_id,
                                 exc,
                             )
-                            answer = self._invoke_direct_rag(
-                                model=model,
-                                team_id=team_id,
-                                composed_prompt=composed_prompt,
-                                history_messages=history_messages,
-                                clean_question=clean_question,
-                                sources=sources,
-                                seen_source_ids=seen_source_ids,
-                                retrieved_docs=retrieved_docs,
-                            )
-                        elif is_payload_too_large or is_rate_limit:
+                            answer = router.execute(
+                                lambda cand, _r: self._invoke_direct_rag(
+                                    model=cand.get_model(),
+                                    team_id=team_id,
+                                    composed_prompt=composed_prompt,
+                                    history_messages=history_messages,
+                                    clean_question=clean_question,
+                                    sources=sources,
+                                    seen_source_ids=seen_source_ids,
+                                    retrieved_docs=retrieved_docs,
+                                ),
+                                require_tools=False,
+                            ).value
+                        elif err_info.category in {"payload_too_large", "rate_limit_tpm", "rate_limit_tpd"}:
                             logger.warning(
                                 "Agent hit %s for team=%s; falling back to compact direct RAG: %s",
-                                "413 payload limit" if is_payload_too_large else "429 rate limit",
+                                err_info.category,
                                 team_id,
                                 exc,
                             )
-                            if is_rate_limit:
-                                time.sleep(1.5)
-                            answer = self._invoke_direct_rag(
-                                model=model,
-                                team_id=team_id,
-                                composed_prompt=composed_prompt,
-                                history_messages=history_messages[-6:],
-                                clean_question=clean_question,
-                                sources=sources,
-                                seen_source_ids=seen_source_ids,
-                                retrieval_query=retrieval_query,
-                                top_k=min(3, self.settings.rag_top_k),
-                                max_chars=min(2000, self.settings.rag_max_context_chars),
-                                max_tokens_override=450,
-                            )
+                            answer = router.execute(
+                                lambda cand, _r: self._invoke_direct_rag(
+                                    model=cand.get_model(),
+                                    team_id=team_id,
+                                    composed_prompt=composed_prompt,
+                                    history_messages=history_messages[-6:],
+                                    clean_question=clean_question,
+                                    sources=sources,
+                                    seen_source_ids=seen_source_ids,
+                                    retrieval_query=retrieval_query,
+                                    top_k=min(3, self.settings.rag_top_k),
+                                    max_chars=min(2000, self.settings.rag_max_context_chars),
+                                    max_tokens_override=450,
+                                ),
+                                require_tools=False,
+                            ).value
                         else:
                             raise
                 elif is_phone_only:
-                    ai_message = model.invoke(
-                        [
-                            SystemMessage(content=composed_prompt),
-                            *history_messages,
-                            HumanMessage(content=clean_question),
-                        ]
-                    )
-                    answer = _extract_text(getattr(ai_message, "content", ai_message))
+                    answer = router.execute(
+                        lambda cand, reduce_ctx: _extract_text(
+                            getattr(
+                                cand.get_model().invoke(
+                                    [
+                                        SystemMessage(content=composed_prompt),
+                                        *(history_messages[-6:] if reduce_ctx else history_messages),
+                                        HumanMessage(content=clean_question),
+                                    ]
+                                ),
+                                "content",
+                                "",
+                            )
+                        ),
+                        require_tools=False,
+                    ).value
                 else:
-                    answer = self._invoke_direct_rag(
-                        model=model,
-                        team_id=team_id,
-                        composed_prompt=composed_prompt,
-                        history_messages=history_messages,
-                        clean_question=clean_question,
-                        sources=sources,
-                        seen_source_ids=seen_source_ids,
-                        retrieved_docs=retrieved_docs,
-                    )
+                    answer = router.execute(
+                        lambda cand, reduce_ctx: self._invoke_direct_rag(
+                            model=cand.get_model(),
+                            team_id=team_id,
+                            composed_prompt=composed_prompt,
+                            history_messages=history_messages[-6:] if reduce_ctx else history_messages,
+                            clean_question=clean_question,
+                            sources=sources,
+                            seen_source_ids=seen_source_ids,
+                            retrieved_docs=retrieved_docs,
+                            max_chars=(
+                                min(2000, self.settings.rag_max_context_chars)
+                                if reduce_ctx
+                                else self.settings.rag_max_context_chars
+                            ),
+                        ),
+                        require_tools=False,
+                    ).value
             except Exception:
                 logger.exception(
                     "Agent execution failed for team=%s user=%s conv=%s",
