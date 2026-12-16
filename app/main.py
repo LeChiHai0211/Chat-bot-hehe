@@ -19,7 +19,11 @@ from app.routers import chat_router, health_router, knowledge_router, ops_router
 from app.services.backup_service import BackupService
 from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
-from app.services.consultation import KnowledgeCatalogService, ProductUnderstandingService
+from app.services.consultation import (
+    ConversationContextManager,
+    KnowledgeCatalogService,
+    ProductUnderstandingService,
+)
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
@@ -180,6 +184,9 @@ def create_app(
             semantic_cache=semantic_cache,
         )
         product_understanding = ProductUnderstandingService(db=db, catalog=knowledge_catalog)
+        context_manager = ConversationContextManager(
+            db=db, default_ttl_hours=resolved_settings.chat_history_ttl_hours
+        )
 
         chat_service = ChatService(
             db=db,
@@ -192,6 +199,9 @@ def create_app(
             order_draft_service=order_draft_service,
             metrics_service=metrics_service,
             semantic_cache=semantic_cache,
+            knowledge_catalog=knowledge_catalog,
+            product_understanding=product_understanding,
+            context_manager=context_manager,
         )
 
         messenger_queue_store = MessengerQueueStore(
@@ -216,6 +226,7 @@ def create_app(
         fastapi_app.state.knowledge_service = knowledge_service
         fastapi_app.state.knowledge_catalog = knowledge_catalog
         fastapi_app.state.product_understanding = product_understanding
+        fastapi_app.state.context_manager = context_manager
         fastapi_app.state.order_draft_service = order_draft_service
         fastapi_app.state.order_service = order_service
         fastapi_app.state.outbox_worker = outbox_worker

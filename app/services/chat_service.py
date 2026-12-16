@@ -22,6 +22,12 @@ from app.config import Settings
 from app.db import Database, utc_now_iso
 from app.schemas import ChatResponse, ChatSource
 from app.services.cache import SemanticAnswerCache
+from app.services.consultation import (
+    ConversationContextManager,
+    KnowledgeCatalogService,
+    ProductUnderstandingResult,
+    ProductUnderstandingService,
+)
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
 from app.services.llm_router import (
@@ -151,6 +157,9 @@ class ChatService:
         order_draft_service: OrderDraftService | None = None,
         metrics_service: MetricsService | None = None,
         semantic_cache: SemanticAnswerCache | None = None,
+        knowledge_catalog: KnowledgeCatalogService | None = None,
+        product_understanding: ProductUnderstandingService | None = None,
+        context_manager: ConversationContextManager | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
@@ -165,6 +174,15 @@ class ChatService:
         )
         self.metrics_service = metrics_service
         self.semantic_cache = semantic_cache
+        self.knowledge_catalog = knowledge_catalog or KnowledgeCatalogService(
+            db=db, rag_service=rag_service, semantic_cache=semantic_cache
+        )
+        self.product_understanding = product_understanding or ProductUnderstandingService(
+            db=db, catalog=self.knowledge_catalog
+        )
+        self.context_manager = context_manager or ConversationContextManager(
+            db=db, default_ttl_hours=settings.chat_history_ttl_hours
+        )
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -970,6 +988,60 @@ class ChatService:
         raw_content = getattr(ai_message, "content", ai_message)
         return _extract_text(raw_content)
 
+    def _build_consultation_context_block(
+        self,
+        team_id: str,
+        pu_res: ProductUnderstandingResult,
+    ) -> str:
+        """Format Stage 2/3 product & context grounding for the LLM prompt."""
+        if pu_res.status == "matched" and pu_res.matched_product is not None:
+            mp = pu_res.matched_product
+            detail = self.knowledge_catalog.get_product_detail(team_id, mp.product_id)
+            lines = [
+                "# NGỮ CẢNH SẢN PHẨM ĐÃ XÁC ĐỊNH",
+                f"- Sản phẩm: {mp.name} (SKU: {mp.sku or 'Chưa có'}, Loại: {mp.product_kind}, Quy cách: {mp.spec_unit or 'Chưa rõ'})",
+                f"- Nguồn: {mp.source_ref} | Trạng thái xác minh: {pu_res.verification_status}",
+            ]
+            if detail and detail.get("prices"):
+                price_str = ", ".join(
+                    f"{p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ"
+                    for p in detail["prices"]
+                )
+                lines.append(f"- Giá niêm yết đã xác minh: {price_str}")
+            else:
+                lines.append("- Giá bán: Chưa có dữ liệu giá xác minh (KHÔNG tự suy đoán hoặc báo giá).")
+            if detail and detail.get("active_promotions"):
+                promo_str = "; ".join(
+                    f"{pr['title']}: {pr['conditions']} (hiệu lực {pr['valid_from']} -> {pr['valid_to']})"
+                    for pr in detail["active_promotions"]
+                )
+                lines.append(f"- Khuyến mãi còn hiệu lực: {promo_str}")
+            if pu_res.pending_conflicts:
+                lines.append(
+                    "- LƯU Ý XÁC MINH: Sản phẩm này có thông tin đang chờ xác minh "
+                    f"({'; '.join(c['conflict_reason'] for c in pu_res.pending_conflicts)}); "
+                    "KHÔNG khẳng định phần thông tin đang mâu thuẫn như dữ liệu đã chốt."
+                )
+            if "finished_product_distinct_from_raw" in pu_res.notes:
+                lines.append("- LƯU Ý PHÂN BIỆT: Đây là thành phẩm chế biến sẵn dạng thố, KHÔNG đồng nhất với nguyên liệu yến tươi thô.")
+            return "\n".join(lines)
+
+        if pu_res.status in {"ambiguous", "missing_context"}:
+            cands = ", ".join(f"{c.name} ({c.spec_unit})" for c in pu_res.candidates[:4])
+            return (
+                "# NGỮ CẢNH SẢN PHẨM CẦN LÀM RÕ\n"
+                f"- Trạng thái: {pu_res.status}\n"
+                + (f"- Ứng viên liên quan: {cands}\n" if cands else "")
+                + f"- Hướng xử lý bắt buộc: Hỏi lại khách để làm rõ ({pu_res.clarification_question or 'Vui lòng hỏi rõ tên sản phẩm hoặc quy cách'})."
+            )
+
+        return (
+            "# NGỮ CẢNH SẢN PHẨM CHƯA CÓ TRONG DANH MỤC XÁC MINH\n"
+            "- Không tìm thấy sản phẩm/quy cách khớp trong dữ liệu đã xác minh.\n"
+            "- TUYỆT ĐỐI KHÔNG tự kết luận công ty không kinh doanh hay tự bịa giá/thành phần; "
+            "hãy trả lời theo dữ liệu hiện có hoặc báo chưa có thông tin xác nhận và đề nghị nhân viên kiểm tra."
+        )
+
     def chat(
         self,
         team_id: str,
@@ -1352,8 +1424,59 @@ class ChatService:
                 pre_retrieved_text = ""
                 normalized_initial_queries: set[str] = set()
             else:
-                # Retrieve against the current question (enriched with recent context on follow-ups).
+                # Stage 2 & Stage 3: Structured Conversation Context + Product Understanding
+                pu_res: ProductUnderstandingResult | None = None
+                try:
+                    if self.knowledge_catalog.search_products(team_id, limit=1):
+                        conv_ctx = self.context_manager.get_context(
+                            team_id, clean_user_id, clean_conv_id
+                        )
+                        pu_res = self.product_understanding.understand(
+                            team_id=team_id,
+                            query=clean_question,
+                            conversation_context=conv_ctx,
+                        )
+                        new_intent = ConversationContextManager.detect_intent(clean_question)
+                        new_topic = (
+                            pu_res.matched_product.name
+                            if pu_res.matched_product is not None
+                            else (
+                                pu_res.entities.product_line
+                                or pu_res.entities.package_form
+                                or clean_question[:80]
+                            )
+                        )
+                        new_selected = (
+                            pu_res.matched_product.product_id
+                            if pu_res.status == "matched" and pu_res.matched_product is not None
+                            else ""
+                        )
+                        self.context_manager.update_context(
+                            team_id,
+                            clean_user_id,
+                            clean_conv_id,
+                            current_intent=new_intent,
+                            current_topic=new_topic,
+                            mentioned_products=[c.product_id for c in pu_res.candidates[:3]],
+                            selected_product_id=new_selected,
+                            pending_questions=(
+                                [pu_res.clarification_question]
+                                if pu_res.clarification_question
+                                else []
+                            ),
+                            summary=f"{pu_res.status}: {new_topic}",
+                            last_interaction_state=pu_res.status,
+                        )
+                except Exception:
+                    logger.debug("Consultation context/product understanding skipped due to error", exc_info=True)
+                    pu_res = None
+
+                # Retrieve against the current question (enriched with resolved product or recent context).
                 retrieval_query = self._build_retrieval_query(clean_question, history_messages)
+                if pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None:
+                    mp = pu_res.matched_product
+                    retrieval_query = f"{clean_question} | {mp.name} {mp.sku or ''}".strip()
+
                 retrieved_docs = self.rag_service.search(
                     team_id,
                     retrieval_query,
@@ -1367,6 +1490,11 @@ class ChatService:
                     retrieved_docs,
                     self.settings.rag_max_context_chars,
                 )
+                if pu_res is not None:
+                    grounded_prompt = (
+                        f"{grounded_prompt}\n\n"
+                        f"{self._build_consultation_context_block(team_id, pu_res)}"
+                    )
                 pre_retrieved_text = self._format_docs(
                     retrieved_docs,
                     self.settings.rag_max_context_chars,

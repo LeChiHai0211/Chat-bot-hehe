@@ -324,9 +324,36 @@ def _migration_002_consultation_knowledge_tables(conn: sqlite3.Connection) -> No
     )
 
 
+def _migration_003_conversation_contexts(conn: sqlite3.Connection) -> None:
+    """Create Stage 3 structured conversation_contexts table isolated by team & user."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS conversation_contexts (
+            team_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            current_intent TEXT NOT NULL DEFAULT '',
+            current_topic TEXT NOT NULL DEFAULT '',
+            mentioned_products_json TEXT NOT NULL DEFAULT '[]',
+            selected_product_id TEXT NOT NULL DEFAULT '',
+            pending_questions_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL DEFAULT '',
+            last_interaction_state TEXT NOT NULL DEFAULT 'idle',
+            updated_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (team_id, user_id, conversation_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_conv_ctx_team_exp
+            ON conversation_contexts (team_id, expires_at);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
+    ("003", "conversation_contexts", _migration_003_conversation_contexts),
 ]
 
 
