@@ -17,6 +17,7 @@ from app.core.security import TeamRateLimiter
 from app.db import Database
 from app.routers import chat_router, health_router, knowledge_router, ops_router
 from app.services.backup_service import BackupService
+from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
@@ -165,6 +166,12 @@ def create_app(
             rag_service=rag_service,
             backups_dir=f"{resolved_settings.storage_dir}/backups",
         )
+        semantic_cache = SemanticAnswerCache(
+            embed_fn=lambda q: rag_service._get_embeddings().embed_query(q),
+            enabled=resolved_settings.semantic_cache_enabled,
+            similarity_threshold=resolved_settings.semantic_cache_threshold,
+            ttl_seconds=resolved_settings.semantic_cache_ttl,
+        )
 
         chat_service = ChatService(
             db=db,
@@ -176,6 +183,7 @@ def create_app(
             outbox_worker=outbox_worker,
             order_draft_service=order_draft_service,
             metrics_service=metrics_service,
+            semantic_cache=semantic_cache,
         )
 
         messenger_queue_store = MessengerQueueStore(
@@ -203,6 +211,7 @@ def create_app(
         fastapi_app.state.outbox_worker = outbox_worker
         fastapi_app.state.metrics_service = metrics_service
         fastapi_app.state.backup_service = backup_service
+        fastapi_app.state.semantic_cache = semantic_cache
         fastapi_app.state.rate_limiter = rate_limiter
         fastapi_app.state.chat_service = chat_service
         fastapi_app.state.messenger_queue_store = messenger_queue_store

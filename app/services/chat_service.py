@@ -21,6 +21,7 @@ from langchain_openai import ChatOpenAI
 from app.config import Settings
 from app.db import Database, utc_now_iso
 from app.schemas import ChatResponse, ChatSource
+from app.services.cache import SemanticAnswerCache
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
 from app.services.llm_router import (
@@ -149,6 +150,7 @@ class ChatService:
         outbox_worker: OrderOutboxWorker | None = None,
         order_draft_service: OrderDraftService | None = None,
         metrics_service: MetricsService | None = None,
+        semantic_cache: SemanticAnswerCache | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
@@ -162,6 +164,7 @@ class ChatService:
             db, default_ttl_hours=settings.chat_history_ttl_hours
         )
         self.metrics_service = metrics_service
+        self.semantic_cache = semantic_cache
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -242,6 +245,7 @@ class ChatService:
             model_name: str = self.settings.llm_model.strip() or self.settings.groq_model,
             fallback_used: bool = False,
             error_type: str | None = None,
+            cache_hit: str = "none",
             order_status: str | None = None,
         ) -> None:
             if self.metrics_service is not None:
@@ -255,6 +259,7 @@ class ChatService:
                         latency_ms=(time.perf_counter() - turn_start) * 1000.0,
                         fallback_used=fallback_used,
                         error_type=error_type,
+                        cache_hit=cache_hit,
                         order_status=order_status,
                     )
                 except Exception:
@@ -983,6 +988,7 @@ class ChatService:
             model_name: str = self.settings.llm_model.strip() or self.settings.groq_model,
             fallback_used: bool = False,
             error_type: str | None = None,
+            cache_hit: str = "none",
             order_status: str | None = None,
         ) -> None:
             if self.metrics_service is not None:
@@ -996,6 +1002,7 @@ class ChatService:
                         latency_ms=(time.perf_counter() - turn_start) * 1000.0,
                         fallback_used=fallback_used,
                         error_type=error_type,
+                        cache_hit=cache_hit,
                         order_status=order_status,
                     )
                 except Exception:
@@ -1259,6 +1266,55 @@ class ChatService:
                     sources=sources,
                     created_at=saved_assistant["created_at"],
                 )
+
+            semantic_team_state: dict[str, Any] | None = None
+            has_history_context = bool(history_messages)
+            if (
+                self.semantic_cache is not None
+                and self.semantic_cache.enabled
+                and not is_phone_only
+                and not is_order_confirm
+            ):
+                try:
+                    semantic_team_state = self.db.get_team_state(team_id)
+                    cached_ans = self.semantic_cache.lookup(
+                        team_id=team_id,
+                        knowledge_version=int(semantic_team_state["knowledge_version"]),
+                        index_version=int(semantic_team_state["active_index_version"]),
+                        question=clean_question,
+                        has_history_context=has_history_context,
+                    )
+                    if cached_ans:
+                        self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="user",
+                            content=clean_question,
+                        )
+                        saved_assistant = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=cached_ans,
+                        )
+                        _record_metric(cache_hit="semantic")
+                        return ChatResponse(
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            team_id=team_id,
+                            welcome_message=(
+                                self.settings.first_time_greeting_with_question_text
+                                if (is_brand_new and not greeting_already_sent)
+                                else None
+                            ),
+                            answer=cached_ans,
+                            sources=sources,
+                            created_at=saved_assistant["created_at"],
+                        )
+                except Exception:
+                    logger.debug("Semantic cache lookup error; falling back to RAG/LLM", exc_info=True)
 
             if is_phone_only or is_order_confirm:
                 retrieval_query = clean_question
@@ -1527,6 +1583,26 @@ class ChatService:
                 role="assistant",
                 content=answer,
             )
+
+            if (
+                self.semantic_cache is not None
+                and self.semantic_cache.enabled
+                and not is_phone_only
+                and not is_order_confirm
+                and not order_committed[0]
+            ):
+                try:
+                    st = semantic_team_state or self.db.get_team_state(team_id)
+                    self.semantic_cache.store(
+                        team_id=team_id,
+                        knowledge_version=int(st["knowledge_version"]),
+                        index_version=int(st["active_index_version"]),
+                        question=clean_question,
+                        answer=answer,
+                        has_history_context=has_history_context,
+                    )
+                except Exception:
+                    logger.debug("Semantic cache store error", exc_info=True)
 
             welcome_message = (
                 self.settings.first_time_greeting_with_question_text
