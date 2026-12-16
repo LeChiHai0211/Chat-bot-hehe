@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME, KnowledgeCatalogService
 from app.services.consultation.product_understanding import ProductCandidate, ProductUnderstandingResult
+from app.services.consultation.response_guardrail import ResponseGuardrail
 from app.services.rag_service import strip_vietnamese_accents
 
 ConsultationDecision = Literal["ANSWER", "ASK_CLARIFICATION", "PARTIAL_ANSWER", "HANDOFF"]
@@ -292,30 +293,12 @@ class ResponseDecisionEngine:
         )
 
     @staticmethod
-    def validate_llm_reply(reply: str, decision: DecisionResult) -> tuple[bool, str]:
-        """Guardrail blocking fabricated prices, fake human acceptance, or 'not sold' hallucinations."""
-        text = (reply or "").strip()
-        if not text:
-            return False, decision.controlled_fallback_reply or text
-
-        ascii_lower = strip_vietnamese_accents(text).lower()
-
-        # Never allow false claim that human agent already accepted
-        if any(p in ascii_lower for p in ("nhan vien da tiep nhan", "da xac nhan tiep nhan")):
-            return False, decision.controlled_fallback_reply or text
-
-        # If missing price or partial/clarification without price in verified_facts -> block hallucinated VND amounts
-        if decision.missing_information or decision.decision in {"ASK_CLARIFICATION", "HANDOFF"}:
-            facts_joined = " ".join(decision.verified_facts)
-            verified_nums = set(re.findall(r"\d[\d.,]{2,}", facts_joined))
-            reply_prices = re.findall(r"(\d[\d.,]{2,})\s*(?:đ|d|vnd|k)\b", ascii_lower)
-            for rp in reply_prices:
-                if rp not in verified_nums:
-                    return False, decision.controlled_fallback_reply or text
-
-        # Block concluding company doesn't sell when never_conclude_not_sold is set
-        if decision.never_conclude_not_sold:
-            if any(p in ascii_lower for p in ("khong ban", "khong kinh doanh", "khong co san pham nay")):
-                return False, decision.controlled_fallback_reply or text
-
-        return True, text
+    def validate_llm_reply(
+        reply: str,
+        decision: DecisionResult,
+        *,
+        query: str = "",
+    ) -> tuple[bool, str]:
+        """Guardrail blocking fabricated prices, promos, conflicts, unit mix-ups, or language mismatch."""
+        res = ResponseGuardrail.validate(reply, decision, query=query)
+        return res.is_safe, res.final_reply

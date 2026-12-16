@@ -1546,6 +1546,11 @@ class ChatService:
                             f"{decision_res.controlled_fallback_reply} "
                             f"(Mã yêu cầu: {ho['id']})."
                         )
+                        is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
+                            handoff_answer, decision_res, query=clean_question
+                        )
+                        if not is_ho_safe:
+                            handoff_answer = f"{guarded_ho} (Mã yêu cầu: {ho['id']})."
                     except Exception:
                         ho_error = "handoff_db_error"
                         logger.exception(
@@ -1875,7 +1880,7 @@ class ChatService:
 
             if decision_res is not None:
                 is_safe, guarded_answer = ResponseDecisionEngine.validate_llm_reply(
-                    answer, decision_res
+                    answer, decision_res, query=clean_question
                 )
                 if not is_safe:
                     answer = guarded_answer
