@@ -24,9 +24,11 @@ from app.schemas import ChatResponse, ChatSource
 from app.services.cache import SemanticAnswerCache
 from app.services.consultation import (
     ConversationContextManager,
+    DecisionResult,
     KnowledgeCatalogService,
     ProductUnderstandingResult,
     ProductUnderstandingService,
+    ResponseDecisionEngine,
 )
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
@@ -160,6 +162,7 @@ class ChatService:
         knowledge_catalog: KnowledgeCatalogService | None = None,
         product_understanding: ProductUnderstandingService | None = None,
         context_manager: ConversationContextManager | None = None,
+        decision_engine: ResponseDecisionEngine | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
@@ -183,6 +186,7 @@ class ChatService:
         self.context_manager = context_manager or ConversationContextManager(
             db=db, default_ttl_hours=settings.chat_history_ttl_hours
         )
+        self.decision_engine = decision_engine or ResponseDecisionEngine(self.knowledge_catalog)
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -1410,6 +1414,7 @@ class ChatService:
                 except Exception:
                     logger.debug("Semantic cache lookup error; falling back to RAG/LLM", exc_info=True)
 
+            decision_res: DecisionResult | None = None
             if is_phone_only or is_order_confirm:
                 retrieval_query = clean_question
                 retrieved_docs: list[Any] = []
@@ -1491,9 +1496,41 @@ class ChatService:
                     self.settings.rag_max_context_chars,
                 )
                 if pu_res is not None:
+                    decision_res = self.decision_engine.decide(
+                        team_id=team_id,
+                        query=clean_question,
+                        pu_res=pu_res,
+                        conv_ctx=conv_ctx,
+                        rag_docs=retrieved_docs,
+                    )
+                    decision_block = (
+                        f"# QUYẾT ĐỊNH TƯ VẤN: {decision_res.decision}\n"
+                        f"- Lý do: {decision_res.reason}\n"
+                        + (
+                            "- Dữ liệu đã xác minh:\n  + " + "\n  + ".join(decision_res.verified_facts) + "\n"
+                            if decision_res.verified_facts
+                            else ""
+                        )
+                        + (
+                            "- Thông tin còn thiếu (KHÔNG tự bịa): " + ", ".join(decision_res.missing_information) + "\n"
+                            if decision_res.missing_information
+                            else ""
+                        )
+                        + (
+                            f"- Câu hỏi làm rõ đề xuất: {decision_res.clarification_question}\n"
+                            if decision_res.clarification_question
+                            else ""
+                        )
+                        + (
+                            f"- Lý do chuyển nhân viên: {decision_res.handoff_reason} (KHÔNG nói nhân viên đã tiếp nhận)\n"
+                            if decision_res.handoff_reason
+                            else ""
+                        )
+                    )
                     grounded_prompt = (
                         f"{grounded_prompt}\n\n"
-                        f"{self._build_consultation_context_block(team_id, pu_res)}"
+                        f"{self._build_consultation_context_block(team_id, pu_res)}\n\n"
+                        f"{decision_block}"
                     )
                 pre_retrieved_text = self._format_docs(
                     retrieved_docs,
@@ -1749,6 +1786,13 @@ class ChatService:
 
             if not answer:
                 answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
+
+            if decision_res is not None:
+                is_safe, guarded_answer = ResponseDecisionEngine.validate_llm_reply(
+                    answer, decision_res
+                )
+                if not is_safe:
+                    answer = guarded_answer
 
             self.db.append_message(
                 team_id=team_id,

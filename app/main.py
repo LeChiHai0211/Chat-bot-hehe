@@ -23,6 +23,7 @@ from app.services.consultation import (
     ConversationContextManager,
     KnowledgeCatalogService,
     ProductUnderstandingService,
+    ResponseDecisionEngine,
 )
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
@@ -187,6 +188,7 @@ def create_app(
         context_manager = ConversationContextManager(
             db=db, default_ttl_hours=resolved_settings.chat_history_ttl_hours
         )
+        decision_engine = ResponseDecisionEngine(catalog=knowledge_catalog)
 
         chat_service = ChatService(
             db=db,
@@ -202,6 +204,7 @@ def create_app(
             knowledge_catalog=knowledge_catalog,
             product_understanding=product_understanding,
             context_manager=context_manager,
+            decision_engine=decision_engine,
         )
 
         messenger_queue_store = MessengerQueueStore(
@@ -227,6 +230,7 @@ def create_app(
         fastapi_app.state.knowledge_catalog = knowledge_catalog
         fastapi_app.state.product_understanding = product_understanding
         fastapi_app.state.context_manager = context_manager
+        fastapi_app.state.decision_engine = decision_engine
         fastapi_app.state.order_draft_service = order_draft_service
         fastapi_app.state.order_service = order_service
         fastapi_app.state.outbox_worker = outbox_worker

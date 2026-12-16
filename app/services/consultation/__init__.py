@@ -1,6 +1,11 @@
 """Customer consultation intelligence services (Stage 1 Knowledge Catalog & Stage 2 Product Understanding)."""
 
 from app.services.consultation.context_manager import ConversationContextManager
+from app.services.consultation.decision_engine import (
+    ConsultationDecision,
+    DecisionResult,
+    ResponseDecisionEngine,
+)
 from app.services.consultation.knowledge_catalog import (
     BRAND_DISPLAY_NAME,
     BRAND_SAMPLE_GREETING,
@@ -23,7 +28,9 @@ __all__ = [
     "AttributeMatcher",
     "BRAND_DISPLAY_NAME",
     "BRAND_SAMPLE_GREETING",
+    "ConsultationDecision",
     "ConversationContextManager",
+    "DecisionResult",
     "ExtractedProductEntities",
     "KnowledgeCatalogService",
     "ProductCandidate",
@@ -32,4 +39,5 @@ __all__ = [
     "ProductEntityExtractor",
     "ProductUnderstandingResult",
     "ProductUnderstandingService",
+    "ResponseDecisionEngine",
 ]
