@@ -350,10 +350,41 @@ def _migration_003_conversation_contexts(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_004_handoff_requests(conn: sqlite3.Connection) -> None:
+    """Create Stage 5 human handoff_requests table isolated by team & conversation."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS handoff_requests (
+            id TEXT PRIMARY KEY,
+            team_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            customer_need TEXT NOT NULL,
+            related_products_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL,
+            confirmed_info_json TEXT NOT NULL DEFAULT '[]',
+            open_questions_json TEXT NOT NULL DEFAULT '[]',
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending_agent',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_handoff_team_status_created
+            ON handoff_requests (team_id, status, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_handoff_team_user_conv
+            ON handoff_requests (team_id, user_id, conversation_id);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
     ("003", "conversation_contexts", _migration_003_conversation_contexts),
+    ("004", "handoff_requests", _migration_004_handoff_requests),
 ]
 
 

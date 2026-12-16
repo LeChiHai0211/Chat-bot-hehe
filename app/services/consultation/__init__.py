@@ -6,6 +6,7 @@ from app.services.consultation.decision_engine import (
     DecisionResult,
     ResponseDecisionEngine,
 )
+from app.services.consultation.handoff_service import HandoffService, VALID_HANDOFF_STATUSES
 from app.services.consultation.knowledge_catalog import (
     BRAND_DISPLAY_NAME,
     BRAND_SAMPLE_GREETING,
@@ -32,6 +33,7 @@ __all__ = [
     "ConversationContextManager",
     "DecisionResult",
     "ExtractedProductEntities",
+    "HandoffService",
     "KnowledgeCatalogService",
     "ProductCandidate",
     "ProductContextResolver",
@@ -40,4 +42,5 @@ __all__ = [
     "ProductUnderstandingResult",
     "ProductUnderstandingService",
     "ResponseDecisionEngine",
+    "VALID_HANDOFF_STATUSES",
 ]

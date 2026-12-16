@@ -25,6 +25,7 @@ from app.services.cache import SemanticAnswerCache
 from app.services.consultation import (
     ConversationContextManager,
     DecisionResult,
+    HandoffService,
     KnowledgeCatalogService,
     ProductUnderstandingResult,
     ProductUnderstandingService,
@@ -163,6 +164,7 @@ class ChatService:
         product_understanding: ProductUnderstandingService | None = None,
         context_manager: ConversationContextManager | None = None,
         decision_engine: ResponseDecisionEngine | None = None,
+        handoff_service: HandoffService | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
@@ -187,6 +189,7 @@ class ChatService:
             db=db, default_ttl_hours=settings.chat_history_ttl_hours
         )
         self.decision_engine = decision_engine or ResponseDecisionEngine(self.knowledge_catalog)
+        self.handoff_service = handoff_service or HandoffService(db=db)
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -1503,6 +1506,85 @@ class ChatService:
                         conv_ctx=conv_ctx,
                         rag_docs=retrieved_docs,
                     )
+                else:
+                    needs = ResponseDecisionEngine._detect_query_needs(clean_question)
+                    if needs["wants_human"] or needs["is_complaint"]:
+                        decision_res = self.decision_engine.decide(
+                            team_id=team_id,
+                            query=clean_question,
+                            pu_res=None,
+                            conv_ctx=None,
+                            rag_docs=retrieved_docs,
+                        )
+
+                if decision_res is not None and decision_res.decision == "HANDOFF":
+                    related_prods = []
+                    if decision_res.matched_product is not None:
+                        mp = decision_res.matched_product
+                        related_prods.append({"name": mp.name, "sku": mp.sku, "spec_unit": mp.spec_unit})
+                    elif pu_res is not None:
+                        for c in pu_res.candidates[:3]:
+                            related_prods.append({"name": c.name, "sku": c.sku, "spec_unit": c.spec_unit})
+
+                    ho_error: str | None = None
+                    try:
+                        ho = self.handoff_service.create_handoff(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            customer_need=clean_question,
+                            reason=decision_res.handoff_reason or "Chuyển nhân viên hỗ trợ",
+                            related_products=related_prods,
+                            confirmed_info=decision_res.verified_facts,
+                            open_questions=decision_res.missing_information,
+                        )
+                        handoff_answer = (
+                            f"{decision_res.controlled_fallback_reply} "
+                            f"(Mã yêu cầu: {ho['id']})."
+                        )
+                    except Exception:
+                        ho_error = "handoff_db_error"
+                        logger.exception(
+                            "Failed persisting handoff_requests for team=%s user=%s conv=%s",
+                            team_id,
+                            clean_user_id,
+                            clean_conv_id,
+                        )
+                        handoff_answer = (
+                            "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
+                            "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp hotline của DT Food ạ."
+                        )
+
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_assistant = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=handoff_answer,
+                    )
+                    _record_metric(error_type=ho_error)
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        welcome_message=(
+                            self.settings.first_time_greeting_with_question_text
+                            if (is_brand_new and not greeting_already_sent)
+                            else None
+                        ),
+                        answer=handoff_answer,
+                        sources=sources,
+                        created_at=saved_assistant["created_at"],
+                    )
+
+                if decision_res is not None and pu_res is not None:
                     decision_block = (
                         f"# QUYẾT ĐỊNH TƯ VẤN: {decision_res.decision}\n"
                         f"- Lý do: {decision_res.reason}\n"

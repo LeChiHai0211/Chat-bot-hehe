@@ -38,8 +38,9 @@ class ResponseDecisionEngine:
         "cho gap nguoi", "ket noi nhan vien", "chuyen nhan vien", "ho tro truc tiep",
     )
     _COMPLAINT_MARKERS = (
-        "khieu nai", "be vo", "vo nat", "hong hang", "hang gia", "lua dao",
+        "khieu nai", "be vo", "vo nat", "hong hang", "bi hong", "hang gia", "lua dao",
         "hoan tien", "den bu", "te qua", "that vong", "sai don",
+        "giao thieu", "thieu san pham", "sai gia", "tinh sai",
     )
 
     def __init__(self, catalog: KnowledgeCatalogService) -> None:

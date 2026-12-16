@@ -21,6 +21,7 @@ from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
 from app.services.consultation import (
     ConversationContextManager,
+    HandoffService,
     KnowledgeCatalogService,
     ProductUnderstandingService,
     ResponseDecisionEngine,
@@ -189,6 +190,7 @@ def create_app(
             db=db, default_ttl_hours=resolved_settings.chat_history_ttl_hours
         )
         decision_engine = ResponseDecisionEngine(catalog=knowledge_catalog)
+        handoff_service = HandoffService(db=db)
 
         chat_service = ChatService(
             db=db,
@@ -205,6 +207,7 @@ def create_app(
             product_understanding=product_understanding,
             context_manager=context_manager,
             decision_engine=decision_engine,
+            handoff_service=handoff_service,
         )
 
         messenger_queue_store = MessengerQueueStore(
@@ -231,6 +234,7 @@ def create_app(
         fastapi_app.state.product_understanding = product_understanding
         fastapi_app.state.context_manager = context_manager
         fastapi_app.state.decision_engine = decision_engine
+        fastapi_app.state.handoff_service = handoff_service
         fastapi_app.state.order_draft_service = order_draft_service
         fastapi_app.state.order_service = order_service
         fastapi_app.state.outbox_worker = outbox_worker
