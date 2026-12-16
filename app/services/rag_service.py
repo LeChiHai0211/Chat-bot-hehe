@@ -1,11 +1,15 @@
-"""Per-team FAISS vector store management and semantic retrieval."""
+"""Per-team FAISS vector store management, BM25 lexical index, and RRF hybrid retrieval."""
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import threading
-from collections import defaultdict
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +22,74 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.db import Database
 
 
+def strip_vietnamese_accents(text: str) -> str:
+    """Convert Vietnamese text to accent-stripped lowercase/preserved form."""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    normalized = unicodedata.normalize("NFD", replaced)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+
+
+class _E5PrefixEmbeddings(Embeddings):
+    """Adds E5 'passage: ' / 'query: ' prefixes when using multilingual-e5 models."""
+
+    def __init__(self, inner: Embeddings) -> None:
+        self._inner = inner
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        prefixed = [
+            text if text.startswith("passage: ") else f"passage: {text}"
+            for text in texts
+        ]
+        return self._inner.embed_documents(prefixed)
+
+    def embed_query(self, text: str) -> list[float]:
+        prefixed = text if text.startswith("query: ") else f"query: {text}"
+        return self._inner.embed_query(prefixed)
+
+
+@dataclass
+class _BM25Corpus:
+    """In-memory Okapi BM25 index for a team's chunks."""
+
+    docs: list[Document]
+    doc_tf: list[Counter[str]]
+    doc_ascii_tf: list[Counter[str]]
+    doc_lens: list[int]
+    doc_ascii_lens: list[int]
+    avgdl: float
+    avgdl_ascii: float
+    df: Counter[str]
+    df_ascii: Counter[str]
+    title_tokens: list[set[str]]
+    title_ascii_tokens: list[set[str]]
+    bigrams: list[set[tuple[str, str]]]
+    ascii_bigrams: list[set[tuple[str, str]]]
+
+
 class RAGService:
-    """Manages per-team FAISS vector indexes backed by SQLite knowledge items."""
+    """Manages per-team FAISS + BM25 indexes backed by SQLite knowledge items."""
+
+    _PHONETIC_PREFIXES = {
+        "tr": ("ch",),
+        "ch": ("tr",),
+        "s": ("x",),
+        "x": ("s",),
+        "l": ("n",),
+        "n": ("l",),
+        "d": ("r", "gi"),
+        "r": ("d", "gi"),
+        "gi": ("d", "r"),
+    }
+    _LEXICAL_STOPWORDS = {
+        "anh", "chị", "em", "ạ", "có", "bán", "cho", "hỏi", "muốn", "tư", "vấn",
+        "sản", "phẩm", "này", "coi", "xem", "giúp", "mình", "công", "ty", "là",
+        "của", "với", "về", "một", "những", "các", "nào", "nhé", "khách", "hàng",
+        "shop", "ad", "admin", "ơi", "nha", "nhỉ", "nhi", "alo", "hello", "helo",
+        "hi", "chào", "xin", "bạn", "vậy", "thế", "dạ", "vâng", "ok", "cảm", "ơn",
+    }
+    _LEXICAL_STOPWORDS_ASCII = {
+        strip_vietnamese_accents(word) for word in _LEXICAL_STOPWORDS
+    }
 
     def __init__(
         self,
@@ -36,9 +106,19 @@ class RAGService:
         self._locks_guard = threading.Lock()
         self._team_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._indexes: dict[str, FAISS] = {}
+        self._team_vocabulary: dict[str, set[str]] = {}
+        self._team_ascii_vocabulary: dict[str, set[str]] = {}
+        self._team_chunks: dict[str, list[Document]] = {}
+        self._team_bm25: dict[str, _BM25Corpus] = {}
         self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=1000,
-            chunk_overlap=200,
+            chunk_overlap=150,
+            separators=["\n\n", "\n", ". ", " ", ""],
+        )
+        self._faq_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1200,
+            chunk_overlap=150,
+            separators=["\n\n", "\n", ". ", " ", ""],
         )
 
     def _get_team_lock(self, team_id: str) -> threading.Lock:
@@ -50,42 +130,352 @@ class RAGService:
             return self._embeddings
         with self._embed_lock:
             if self._embeddings is None:
-                self._embeddings = HuggingFaceEmbeddings(model_name=self.embedding_model)
+                base_embeddings = HuggingFaceEmbeddings(model_name=self.embedding_model)
+                if "e5" in self.embedding_model.lower():
+                    self._embeddings = _E5PrefixEmbeddings(base_embeddings)
+                else:
+                    self._embeddings = base_embeddings
             return self._embeddings
+
+    def warmup(self, team_id: str | None = None) -> None:
+        """Preload embedding weights and optionally load a team's FAISS/BM25 indexes."""
+        self._get_embeddings()
+        if not team_id:
+            return
+        lock = self._get_team_lock(team_id)
+        with lock:
+            if team_id not in self._indexes:
+                index_dir = self._team_index_dir(team_id)
+                if (index_dir / "index.faiss").exists():
+                    self._indexes[team_id] = FAISS.load_local(
+                        str(index_dir),
+                        self._get_embeddings(),
+                        allow_dangerous_deserialization=True,
+                    )
+            self._get_team_vocabularies(team_id)
+            self._get_bm25_corpus(team_id)
 
     def _team_index_dir(self, team_id: str) -> Path:
         safe_team = re.sub(r"[^A-Za-z0-9._-]", "_", team_id.strip()) or "default"
         return self.faiss_dir / safe_team
 
+    @staticmethod
+    def _ordered_tokens(text: str) -> list[str]:
+        return re.findall(r"[^\W_]+", text.lower(), flags=re.UNICODE)
+
+    @classmethod
+    def _ordered_ascii_tokens(cls, text: str) -> list[str]:
+        return re.findall(r"[^\W_]+", strip_vietnamese_accents(text.lower()), flags=re.UNICODE)
+
+    @classmethod
+    def _tokens(cls, text: str) -> set[str]:
+        return set(cls._ordered_tokens(text))
+
+    @classmethod
+    def _filter_bm25_tokens(cls, tokens: list[str], stopwords: set[str]) -> list[str]:
+        filtered = [tok for tok in tokens if len(tok) >= 2 and tok not in stopwords]
+        return filtered if filtered else [tok for tok in tokens if tok not in stopwords]
+
+    def _split_item_to_chunks(self, item: dict[str, Any], team_id: str) -> list[Document]:
+        """Split a knowledge item into structure-aware chunks shared by FAISS and BM25."""
+        title = str(item.get("title", "")).strip()
+        content = str(item.get("content", "")).strip()
+        item_type = str(item.get("item_type", "document")).strip() or "document"
+        if not title and not content:
+            return []
+
+        metadata = {
+            "id": item["id"],
+            "title": title,
+            "item_type": item_type,
+            "team_id": team_id,
+        }
+
+        if item_type == "faq":
+            sections = (
+                [sec.strip() for sec in content.split("\n\n---\n\n") if sec.strip()]
+                if "\n\n---\n\n" in content
+                else [content]
+            )
+            faq_docs: list[Document] = []
+            for sec in sections:
+                sec_text = (
+                    sec
+                    if not title or sec.lower().startswith(title.lower())
+                    else f"{title}\n\n{sec}"
+                )
+                if len(sec_text) <= 1800:
+                    faq_docs.append(Document(page_content=sec_text, metadata=dict(metadata)))
+                else:
+                    split_docs = self._faq_splitter.split_documents(
+                        [Document(page_content=sec_text, metadata=dict(metadata))]
+                    )
+                    for idx, chunk in enumerate(split_docs):
+                        chunk_text = chunk.page_content.strip()
+                        if idx > 0 and title and not chunk_text.startswith(f"[{title}]") and not chunk_text.startswith(title):
+                            chunk_text = f"[{title}]\n{chunk_text}"
+                        faq_docs.append(Document(page_content=chunk_text, metadata=dict(metadata)))
+            return faq_docs
+
+        raw_text = f"{title}\n\n{content}".strip() if title and content else (title or content)
+        split_docs = self._splitter.split_documents(
+            [Document(page_content=raw_text, metadata=dict(metadata))]
+        )
+        result_docs: list[Document] = []
+        for idx, chunk in enumerate(split_docs):
+            chunk_text = chunk.page_content.strip()
+            if idx > 0 and title and not chunk_text.startswith(f"[{title}]") and not chunk_text.startswith(title):
+                chunk_text = f"[{title}]\n{chunk_text}"
+            result_docs.append(Document(page_content=chunk_text, metadata=dict(metadata)))
+        return result_docs
+
+    def _build_chunks_for_items(
+        self,
+        items: list[dict[str, Any]],
+        team_id: str,
+    ) -> list[Document]:
+        chunks: list[Document] = []
+        for item in items:
+            chunks.extend(self._split_item_to_chunks(item, team_id))
+        return chunks
+
+    def _build_bm25_corpus(self, chunks: list[Document]) -> _BM25Corpus:
+        doc_tf: list[Counter[str]] = []
+        doc_ascii_tf: list[Counter[str]] = []
+        doc_lens: list[int] = []
+        doc_ascii_lens: list[int] = []
+        df: Counter[str] = Counter()
+        df_ascii: Counter[str] = Counter()
+        title_tokens_list: list[set[str]] = []
+        title_ascii_tokens_list: list[set[str]] = []
+        bigrams_list: list[set[tuple[str, str]]] = []
+        ascii_bigrams_list: list[set[tuple[str, str]]] = []
+
+        for doc in chunks:
+            tokens = self._filter_bm25_tokens(
+                self._ordered_tokens(doc.page_content),
+                self._LEXICAL_STOPWORDS,
+            )
+            ascii_tokens = self._filter_bm25_tokens(
+                self._ordered_ascii_tokens(doc.page_content),
+                self._LEXICAL_STOPWORDS_ASCII,
+            )
+            tf = Counter(tokens)
+            ascii_tf = Counter(ascii_tokens)
+            doc_tf.append(tf)
+            doc_ascii_tf.append(ascii_tf)
+            doc_lens.append(len(tokens))
+            doc_ascii_lens.append(len(ascii_tokens))
+            df.update(tf.keys())
+            df_ascii.update(ascii_tf.keys())
+
+            title_str = str((doc.metadata or {}).get("title", ""))
+            title_tokens_list.append(
+                set(self._filter_bm25_tokens(self._ordered_tokens(title_str), self._LEXICAL_STOPWORDS))
+            )
+            title_ascii_tokens_list.append(
+                set(self._filter_bm25_tokens(self._ordered_ascii_tokens(title_str), self._LEXICAL_STOPWORDS_ASCII))
+            )
+            bigrams_list.append(
+                {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
+            )
+            ascii_bigrams_list.append(
+                {(ascii_tokens[i], ascii_tokens[i + 1]) for i in range(len(ascii_tokens) - 1)}
+            )
+
+        num_docs = len(chunks)
+        avgdl = (sum(doc_lens) / num_docs) if num_docs else 1.0
+        avgdl_ascii = (sum(doc_ascii_lens) / num_docs) if num_docs else 1.0
+
+        return _BM25Corpus(
+            docs=chunks,
+            doc_tf=doc_tf,
+            doc_ascii_tf=doc_ascii_tf,
+            doc_lens=doc_lens,
+            doc_ascii_lens=doc_ascii_lens,
+            avgdl=avgdl or 1.0,
+            avgdl_ascii=avgdl_ascii or 1.0,
+            df=df,
+            df_ascii=df_ascii,
+            title_tokens=title_tokens_list,
+            title_ascii_tokens=title_ascii_tokens_list,
+            bigrams=bigrams_list,
+            ascii_bigrams=ascii_bigrams_list,
+        )
+
+    def _populate_vocabularies(
+        self,
+        team_id: str,
+        items: list[dict[str, Any]],
+    ) -> tuple[set[str], set[str]]:
+        vocabulary: set[str] = set()
+        ascii_vocabulary: set[str] = set()
+        for item in items:
+            combined = f"{item['title']}\n{item['content']}"
+            vocabulary.update(self._ordered_tokens(combined))
+            ascii_vocabulary.update(self._ordered_ascii_tokens(combined))
+        self._team_vocabulary[team_id] = vocabulary
+        self._team_ascii_vocabulary[team_id] = ascii_vocabulary
+        return vocabulary, ascii_vocabulary
+
+    def _get_team_vocabularies(self, team_id: str) -> tuple[set[str], set[str]]:
+        vocabulary = self._team_vocabulary.get(team_id)
+        ascii_vocabulary = self._team_ascii_vocabulary.get(team_id)
+        if vocabulary is None or ascii_vocabulary is None:
+            items = self.db.get_active_indexable_items(team_id)
+            return self._populate_vocabularies(team_id, items)
+        return vocabulary, ascii_vocabulary
+
+    def _get_team_chunks(self, team_id: str) -> list[Document]:
+        chunks = self._team_chunks.get(team_id)
+        if chunks is None:
+            items = self.db.get_active_indexable_items(team_id)
+            chunks = self._build_chunks_for_items(items, team_id)
+            self._team_chunks[team_id] = chunks
+            self._team_bm25[team_id] = self._build_bm25_corpus(chunks)
+        return chunks
+
+    def _get_bm25_corpus(self, team_id: str) -> _BM25Corpus:
+        corpus = self._team_bm25.get(team_id)
+        if corpus is None:
+            chunks = self._get_team_chunks(team_id)
+            corpus = self._team_bm25.get(team_id) or self._build_bm25_corpus(chunks)
+            self._team_bm25[team_id] = corpus
+        return corpus
+
+    def _bm25_search(self, team_id: str, query: str, k: int) -> list[Document]:
+        corpus = self._get_bm25_corpus(team_id)
+        if not corpus.docs or k <= 0:
+            return []
+
+        q_tokens = self._filter_bm25_tokens(
+            self._ordered_tokens(query),
+            self._LEXICAL_STOPWORDS,
+        )
+        q_ascii_tokens = self._filter_bm25_tokens(
+            self._ordered_ascii_tokens(query),
+            self._LEXICAL_STOPWORDS_ASCII,
+        )
+        if not q_tokens and not q_ascii_tokens:
+            return []
+
+        q_token_set = set(q_tokens)
+        q_ascii_set = set(q_ascii_tokens)
+        q_bigrams = {(q_tokens[i], q_tokens[i + 1]) for i in range(len(q_tokens) - 1)}
+        q_ascii_bigrams = {
+            (q_ascii_tokens[i], q_ascii_tokens[i + 1])
+            for i in range(len(q_ascii_tokens) - 1)
+        }
+
+        num_docs = len(corpus.docs)
+        k1 = 1.5
+        b = 0.75
+        scored: list[tuple[float, Document]] = []
+
+        for idx, doc in enumerate(corpus.docs):
+            tf_map = corpus.doc_tf[idx]
+            ascii_tf_map = corpus.doc_ascii_tf[idx]
+
+            bm25_accented = 0.0
+            dl = corpus.doc_lens[idx] or 1
+            for term in q_token_set:
+                tf = tf_map.get(term, 0)
+                if tf <= 0:
+                    continue
+                df = corpus.df.get(term, 0)
+                idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
+                denom = tf + k1 * (1.0 - b + b * dl / corpus.avgdl)
+                bm25_accented += idf * ((tf * (k1 + 1.0)) / denom)
+
+            bm25_ascii = 0.0
+            dl_ascii = corpus.doc_ascii_lens[idx] or 1
+            for term in q_ascii_set:
+                tf = ascii_tf_map.get(term, 0)
+                if tf <= 0:
+                    continue
+                df = corpus.df_ascii.get(term, 0)
+                idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
+                denom = tf + k1 * (1.0 - b + b * dl_ascii / corpus.avgdl_ascii)
+                bm25_ascii += idf * ((tf * (k1 + 1.0)) / denom)
+
+            if bm25_accented <= 0.0 and bm25_ascii <= 0.0:
+                continue
+
+            title_overlap = len(q_token_set & corpus.title_tokens[idx])
+            title_ascii_overlap = len(q_ascii_set & corpus.title_ascii_tokens[idx])
+            bigram_overlap = len(q_bigrams & corpus.bigrams[idx])
+            ascii_bigram_overlap = len(q_ascii_bigrams & corpus.ascii_bigrams[idx])
+
+            score = (
+                bm25_accented
+                + 0.7 * bm25_ascii
+                + 0.5 * max(title_overlap, title_ascii_overlap)
+                + 0.35 * max(bigram_overlap, ascii_bigram_overlap)
+            )
+            scored.append((score, doc))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [doc for _, doc in scored[:k]]
+
+    def _correct_query(self, team_id: str, query: str) -> tuple[str, list[tuple[str, str]]]:
+        vocabulary, ascii_vocabulary = self._get_team_vocabularies(team_id)
+        corrections: list[tuple[str, str]] = []
+        corrected_tokens: list[str] = []
+
+        for token in re.findall(r"[^\W_]+|[^\w\s]", query.lower(), flags=re.UNICODE):
+            if not token.isalnum() or len(token) < 3:
+                corrected_tokens.append(token)
+                continue
+
+            ascii_token = strip_vietnamese_accents(token)
+            if token in vocabulary or ascii_token in ascii_vocabulary:
+                corrected_tokens.append(token)
+                continue
+
+            phonetic_matches = [
+                prefix + token[len(source_prefix):]
+                for source_prefix, prefixes in RAGService._PHONETIC_PREFIXES.items()
+                if token.startswith(source_prefix)
+                for prefix in prefixes
+                if prefix + token[len(source_prefix):] in vocabulary
+            ]
+            matches = phonetic_matches
+            if not matches and len(token) >= 4:
+                matches = get_close_matches(
+                    token,
+                    vocabulary,
+                    n=1,
+                    cutoff=0.78,
+                )
+
+            if matches and abs(len(matches[0]) - len(token)) <= 1:
+                corrections.append((token, matches[0]))
+                corrected_tokens.append(matches[0])
+            else:
+                corrected_tokens.append(token)
+
+        return " ".join(corrected_tokens), corrections
+
     def _rebuild_team_index_unlocked(self, team_id: str) -> int:
-        """Rebuild and persist the FAISS index for ``team_id`` (caller holds team lock)."""
+        """Rebuild and persist the FAISS + BM25 index for ``team_id`` (caller holds team lock)."""
         items = self.db.get_active_indexable_items(team_id)
         index_dir = self._team_index_dir(team_id)
 
         if not items:
             self._indexes.pop(team_id, None)
+            self._team_vocabulary.pop(team_id, None)
+            self._team_ascii_vocabulary.pop(team_id, None)
+            self._team_chunks.pop(team_id, None)
+            self._team_bm25.pop(team_id, None)
             if index_dir.exists():
                 shutil.rmtree(index_dir, ignore_errors=True)
             return 0
 
-        raw_docs: list[Document] = []
-        for item in items:
-            text = f"{item['title']}\n\n{item['content']}".strip()
-            if not text:
-                continue
-            raw_docs.append(
-                Document(
-                    page_content=text,
-                    metadata={
-                        "id": item["id"],
-                        "title": item["title"],
-                        "item_type": item["item_type"],
-                        "team_id": team_id,
-                    },
-                )
-            )
+        self._populate_vocabularies(team_id, items)
+        chunks = self._build_chunks_for_items(items, team_id)
+        self._team_chunks[team_id] = chunks
+        self._team_bm25[team_id] = self._build_bm25_corpus(chunks)
 
-        chunks = self._splitter.split_documents(raw_docs) if raw_docs else []
         if not chunks:
             self._indexes.pop(team_id, None)
             if index_dir.exists():
@@ -102,13 +492,20 @@ class RAGService:
         return len(chunks)
 
     def rebuild_team_index(self, team_id: str) -> int:
-        """Rebuild and persist the FAISS index for ``team_id`` from active non-prompt items."""
+        """Rebuild and persist the FAISS + BM25 index for ``team_id`` from active non-prompt items."""
         lock = self._get_team_lock(team_id)
         with lock:
             return self._rebuild_team_index_unlocked(team_id)
 
-    def search(self, team_id: str, query: str, k: int = 8) -> list[Document]:
-        """Search a team's FAISS index and return top-k matching Documents."""
+    def search(
+        self,
+        team_id: str,
+        query: str,
+        k: int = 8,
+        *,
+        typo_query: str | None = None,
+    ) -> list[Document]:
+        """Search a team's BM25 + FAISS indexes via Reciprocal Rank Fusion (RRF)."""
         if not query or not query.strip() or k <= 0:
             return []
 
@@ -132,4 +529,84 @@ class RAGService:
                     if vectorstore is None:
                         return []
 
-            return vectorstore.similarity_search(query, k=k)
+            if typo_query is not None:
+                _, corrections = self._correct_query(team_id, typo_query)
+                corrected_query = query
+                for original, corrected in corrections:
+                    corrected_query = re.sub(
+                        rf"(?<!\w){re.escape(original)}(?!\w)",
+                        corrected,
+                        corrected_query,
+                        flags=re.IGNORECASE | re.UNICODE,
+                    )
+            else:
+                corrected_query, corrections = self._correct_query(team_id, query)
+
+            candidate_k = max(k * 3, 12)
+            rrf_k = 60
+            fused_scores: dict[tuple[str, str], float] = defaultdict(float)
+            fused_docs: dict[tuple[str, str], Document] = {}
+            corrected_keys: set[tuple[str, str]] = set()
+
+            def _accumulate(docs: list[Document], weight: float, from_corrected: bool) -> None:
+                for rank, doc in enumerate(docs, start=1):
+                    meta = doc.metadata or {}
+                    key = (str(meta.get("id", "")), doc.page_content)
+                    fused_scores[key] += weight / (rrf_k + rank)
+                    if key not in fused_docs:
+                        fused_docs[key] = doc
+                    if from_corrected:
+                        corrected_keys.add(key)
+
+            def _faiss_candidates(search_text: str) -> list[Document]:
+                scored_docs = vectorstore.similarity_search_with_score(
+                    search_text,
+                    k=candidate_k,
+                )
+                if not scored_docs:
+                    return []
+                min_dist = min(float(score) for _, score in scored_docs)
+                cutoff = max(min_dist * 1.5, 1.5)
+                return [
+                    doc
+                    for doc, score in scored_docs
+                    if float(score) <= cutoff
+                ]
+
+            bm25_docs = self._bm25_search(team_id, corrected_query, candidate_k)
+
+            vocabulary, ascii_vocabulary = self._get_team_vocabularies(team_id)
+            q_tokens = self._ordered_tokens(corrected_query)
+            is_unaccented_vietnamese = (
+                strip_vietnamese_accents(corrected_query) == corrected_query
+                and any(
+                    tok not in vocabulary and tok in ascii_vocabulary
+                    for tok in q_tokens
+                )
+            )
+            bm25_weight = 1.5 if (is_unaccented_vietnamese and bm25_docs) else 1.0
+            faiss_weight = 0.4 if (is_unaccented_vietnamese and bm25_docs) else 1.0
+
+            _accumulate(bm25_docs, weight=bm25_weight, from_corrected=bool(corrections))
+
+            faiss_corrected_docs = _faiss_candidates(corrected_query)
+            _accumulate(faiss_corrected_docs, weight=faiss_weight, from_corrected=bool(corrections))
+
+            if corrected_query.strip().lower() != query.strip().lower():
+                faiss_raw_docs = _faiss_candidates(query)
+                _accumulate(faiss_raw_docs, weight=0.5 * faiss_weight, from_corrected=False)
+
+            ranked_keys = sorted(
+                fused_scores.keys(),
+                key=lambda key: fused_scores[key],
+                reverse=True,
+            )[:k]
+
+            results: list[Document] = []
+            for key in ranked_keys:
+                doc = fused_docs[key]
+                metadata = dict(doc.metadata or {})
+                if corrections and key in corrected_keys:
+                    metadata["query_corrections"] = corrections
+                results.append(Document(page_content=doc.page_content, metadata=metadata))
+            return results

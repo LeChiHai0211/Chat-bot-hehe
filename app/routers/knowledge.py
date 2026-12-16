@@ -21,7 +21,7 @@ def _get_knowledge_service(request: Request) -> KnowledgeService:
 
 
 @router.get("", response_model=KnowledgeListResponse)
-async def list_knowledge_items(
+def list_knowledge_items(
     request: Request,
     item_type: KnowledgeType | None = None,
     search: str | None = None,
@@ -42,17 +42,27 @@ async def list_knowledge_items(
 
 
 @router.post("", response_model=KnowledgeResponse, status_code=status.HTTP_201_CREATED)
-async def create_knowledge_item(
+def create_knowledge_item(
     payload: KnowledgeCreate,
     request: Request,
+    sync_index: bool = Query(True),
     team: TeamContext = Depends(require_team_auth),
 ) -> KnowledgeResponse:
     service = _get_knowledge_service(request)
-    return service.create_item(team.team_id, payload)
+    return service.create_item(team.team_id, payload, sync_index=sync_index)
+
+
+@router.post("/reindex")
+def reindex_knowledge(
+    request: Request,
+    team: TeamContext = Depends(require_team_auth),
+) -> dict[str, str | int]:
+    chunks = request.app.state.rag_service.rebuild_team_index(team.team_id)
+    return {"team_id": team.team_id, "chunks": chunks}
 
 
 @router.get("/{knowledge_id}", response_model=KnowledgeResponse)
-async def get_knowledge_item(
+def get_knowledge_item(
     knowledge_id: str,
     request: Request,
     team: TeamContext = Depends(require_team_auth),
@@ -68,14 +78,15 @@ async def get_knowledge_item(
 
 
 @router.put("/{knowledge_id}", response_model=KnowledgeResponse)
-async def update_knowledge_item(
+def update_knowledge_item(
     knowledge_id: str,
     payload: KnowledgeUpdate,
     request: Request,
+    sync_index: bool = Query(True),
     team: TeamContext = Depends(require_team_auth),
 ) -> KnowledgeResponse:
     service = _get_knowledge_service(request)
-    item = service.update_item(team.team_id, knowledge_id, payload)
+    item = service.update_item(team.team_id, knowledge_id, payload, sync_index=sync_index)
     if item is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -85,13 +96,14 @@ async def update_knowledge_item(
 
 
 @router.delete("/{knowledge_id}", response_model=DeleteResponse)
-async def delete_knowledge_item(
+def delete_knowledge_item(
     knowledge_id: str,
     request: Request,
+    sync_index: bool = Query(True),
     team: TeamContext = Depends(require_team_auth),
 ) -> DeleteResponse:
     service = _get_knowledge_service(request)
-    deleted = service.delete_item(team.team_id, knowledge_id)
+    deleted = service.delete_item(team.team_id, knowledge_id, sync_index=sync_index)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

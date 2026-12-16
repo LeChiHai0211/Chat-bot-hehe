@@ -48,14 +48,28 @@ class Settings(BaseSettings):
     faiss_dir: str = "storage/faiss"
     data_dir: str = "data"
     seed_on_startup: bool = True
+    warmup_on_startup: bool = True
 
     rag_top_k: int = 4
     rag_max_context_chars: int = 3200
     chat_history_limit: int = 10
+    chat_history_ttl_hours: float = 6.0
+
+    first_time_greeting_text: str = (
+        "Dạ em chào anh/chị ạ! Em là Trợ lý AI của Siêu Thị DT, rất vui được hỗ trợ anh/chị. "
+        "Anh/chị đang cần tư vấn sản phẩm hay thông tin gì ạ?"
+    )
+    first_time_greeting_with_question_text: str = (
+        "Dạ em chào anh/chị ạ! Em là Trợ lý AI của Siêu Thị DT, rất vui được hỗ trợ anh/chị. "
+        "Em đã nhận được tin nhắn và đang kiểm tra thông tin trả lời anh/chị ngay ạ!"
+    )
 
     enable_messenger: bool = False
     page_access_token: str = ""
     verify_token: str = ""
+    messenger_app_secret: str = ""
+
+    cors_origins: str = "*"
 
     enable_google_sheet: bool = False
     google_sheet_id: str = ""
@@ -78,6 +92,13 @@ class Settings(BaseSettings):
         if url.lower().endswith(suffix):
             url = url[: -len(suffix)].rstrip("/")
         return url
+
+    def parse_cors_origins(self) -> list[str]:
+        """Parse comma-separated CORS origins, defaulting to wildcard if empty."""
+        origins = [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+        if not origins or "*" in origins:
+            return ["*"]
+        return origins
 
     def parse_api_keys(self) -> dict[str, str]:
         """Parse configured team API keys into an ``{api_key: team_id}`` mapping."""

@@ -1,11 +1,11 @@
 import logging
-import re
 from datetime import datetime
 from pathlib import Path
 
 from langchain_core.tools import BaseTool, tool
 
 from app.config import Settings
+from app.services.validators import validate_address, validate_phone_number
 
 logger = logging.getLogger(__name__)
 
@@ -35,18 +35,19 @@ def build_order_tool(settings: Settings) -> BaseTool | None:
         product_name: str,
         quantity: int,
         total_amount: str,
+        payment_method: str = "",
     ) -> str:
         """
         Ghi đơn hàng mới vào Google Sheet sau khi khách hàng đã xem tóm tắt và xác nhận đồng ý đặt đơn.
         Chỉ gọi hàm này khi khách đã xác nhận đồng ý.
         """
-        clean_phone = re.sub(r"[\s\.\-]", "", str(phone_number))
-        if not re.fullmatch(r"0\d{9}", clean_phone):
-            return (
-                f"LỖI: Số điện thoại '{phone_number}' chưa hợp lệ "
-                "(phải bắt đầu bằng số 0 và có đúng 10 chữ số). "
-                "Hãy yêu cầu khách nhập lại số điện thoại đủ 10 số."
-            )
+        phone_res = validate_phone_number(phone_number)
+        if not phone_res.is_valid:
+            return f"LỖI: {phone_res.error}"
+
+        addr_res = validate_address(address)
+        if not addr_res.is_valid:
+            return f"LỖI: {addr_res.error}"
 
         try:
             import gspread
@@ -67,11 +68,12 @@ def build_order_tool(settings: Settings) -> BaseTool | None:
             row_data = [
                 now_str,
                 customer_name.strip(),
-                f"'{clean_phone}",
+                f"'{phone_res.normalized}",
                 address.strip(),
                 product_name.strip(),
                 int(quantity),
                 str(total_amount).strip(),
+                payment_method.strip() or "Chưa xác định",
                 "Mới",
             ]
             worksheet.append_row(row_data, value_input_option="USER_ENTERED")

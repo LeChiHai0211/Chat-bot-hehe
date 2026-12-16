@@ -6,13 +6,15 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments & caches
+# Virtual environments, editor & caches
 .venv
+.vscode/
 .pytest_cache/
+~$*
 
 # Secrets & local runtime data
 .env
 credentials.json
 storage/
 faiss_index/
-data
+/data/

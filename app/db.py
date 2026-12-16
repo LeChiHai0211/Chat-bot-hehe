@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -467,49 +467,41 @@ class Database:
         user_id: str,
         conversation_id: str,
         limit: int = 20,
+        *,
+        max_age_hours: float | None = None,
     ) -> list[dict[str, Any]]:
         """Return up to ``limit`` most recent messages in chronological order."""
         if limit <= 0:
             return []
 
+        clauses = ["team_id = ?", "user_id = ?", "conversation_id = ?"]
+        params: list[Any] = [team_id, user_id, conversation_id]
+        if max_age_hours is not None and max_age_hours > 0:
+            cutoff_iso = (
+                datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+            ).isoformat()
+            clauses.append("created_at >= ?")
+            params.append(cutoff_iso)
+
+        where_sql = " AND ".join(clauses)
+        params.append(limit)
+
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM (
                         SELECT * FROM chat_messages
-                        WHERE team_id = ? AND user_id = ? AND conversation_id = ?
+                        WHERE {where_sql}
                         ORDER BY id DESC
                         LIMIT ?
                     )
                     ORDER BY id ASC
                     """,
-                    (team_id, user_id, conversation_id, limit),
+                    params,
                 ).fetchall()
                 return [self._row_to_message(r) for r in rows]
-            finally:
-                self._close_conn(conn)
-
-    def has_assistant_message(
-        self,
-        team_id: str,
-        user_id: str,
-        conversation_id: str,
-    ) -> bool:
-        """Return True if the assistant has already replied in this conversation."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    """
-                    SELECT 1 FROM chat_messages
-                    WHERE team_id = ? AND user_id = ? AND conversation_id = ? AND role = 'assistant'
-                    LIMIT 1
-                    """,
-                    (team_id, user_id, conversation_id),
-                ).fetchone()
-                return row is not None
             finally:
                 self._close_conn(conn)
 
