@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -37,9 +39,10 @@ class GoogleSheetOrderSink(OrderSink):
 
     ORDER_ID_HEADER = "MaDonHang"
 
-    def __init__(self, *, sheet_id: str, credentials_path: str) -> None:
+    def __init__(self, *, sheet_id: str, credentials_path: str = "", credentials_json: str = "") -> None:
         self._sheet_id = sheet_id
         self._credentials_path = credentials_path
+        self._credentials_json = credentials_json
         self._caps = OrderSinkCapabilities(
             provider_name="google_sheet",
             destination_name="google_sheet",
@@ -55,13 +58,16 @@ class GoogleSheetOrderSink(OrderSink):
         return self._caps
 
     def _open_worksheet(self) -> tuple[Any, str | None]:
-        cred_file = Path(self._credentials_path)
-        if not self._sheet_id or not cred_file.exists():
-            return None, "Thiếu GOOGLE_SHEET_ID hoặc credentials.json."
-
         import gspread
 
-        gc = gspread.service_account(filename=str(cred_file))
+        if self._credentials_json.strip() and self._sheet_id:
+            cred_dict = parse_google_credentials_json(self._credentials_json)
+            gc = gspread.service_account_from_dict(cred_dict)
+        else:
+            cred_file = Path(self._credentials_path)
+            if not self._sheet_id or not cred_file.exists():
+                return None, "Thiếu GOOGLE_SHEET_ID hoặc credentials.json."
+            gc = gspread.service_account(filename=str(cred_file))
         sh = gc.open_by_key(self._sheet_id)
         try:
             ws = sh.worksheet("DonHang")
@@ -249,23 +255,85 @@ class WebhookOrderSink(OrderSink):
             )
 
 
+def parse_google_credentials_json(raw: str) -> dict[str, Any]:
+    """Parse Google service-account credentials from a raw JSON or base64-encoded JSON string."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValueError("Empty credentials JSON string")
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    try:
+        decoded = base64.b64decode(cleaned, validate=True).decode("utf-8")
+        parsed = json.loads(decoded)
+        if isinstance(parsed, dict):
+            return parsed
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("GOOGLE_CREDENTIALS_JSON is neither valid JSON nor base64-encoded JSON") from exc
+
+    raise ValueError("GOOGLE_CREDENTIALS_JSON must decode to a JSON object")
+
+
+def _resolve_gspread_credentials(
+    settings: Settings,
+) -> tuple[dict[str, Any] | None, Path | None, str | None]:
+    """Resolve Google Sheet credentials as ``(cred_dict, cred_path, error_code)``."""
+    raw_json = (settings.google_credentials_json or "").strip()
+    if raw_json:
+        try:
+            cred_dict = parse_google_credentials_json(raw_json)
+            return (cred_dict, None, None)
+        except ValueError as exc:
+            logger.warning("Invalid GOOGLE_CREDENTIALS_JSON: %s", exc)
+            return (None, None, "invalid_credentials_json")
+
+    cred_path_str = (settings.google_credentials_path or "").strip()
+    if not cred_path_str:
+        return (None, None, "not_configured")
+
+    credentials_path = Path(cred_path_str)
+    if not credentials_path.exists():
+        return (None, None, "credentials_not_found")
+
+    return (None, credentials_path, None)
+
+
+def _open_gspread_client(
+    gspread_module: Any,
+    cred_dict: dict[str, Any] | None,
+    cred_path: Path | None,
+) -> Any:
+    """Create an authenticated gspread client from an in-memory dict or credentials file."""
+    if cred_dict is not None:
+        return gspread_module.service_account_from_dict(cred_dict)
+    return gspread_module.service_account(filename=str(cred_path))
+
+
 def build_order_tool(settings: Settings) -> BaseTool | None:
     """Build the Google Sheet order creation tool when enabled and configured."""
     if not settings.enable_google_sheet:
         return None
-    if not settings.google_sheet_id or not settings.google_credentials_path:
+    if not settings.google_sheet_id:
         return None
-    credentials_path = Path(settings.google_credentials_path)
-    if not credentials_path.exists():
-        logger.warning(
-            "Google Sheet integration enabled, but credentials file was not found at %s",
-            credentials_path,
-        )
+
+    cred_dict, credentials_path, err = _resolve_gspread_credentials(settings)
+    if err is not None:
+        if err == "credentials_not_found":
+            logger.warning(
+                "Google Sheet integration enabled, but credentials file was not found at %s",
+                settings.google_credentials_path,
+            )
         return None
 
     sink = GoogleSheetOrderSink(
         sheet_id=settings.google_sheet_id,
-        credentials_path=str(credentials_path),
+        credentials_path=str(credentials_path) if credentials_path else "",
+        credentials_json=settings.google_credentials_json,
     )
 
     @tool
@@ -308,3 +376,76 @@ def build_order_tool(settings: Settings) -> BaseTool | None:
         return f"LỖI HỆ THỐNG: Không thể ghi vào Sheet ({result.error})."
 
     return create_order_in_sheet
+
+
+SUPPORT_SHEET_HEADERS = [
+    "Thời gian",
+    "Mã khách",
+    "Mã hội thoại",
+    "Kênh",
+    "Lý do",
+    "Nội dung & tóm tắt",
+    "Trạng thái",
+]
+
+
+def append_support_request_to_sheet(
+    settings: Settings,
+    *,
+    user_id: str,
+    conversation_id: str,
+    channel: str,
+    reason_label: str,
+    content_and_summary: str,
+    status: str = "Chờ xử lý",
+) -> tuple[bool, str]:
+    """Append a customer support escalation row to the configured Google Sheet tab."""
+    if not settings.enable_google_sheet:
+        return (False, "disabled")
+    if not settings.google_sheet_id:
+        return (False, "not_configured")
+
+    cred_dict, credentials_path, err = _resolve_gspread_credentials(settings)
+    if err is not None:
+        if err == "credentials_not_found":
+            logger.warning(
+                "Google Sheet support integration enabled, but credentials file was not found at %s",
+                settings.google_credentials_path,
+            )
+        return (False, err)
+
+    try:
+        import gspread
+
+        gc = _open_gspread_client(gspread, cred_dict, credentials_path)
+        sh = gc.open_by_key(settings.google_sheet_id)
+        sheet_name = (settings.google_support_sheet_name or "Cần hỗ trợ").strip() or "Cần hỗ trợ"
+
+        try:
+            worksheet = sh.worksheet(sheet_name)
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = sh.add_worksheet(
+                title=sheet_name,
+                rows=1000,
+                cols=len(SUPPORT_SHEET_HEADERS),
+            )
+            worksheet.append_row(SUPPORT_SHEET_HEADERS, value_input_option="RAW")
+        else:
+            if not worksheet.row_values(1):
+                worksheet.append_row(SUPPORT_SHEET_HEADERS, value_input_option="RAW")
+
+        now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        row_data = [
+            now_str,
+            user_id,
+            conversation_id,
+            channel,
+            reason_label,
+            content_and_summary,
+            status,
+        ]
+        worksheet.append_row(row_data, value_input_option="RAW")
+        return (True, "")
+    except Exception as exc:
+        logger.exception("Failed to append support request to Google Sheet")
+        return (False, str(exc))

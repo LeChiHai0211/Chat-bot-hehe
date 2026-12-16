@@ -51,6 +51,11 @@ class Settings(BaseSettings):
 
     embedding_provider: str = "huggingface"
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
+    embedding_timeout_seconds: float = 20.0
+    gemini_api_key: str = ""
+    hf_token: str = ""
 
     address_validator_provider: str = "offline_vn"
     order_sink_provider: str = "google_sheet"
@@ -115,6 +120,50 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     google_maps_api_key: str = ""
     goong_api_key: str = ""
+
+    google_credentials_json: str = ""
+    google_support_sheet_name: str = "Cần hỗ trợ"
+    escalation_cooldown_minutes: int = 30
+
+    @field_validator("embedding_provider")
+    @classmethod
+    def normalize_embedding_provider(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        aliases = {
+            "openai": "openai_compatible",
+            "hf": "huggingface",
+            "disabled": "none",
+            "off": "none",
+            "bm25": "none",
+        }
+        normalized = aliases.get(normalized, normalized)
+        return normalized or "huggingface"
+
+    def resolved_embedding_api_key(self) -> str:
+        """Return the effective API key for the configured embedding provider."""
+        explicit = self.embedding_api_key.strip()
+        if explicit:
+            return explicit
+        if self.embedding_provider == "gemini":
+            return self.gemini_api_key.strip()
+        if self.embedding_provider == "huggingface":
+            return self.hf_token.strip()
+        return ""
+
+    def resolved_embedding_model(self) -> str:
+        """Return the effective embedding model name for the configured provider."""
+        provider_defaults = {
+            "gemini": "gemini-embedding-001",
+            "openai_compatible": "text-embedding-3-small",
+            "huggingface": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        }
+        explicit = self.embedding_model.strip()
+        if "embedding_model" in self.model_fields_set and explicit:
+            return explicit
+        return provider_defaults.get(
+            self.embedding_provider,
+            explicit or "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
 
     @staticmethod
     def _parse_sqlite_database_url(database_url: str) -> str:

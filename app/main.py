@@ -26,6 +26,7 @@ from app.services.consultation import (
     ProductUnderstandingService,
     ResponseDecisionEngine,
 )
+from app.services.embeddings import build_embeddings
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
@@ -118,19 +119,26 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
         db = Database(resolved_settings.db_path)
+        resolved_model_name = resolved_settings.resolved_embedding_model()
         embedding_provider = (
             HuggingFaceEmbeddingProvider(
-                model_name=resolved_settings.embedding_model,
+                model_name=resolved_model_name,
             )
             if embeddings is None and resolved_settings.embedding_provider == "huggingface"
             else None
         )
+        embeddings_factory = (
+            None
+            if embeddings is not None or embedding_provider is not None
+            else (lambda: build_embeddings(resolved_settings))
+        )
         rag_service = RAGService(
             db=db,
             faiss_dir=resolved_settings.faiss_dir,
-            embedding_model=resolved_settings.embedding_model,
+            embedding_model=resolved_model_name,
             embeddings=embeddings,
             embedding_provider=embedding_provider,
+            embeddings_factory=embeddings_factory,
             rag_cache_enabled=resolved_settings.rag_cache_enabled,
             rag_cache_ttl=resolved_settings.rag_cache_ttl,
         )
@@ -141,7 +149,16 @@ def create_app(
             default_team_id=resolved_settings.default_team_id,
         )
         if resolved_settings.seed_on_startup:
-            knowledge_service.seed_default_data()
+            try:
+                knowledge_service.seed_default_data()
+            except Exception as exc:
+                logger.warning("Startup default data seeding failed: %s", exc)
+
+        if resolved_settings.warmup_on_startup:
+            try:
+                rag_service.warmup(team_id=resolved_settings.default_team_id)
+            except Exception as exc:
+                logger.warning("Startup RAG warm-up failed: %s", exc)
 
         if resolved_settings.warmup_on_startup:
             try:

@@ -101,6 +101,24 @@ class Database:
 
                     CREATE INDEX IF NOT EXISTS idx_chat_messages_team_user_conv_id
                         ON chat_messages (team_id, user_id, conversation_id, id);
+
+                    CREATE TABLE IF NOT EXISTS support_escalations (
+                        id TEXT PRIMARY KEY,
+                        team_id TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        conversation_id TEXT NOT NULL,
+                        channel TEXT NOT NULL DEFAULT 'API',
+                        reason TEXT NOT NULL,
+                        customer_message TEXT NOT NULL,
+                        summary TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'Chờ xử lý',
+                        sheet_synced INTEGER NOT NULL DEFAULT 0,
+                        sheet_error TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_support_escalations_lookup
+                        ON support_escalations (team_id, user_id, conversation_id, created_at DESC);
                     """
                 )
                 conn.commit()
@@ -148,6 +166,23 @@ class Database:
             "conversation_id": row["conversation_id"],
             "role": row["role"],
             "content": row["content"],
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _row_to_escalation(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "team_id": row["team_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "channel": row["channel"],
+            "reason": row["reason"],
+            "customer_message": row["customer_message"],
+            "summary": row["summary"],
+            "status": row["status"],
+            "sheet_synced": bool(row["sheet_synced"]),
+            "sheet_error": row["sheet_error"],
             "created_at": row["created_at"],
         }
 
@@ -685,5 +720,114 @@ class Database:
                     (status, result_json, error_text, now, idempotency_key),
                 )
                 conn.commit()
+            finally:
+                self._close_conn(conn)
+
+    def create_support_escalation(
+        self,
+        *,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        channel: str,
+        reason: str,
+        customer_message: str,
+        summary: str = "",
+        status: str = "Chờ xử lý",
+        sheet_synced: bool = False,
+        sheet_error: str = "",
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a support escalation record and return the normalized row."""
+        record_id = str(uuid.uuid4())
+        ts = created_at or utc_now_iso()
+        synced_int = 1 if sheet_synced else 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO support_escalations (
+                        id, team_id, user_id, conversation_id, channel, reason,
+                        customer_message, summary, status, sheet_synced, sheet_error, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record_id,
+                        team_id,
+                        user_id,
+                        conversation_id,
+                        channel,
+                        reason,
+                        customer_message,
+                        summary,
+                        status,
+                        synced_int,
+                        sheet_error,
+                        ts,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM support_escalations WHERE id = ?",
+                    (record_id,),
+                ).fetchone()
+                return self._row_to_escalation(row)
+            finally:
+                self._close_conn(conn)
+
+    def has_recent_escalation(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        *,
+        since_iso: str,
+        only_sheet_synced: bool = False,
+    ) -> bool:
+        """Return True if an escalation exists for the conversation since ``since_iso``."""
+        clauses = [
+            "team_id = ?",
+            "user_id = ?",
+            "conversation_id = ?",
+            "created_at >= ?",
+        ]
+        if only_sheet_synced:
+            clauses.append("sheet_synced = 1")
+
+        where_sql = " AND ".join(clauses)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    f"SELECT 1 FROM support_escalations WHERE {where_sql} LIMIT 1",
+                    (team_id, user_id, conversation_id, since_iso),
+                ).fetchone()
+                return row is not None
+            finally:
+                self._close_conn(conn)
+
+    def list_support_escalations(
+        self,
+        team_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List support escalations for a team ordered newest first."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM support_escalations
+                    WHERE team_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (team_id, limit, offset),
+                ).fetchall()
+                return [self._row_to_escalation(r) for r in rows]
             finally:
                 self._close_conn(conn)

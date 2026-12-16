@@ -241,13 +241,16 @@ def test_openapi_exposes_swagger_auth_schemes(client: TestClient) -> None:
     assert {"ApiKeyAuth": []} in post_security
 
 
-def test_rag_search_lazily_rebuilds_missing_faiss_index(client: TestClient) -> None:
+def test_rag_search_lazily_rebuilds_missing_vector_index(client: TestClient) -> None:
     db = client.app.state.db
     rag = client.app.state.rag_service
 
     team_id = "team_lazy_rebuild"
-    index_file = rag._team_index_dir(team_id) / "index.faiss"
-    assert not index_file.exists()
+    team_dir = rag._team_index_dir(team_id)
+    current_file = team_dir / "current.json"
+    faiss_file = team_dir / "index.faiss"
+    assert not current_file.exists()
+    assert not faiss_file.exists()
 
     created = db.create_knowledge_item(
         team_id=team_id,
@@ -261,4 +264,6 @@ def test_rag_search_lazily_rebuilds_missing_faiss_index(client: TestClient) -> N
     assert len(docs) == 1
     assert docs[0].metadata["id"] == created["id"]
     assert "lazy_rebuild_token" in docs[0].page_content
-    assert index_file.exists()
+    assert current_file.exists()
+    assert faiss_file.exists()
+    assert (team_dir / "index_v1" / "index.faiss").exists()

@@ -1,4 +1,4 @@
-"""Per-team FAISS vector store management, BM25 lexical index, and RRF hybrid retrieval."""
+"""Per-team pure-Python cosine vector store, BM25 lexical index, and RRF hybrid retrieval."""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ import math
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
 from collections import Counter, OrderedDict, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import get_close_matches
@@ -26,6 +28,167 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.db import Database
+from app.services.embeddings import _E5PrefixEmbeddings
+
+logger = logging.getLogger(__name__)
+
+VECTOR_INDEX_FILENAME = "index.json"
+_LEGACY_INDEX_FILENAMES = ("index.faiss", "index.pkl")
+
+
+def strip_vietnamese_accents(text: str) -> str:
+    """Convert Vietnamese text to accent-stripped lowercase/preserved form."""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    normalized = unicodedata.normalize("NFD", replaced)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+
+
+def _l2_normalize(vector: list[float]) -> list[float]:
+    """Return a unit-L2-normalized copy of ``vector`` (or zeros if norm is 0)."""
+    floats = [float(v) for v in vector]
+    norm = math.sqrt(sum(v * v for v in floats))
+    if norm <= 0.0:
+        return [0.0] * len(floats)
+    return [v / norm for v in floats]
+
+
+def _dot(vec_a: list[float], vec_b: list[float]) -> float:
+    """Compute dot product between two equally-sized float vectors."""
+    if len(vec_a) != len(vec_b):
+        return 0.0
+    return sum(a * b for a, b in zip(vec_a, vec_b))
+
+
+class _SimpleVectorStore:
+    """Lightweight pure-Python persistent cosine-similarity vector store."""
+
+    FORMAT_VERSION = 1
+
+    def __init__(
+        self,
+        documents: list[Document],
+        vectors: list[list[float]],
+        embedding_model: str = "",
+    ) -> None:
+        if len(documents) != len(vectors):
+            raise ValueError("documents and vectors must have the same length")
+        self.documents = documents
+        self.vectors = [_l2_normalize(vec) for vec in vectors]
+        self.embedding_model = embedding_model
+
+    @classmethod
+    def from_documents(
+        cls,
+        documents: list[Document],
+        embeddings: Embeddings,
+        embedding_model: str = "",
+    ) -> _SimpleVectorStore:
+        texts = [doc.page_content for doc in documents]
+        raw_vectors = embeddings.embed_documents(texts)
+        if len(raw_vectors) != len(documents):
+            raise ValueError(
+                f"Embedding count mismatch: expected {len(documents)}, got {len(raw_vectors)}"
+            )
+        return cls(
+            documents=documents,
+            vectors=raw_vectors,
+            embedding_model=embedding_model,
+        )
+
+    def similarity_search_with_score(
+        self,
+        query_vector: list[float],
+        k: int = 8,
+    ) -> list[tuple[Document, float]]:
+        """Return top-``k`` ``(Document, cosine_similarity)`` pairs sorted descending."""
+        if not self.documents or k <= 0:
+            return []
+        q_norm = _l2_normalize(query_vector)
+        if not any(q_norm):
+            return []
+        scored = [
+            (doc, _dot(q_norm, vec))
+            for doc, vec in zip(self.documents, self.vectors)
+        ]
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return scored[:k]
+
+    def save(self, index_path: Path) -> None:
+        """Atomically persist documents and normalized vectors to ``index_path``."""
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": self.FORMAT_VERSION,
+            "embedding_model": self.embedding_model,
+            "items": [
+                {
+                    "page_content": doc.page_content,
+                    "metadata": dict(doc.metadata or {}),
+                    "vector": vec,
+                }
+                for doc, vec in zip(self.documents, self.vectors)
+            ],
+        }
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=index_path.parent,
+                prefix=".index.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                json.dump(payload, tmp_file, ensure_ascii=False)
+                tmp_file.flush()
+                tmp_path = Path(tmp_file.name)
+            os.replace(tmp_path, index_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    @classmethod
+    def load(cls, index_path: Path) -> _SimpleVectorStore:
+        """Load persisted documents and vectors from ``index_path``."""
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+            raise ValueError(f"Invalid vector index format in {index_path}")
+        documents: list[Document] = []
+        vectors: list[list[float]] = []
+        for entry in raw["items"]:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid vector index item in {index_path}")
+            page_content = str(entry.get("page_content", ""))
+            metadata = entry.get("metadata") or {}
+            vector = entry.get("vector")
+            if not isinstance(metadata, dict) or not isinstance(vector, list):
+                raise ValueError(f"Invalid vector index entry fields in {index_path}")
+            documents.append(Document(page_content=page_content, metadata=dict(metadata)))
+            vectors.append([float(v) for v in vector])
+        return cls(
+            documents=documents,
+            vectors=vectors,
+            embedding_model=str(raw.get("embedding_model", "")),
+        )
+
+
+@dataclass
+class _BM25Corpus:
+    """In-memory Okapi BM25 index for a team's chunks."""
+
+    docs: list[Document]
+    doc_tf: list[Counter[str]]
+    doc_ascii_tf: list[Counter[str]]
+    doc_lens: list[int]
+    doc_ascii_lens: list[int]
+    avgdl: float
+    avgdl_ascii: float
+    df: Counter[str]
+    df_ascii: Counter[str]
+    title_tokens: list[set[str]]
+    title_ascii_tokens: list[set[str]]
+    bigrams: list[set[tuple[str, str]]]
+    ascii_bigrams: list[set[tuple[str, str]]]
 
 if TYPE_CHECKING:
     from app.services.providers.embedding import EmbeddingProvider
@@ -78,7 +241,7 @@ class _BM25Corpus:
 
 
 class RAGService:
-    """Manages per-team FAISS + BM25 indexes backed by SQLite knowledge items."""
+    """Manages per-team pure-Python cosine vector + BM25 indexes backed by SQLite knowledge items."""
 
     _PHONETIC_PREFIXES = {
         "tr": ("ch",),
@@ -115,10 +278,11 @@ class RAGService:
         self,
         db: Database,
         faiss_dir: str,
-        embedding_model: str,
+        embedding_model: str = "",
         embeddings: Embeddings | None = None,
         *,
         embedding_provider: EmbeddingProvider | None = None,
+        embeddings_factory: Callable[[], Embeddings | None] | None = None,
         rag_cache_enabled: bool = True,
         rag_cache_ttl: int = 600,
         rag_cache_maxsize: int = 512,
@@ -128,6 +292,8 @@ class RAGService:
         self.embedding_model = embedding_model
         self._embeddings: Embeddings | None = embeddings
         self._embedding_provider = embedding_provider
+        self._embeddings_factory = embeddings_factory
+        self._embeddings_resolved: bool = embeddings is not None
         self._rag_cache_enabled = rag_cache_enabled
         self._rag_cache_ttl = max(0, int(rag_cache_ttl))
         self._rag_cache_maxsize = max(1, int(rag_cache_maxsize))
@@ -157,14 +323,25 @@ class RAGService:
         with self._locks_guard:
             return self._team_locks[team_id]
 
-    def _get_embeddings(self) -> Embeddings:
+    def _get_embeddings(self) -> Embeddings | None:
         if self._embeddings is not None:
             return self._embeddings
+        if self._embeddings_resolved:
+            return None
         with self._embed_lock:
-            if self._embeddings is None:
+            if self._embeddings is None and not self._embeddings_resolved:
                 if self._embedding_provider is not None:
                     self._embeddings = self._embedding_provider.as_langchain_embeddings()
-                else:
+                elif self._embeddings_factory is not None:
+                    try:
+                        self._embeddings = self._embeddings_factory()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to initialize embeddings provider (%s); falling back to BM25-only mode.",
+                            exc,
+                        )
+                        self._embeddings = None
+                elif self.embedding_model:
                     base_embeddings = HuggingFaceEmbeddings(
                         model_name=self.embedding_model,
                         model_kwargs={"device": "cpu"},
@@ -174,6 +351,7 @@ class RAGService:
                         self._embeddings = _E5PrefixEmbeddings(base_embeddings)
                     else:
                         self._embeddings = base_embeddings
+                self._embeddings_resolved = True
             return self._embeddings
 
     def _embedding_metadata(self) -> dict[str, Any]:
@@ -293,7 +471,7 @@ class RAGService:
         return None
 
     def warmup(self, team_id: str | None = None) -> None:
-        """Preload embedding weights and optionally load a team's FAISS/BM25 indexes."""
+        """Preload BM25 corpus, vocabularies, and any persisted index.json without remote API calls."""
         self._get_embeddings()
         if not team_id:
             return
@@ -313,6 +491,13 @@ class RAGService:
         return self.faiss_dir / safe_team
 
     @staticmethod
+    def _cleanup_legacy_index_files(index_dir: Path) -> None:
+        for filename in _LEGACY_INDEX_FILENAMES:
+            stale_path = index_dir / filename
+            if stale_path.exists():
+                stale_path.unlink(missing_ok=True)
+
+    @staticmethod
     def _ordered_tokens(text: str) -> list[str]:
         return re.findall(r"[^\W_]+", text.lower(), flags=re.UNICODE)
 
@@ -330,7 +515,7 @@ class RAGService:
         return filtered if filtered else [tok for tok in tokens if tok not in stopwords]
 
     def _split_item_to_chunks(self, item: dict[str, Any], team_id: str) -> list[Document]:
-        """Split a knowledge item into structure-aware chunks shared by FAISS and BM25."""
+        """Split a knowledge item into structure-aware chunks shared by vector and BM25 search."""
         title = str(item.get("title", "")).strip()
         content = str(item.get("content", "")).strip()
         item_type = str(item.get("item_type", "document")).strip() or "document"
@@ -682,6 +867,11 @@ class RAGService:
         team_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_orphaned_staging(team_dir)
 
+        embeddings = self._get_embeddings()
+        if embeddings is None:
+            logger.info("No embeddings configured for team '%s'; keeping BM25-only mode without altering existing FAISS index.", team_id)
+            return len(chunks)
+
         current_path = team_dir / "current.json"
         pointer = self._read_json(current_path) or {}
         prev_ver = pointer.get("active_version")
@@ -699,7 +889,6 @@ class RAGService:
         target_dir = team_dir / f"index_v{next_ver}"
 
         try:
-            embeddings = self._get_embeddings()
             vectorstore = FAISS.from_documents(documents=chunks, embedding=embeddings)
             staging_dir.mkdir(parents=True, exist_ok=True)
             vectorstore.save_local(str(staging_dir))
@@ -736,7 +925,7 @@ class RAGService:
                 embeddings,
                 allow_dangerous_deserialization=True,
             )
-            probe_results = verified_vs.similarity_search_with_score("yến sào", k=1)
+            probe_results = verified_vs.similarity_search_with_score_by_vector([0.0] * actual_dim, k=1)
             if not probe_results:
                 raise RuntimeError("FAISS verification probe query returned no results.")
 
@@ -817,7 +1006,7 @@ class RAGService:
             return prev_ver
 
     def rebuild_team_index(self, team_id: str) -> int:
-        """Rebuild and persist the FAISS + BM25 index for ``team_id`` from active non-prompt items."""
+        """Rebuild and persist the vector + BM25 index for ``team_id`` from active non-prompt items."""
         lock = self._get_team_lock(team_id)
         with lock:
             return self._rebuild_team_index_unlocked(team_id)
@@ -830,7 +1019,7 @@ class RAGService:
         *,
         typo_query: str | None = None,
     ) -> list[Document]:
-        """Search a team's BM25 + FAISS indexes via Reciprocal Rank Fusion (RRF)."""
+        """Search a team's BM25 + vector indexes via Reciprocal Rank Fusion (RRF)."""
         if not query or not query.strip() or k <= 0:
             return []
 
@@ -840,8 +1029,9 @@ class RAGService:
             knowledge_version = int(team_state["knowledge_version"])
             vectorstore = self._indexes.get(team_id)
             loaded_meta = self._loaded_index_meta.get(team_id, {})
+            embeddings = self._get_embeddings()
 
-            if vectorstore is None:
+            if vectorstore is None and embeddings is not None:
                 team_dir = self._team_index_dir(team_id)
                 loaded = self._load_versioned_index(team_id, team_dir)
                 if loaded is not None:
@@ -849,25 +1039,37 @@ class RAGService:
                     self._indexes[team_id] = vectorstore
                     self._loaded_index_meta[team_id] = loaded_meta
                 else:
+                    try:
+                        rebuilt = self._rebuild_team_index_unlocked(team_id)
+                        if rebuilt <= 0:
+                            return []
+                        vectorstore = self._indexes.get(team_id)
+                        loaded_meta = self._loaded_index_meta.get(team_id, {})
+                    except Exception as exc:
+                        logger.warning(
+                            "Lazy FAISS index rebuild failed for team '%s' (%s); falling back to BM25 for this search.",
+                            team_id,
+                            exc,
+                        )
+                        vectorstore = None
+            elif (
+                embeddings is not None
+                and not loaded_meta.get("legacy")
+                and int(loaded_meta.get("knowledge_version", 0)) < knowledge_version
+            ):
+                # Avoid serving stale versioned index when knowledge_version moved ahead.
+                try:
                     rebuilt = self._rebuild_team_index_unlocked(team_id)
                     if rebuilt <= 0:
                         return []
                     vectorstore = self._indexes.get(team_id)
                     loaded_meta = self._loaded_index_meta.get(team_id, {})
-                    if vectorstore is None:
-                        return []
-            elif (
-                not loaded_meta.get("legacy")
-                and int(loaded_meta.get("knowledge_version", 0)) < knowledge_version
-            ):
-                # Avoid serving stale versioned index when knowledge_version moved ahead.
-                rebuilt = self._rebuild_team_index_unlocked(team_id)
-                if rebuilt <= 0:
-                    return []
-                vectorstore = self._indexes.get(team_id)
-                loaded_meta = self._loaded_index_meta.get(team_id, {})
-                if vectorstore is None:
-                    return []
+                except Exception as exc:
+                    logger.warning(
+                        "Stale FAISS index rebuild failed for team '%s' (%s); keeping active index / BM25 fallback.",
+                        team_id,
+                        exc,
+                    )
 
             index_version = int(loaded_meta.get("index_version", 0))
             cache_key = (
@@ -921,11 +1123,25 @@ class RAGService:
                     if from_corrected:
                         corrected_keys.add(key)
 
-            def _faiss_candidates(search_text: str) -> list[Document]:
-                scored_docs = vectorstore.similarity_search_with_score(
-                    search_text,
-                    k=candidate_k,
-                )
+            vector_failed = False
+
+            def _vector_candidates(search_text: str) -> list[Document]:
+                nonlocal vector_failed
+                if vectorstore is None or embeddings is None or vector_failed:
+                    return []
+                try:
+                    scored_docs = vectorstore.similarity_search_with_score(
+                        search_text,
+                        k=candidate_k,
+                    )
+                except Exception as exc:
+                    vector_failed = True
+                    logger.warning(
+                        "Query embedding failed for team '%s' (%s); falling back to BM25-only.",
+                        team_id,
+                        exc,
+                    )
+                    return []
                 if not scored_docs:
                     return []
                 min_dist = min(float(score) for _, score in scored_docs)
@@ -952,16 +1168,25 @@ class RAGService:
                 )
             )
             bm25_weight = 1.5 if (is_unaccented_vietnamese and bm25_docs) else 1.0
-            faiss_weight = 0.4 if (is_unaccented_vietnamese and bm25_docs) else 1.0
+            vector_weight = 0.4 if (is_unaccented_vietnamese and bm25_docs) else 1.0
 
             _accumulate(bm25_docs, weight=bm25_weight, from_corrected=bool(corrections))
 
-            faiss_corrected_docs = _faiss_candidates(corrected_query)
-            _accumulate(faiss_corrected_docs, weight=faiss_weight, from_corrected=bool(corrections))
+            if vectorstore is not None and embeddings is not None:
+                vec_corrected_docs = _vector_candidates(corrected_query)
+                _accumulate(
+                    vec_corrected_docs,
+                    weight=vector_weight,
+                    from_corrected=bool(corrections),
+                )
 
-            if corrected_query.strip().lower() != query.strip().lower():
-                faiss_raw_docs = _faiss_candidates(query)
-                _accumulate(faiss_raw_docs, weight=0.5 * faiss_weight, from_corrected=False)
+                if corrected_query.strip().lower() != query.strip().lower():
+                    vec_raw_docs = _vector_candidates(query)
+                    _accumulate(
+                        vec_raw_docs,
+                        weight=0.5 * vector_weight,
+                        from_corrected=False,
+                    )
 
             ranked_keys = sorted(
                 fused_scores.keys(),

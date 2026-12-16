@@ -20,7 +20,7 @@ from langchain_openai import ChatOpenAI
 
 from app.config import Settings
 from app.db import Database, utc_now_iso
-from app.schemas import ChatResponse, ChatSource
+from app.schemas import ChatResponse, ChatSource, EscalationReason
 from app.services.cache import SemanticAnswerCache
 from app.services.consultation import (
     ConversationContextManager,
@@ -30,6 +30,16 @@ from app.services.consultation import (
     ProductUnderstandingResult,
     ProductUnderstandingService,
     ResponseDecisionEngine,
+)
+from app.services.escalation_service import (
+    DIRECT_HUMAN_HANDOFF_REPLY,
+    ESCALATION_SYSTEM_INSTRUCTION,
+    REASON_COMPLAINT,
+    REASON_HUMAN_REQUEST,
+    EscalationService,
+    detect_direct_human_request,
+    ensure_escalation_notice,
+    parse_escalation_marker,
 )
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
@@ -75,6 +85,58 @@ def _extract_text(content: Any) -> str:
     else:
         text = str(content or "")
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+_IDENTITY_QUESTION_RE = re.compile(
+    r"(?:"
+    r"em\s+là\s+ai|"
+    r"bạn\s+là\s+ai|"
+    r"shop\s+là\s+ai|"
+    r"tên\s+gì|"
+    r"danh\s+tính|"
+    r"người\s+thật|"
+    r"(?:người|nhân\s+viên)\s+hay\s+(?:ai|bot|máy)|"
+    r"(?:ai|bot|máy)\s+hay\s+(?:người|nhân\s+viên)|"
+    r"là\s+(?:bot|chatbot|robot|máy|trợ\s+lý\s+(?:ai|ảo))|"
+    r"\b(?:chatbot|robot|trợ\s+lý\s+(?:ai|ảo))\b|"
+    r"^\s*(?:ai\s+(?:đấy|vậy|đó)|là\s+ai)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_LEADING_AI_INTRO_RE = re.compile(
+    r"^\s*"
+    r"(?:(?:dạ|vâng|(?:xin\s+)?chào(?:\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách))?)[,!.\s]*)*"
+    r"(?:em|mình|tôi)\s+là\s+trợ\s+lý(?:\s+bán\s+hàng)?\s+ai"
+    r"(?:\s+(?:bán\s+hàng\s+)?(?:chính\s+thức\s+)?của\s+(?:siêu\s+thị\s+dt|dt\s+food))?"
+    r"(?:\s*,?\s*(?:rất\s+vui\s+được\s+(?:hỗ\s+trợ|phục\s+vụ|đồng\s+hành\s+cùng)\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách)|sẵn\s+sàng\s+hỗ\s+trợ\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách)))?"
+    r"(?:\s+(?:nhé|ạ))*(?:\s+ạ)?"
+    r"\s*(?:[.!?\n]+|[,;:\-–—])\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_identity_question(question: str) -> bool:
+    """Return True when the customer is directly asking who the assistant is."""
+    if not question:
+        return False
+    return bool(
+        _IDENTITY_QUESTION_RE.search(question)
+        or re.search(r"\blà\s+AI\b", question)
+    )
+
+
+def _strip_repeated_ai_intro(answer: str, user_question: str) -> str:
+    """Remove a repeated leading AI self-introduction on follow-up turns."""
+    if not answer or _is_identity_question(user_question):
+        return answer
+    match = _LEADING_AI_INTRO_RE.match(answer)
+    if not match:
+        return answer
+    remainder = answer[match.end():].lstrip()
+    if not remainder:
+        return answer
+    return remainder[0].upper() + remainder[1:]
 
 
 class ChatService:
@@ -191,6 +253,7 @@ class ChatService:
         )
         self.decision_engine = decision_engine or ResponseDecisionEngine(self.knowledge_catalog)
         self.handoff_service = handoff_service or HandoffService(db=db)
+        self.escalation_service = EscalationService(db=db, settings=settings)
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -540,9 +603,15 @@ class ChatService:
     ) -> str:
         """Compose system prompt preserving business rules while adding only relevant turn modules."""
         base_prompt = self._build_system_prompt(team_id)
-        modules: list[str] = [base_prompt]
+        modules: list[str] = [base_prompt, ESCALATION_SYSTEM_INSTRUCTION]
 
-        if greeting_already_sent:
+        if is_brand_new and not greeting_already_sent:
+            modules.append(
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Đây là câu trả lời ĐẦU TIÊN của bạn trong cuộc trò chuyện này. "
+                "Hãy tự giới thiệu ngắn gọn mình là trợ lý AI của Siêu Thị DT trước khi trả lời khách hàng."
+            )
+        elif greeting_already_sent:
             modules.append(
                 "# ĐÃ GỬI LỜI CHÀO ĐẦU TIÊN\n"
                 "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
@@ -710,6 +779,28 @@ class ChatService:
             description=order_tool.description,
             args_schema=getattr(order_tool, "args_schema", None),
         )
+
+    @staticmethod
+    def _append_turn_state_instruction(
+        composed_prompt: str,
+        is_first_assistant_turn: bool,
+    ) -> str:
+        """Append explicit first-turn vs follow-up self-introduction guidance."""
+        if is_first_assistant_turn:
+            turn_note = (
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Đây là câu trả lời ĐẦU TIÊN của bạn trong cuộc trò chuyện này. "
+                "Hãy tự giới thiệu ngắn gọn mình là trợ lý AI của Siêu Thị DT trước khi trả lời khách hàng."
+            )
+        else:
+            turn_note = (
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Bạn ĐÃ trả lời và tự giới thiệu ở lượt trước trong cùng cuộc trò chuyện này rồi.\n"
+                "- TUYỆT ĐỐI KHÔNG lặp lại lời chào hay câu tự giới thiệu bản thân "
+                "(như 'Dạ, em là trợ lý AI của Siêu Thị DT...') ở đầu câu trả lời; "
+                "hãy đi thẳng vào nội dung cần giải đáp (chỉ nhắc lại danh tính nếu khách hỏi trực tiếp bạn là ai)."
+            )
+        return f"{composed_prompt}\n\n{turn_note}"
 
     @staticmethod
     def _collect_sources(docs: list[Any], sources: list[ChatSource], seen_source_ids: set[str]) -> None:
@@ -1149,6 +1240,74 @@ class ChatService:
                 limit=self.settings.chat_history_limit,
                 max_age_hours=self.settings.chat_history_ttl_hours,
             )
+
+            if detect_direct_human_request(clean_question):
+                escalation_reason = REASON_HUMAN_REQUEST
+                ho_error: str | None = None
+                handoff_id: str | None = None
+                answer = DIRECT_HUMAN_HANDOFF_REPLY
+                try:
+                    ho = self.handoff_service.create_handoff(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        customer_need=clean_question,
+                        reason="Khách hàng yêu cầu gặp nhân viên hỗ trợ",
+                        related_products=[],
+                        confirmed_info=[],
+                        open_questions=[],
+                        idempotency_key=event_id,
+                        event_ids=event_ids,
+                    )
+                    handoff_id = str(ho["id"])
+                    answer = f"{DIRECT_HUMAN_HANDOFF_REPLY} (Mã yêu cầu: {handoff_id})."
+                except Exception:
+                    ho_error = "handoff_db_error"
+                    logger.exception(
+                        "Failed persisting handoff_requests for direct human request team=%s user=%s conv=%s",
+                        team_id,
+                        clean_user_id,
+                        clean_conv_id,
+                    )
+                    answer = (
+                        "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
+                        "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp hotline của DT Food ạ."
+                    )
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
+                )
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_assistant = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=answer,
+                )
+                _record_metric(error_type=ho_error)
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=[],
+                    escalated=True,
+                    escalation_reason=escalation_reason,
+                    handoff_id=handoff_id,
+                    created_at=saved_assistant["created_at"],
+                )
+
             history_messages: list[HumanMessage | AIMessage] = []
             for row in recent_rows:
                 role = row.get("role")
@@ -1536,6 +1695,7 @@ class ChatService:
                             related_prods.append({"name": c.name, "sku": c.sku, "spec_unit": c.spec_unit})
 
                     ho_error: str | None = None
+                    handoff_id: str | None = None
                     try:
                         ho = self.handoff_service.create_handoff(
                             team_id=team_id,
@@ -1549,9 +1709,10 @@ class ChatService:
                             idempotency_key=event_id,
                             event_ids=event_ids,
                         )
+                        handoff_id = str(ho["id"])
                         handoff_answer = (
                             f"{decision_res.controlled_fallback_reply} "
-                            f"(Mã yêu cầu: {ho['id']})."
+                            f"(Mã yêu cầu: {handoff_id})."
                         )
                         is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
                             handoff_answer, decision_res, query=clean_question
@@ -1570,6 +1731,22 @@ class ChatService:
                             "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
                             "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp hotline của DT Food ạ."
                         )
+
+                    reason_text = (decision_res.handoff_reason or "").lower()
+                    esc_reason: EscalationReason = (
+                        REASON_COMPLAINT
+                        if ("khiếu nại" in reason_text or "sự cố" in reason_text)
+                        else REASON_HUMAN_REQUEST
+                    )
+                    handoff_answer = ensure_escalation_notice(handoff_answer, esc_reason)
+                    self.escalation_service.record_escalation(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        reason=esc_reason,
+                        customer_message=clean_question,
+                        recent_rows=recent_rows,
+                    )
 
                     self.db.append_message(
                         team_id=team_id,
@@ -1597,6 +1774,9 @@ class ChatService:
                         ),
                         answer=handoff_answer,
                         sources=sources,
+                        escalated=True,
+                        escalation_reason=esc_reason,
+                        handoff_id=handoff_id,
                         created_at=saved_assistant["created_at"],
                     )
 
@@ -1894,6 +2074,22 @@ class ChatService:
                     and not self._is_pure_greeting_or_intro_block(answer)
                 ):
                     answer = self._strip_redundant_greeting_prefix(answer)
+                    answer = _strip_repeated_ai_intro(answer, clean_question)
+
+            escalation_reason: EscalationReason | None = None
+            if answer:
+                answer, escalation_reason = parse_escalation_marker(answer)
+
+            if escalation_reason is not None:
+                answer = ensure_escalation_notice(answer, escalation_reason)
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
+                )
 
             if not answer:
                 answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
@@ -1959,5 +2155,7 @@ class ChatService:
                 welcome_message=welcome_message,
                 answer=answer,
                 sources=sources,
+                escalated=escalation_reason is not None,
+                escalation_reason=escalation_reason,
                 created_at=saved_assistant["created_at"],
             )

@@ -64,7 +64,7 @@ QUY TẮC HỎI THÔNG TIN (BẮT BUỘC):
 
 # QUY TẮC AN TOÀN
 - Chỉ trả lời sản phẩm, giá bán, công dụng và chính sách đúng trong kho kiến thức. Tuyệt đối không tự bịa đặt, không suy đoán hay tự ước lượng giá.
-- Nếu không biết hoặc kho kiến thức chưa có thông tin, hãy nói thẳng thắn là hiện tại chưa có thông tin và chủ động đề nghị kết nối với nhân viên hỗ trợ của Siêu Thị DT để kiểm tra giúp anh/chị.
+- Nếu không biết hoặc kho kiến thức chưa có thông tin chắc chắn, hãy nói thẳng thắn là hiện tại chưa có thông tin chắc chắn, tuyệt đối không đoán mò. Chủ động thông báo đã chuyển cho nhân viên hỗ trợ của Siêu Thị DT để kiểm tra và liên hệ lại với anh/chị trong thời gian sớm nhất và kết thúc câu trả lời bằng `[ESCALATE:uncertain]`.
 - Tuyệt đối không tư vấn chữa bệnh, chẩn đoán bệnh lý, không khẳng định hay ngụ ý sản phẩm có thể chữa khỏi bệnh hoặc thay thế thuốc chữa bệnh; nếu khách hỏi về điều trị hãy từ chối lịch sự và khuyên tham khảo ý kiến bác sĩ hoặc cơ sở y tế."""
 
 
@@ -91,13 +91,12 @@ def extract_docx_text(file_path: Path) -> str:
     try:
         with zipfile.ZipFile(file_path) as archive:
             if "word/document.xml" not in archive.namelist():
-                raise ValueError("Missing word/document.xml in DOCX")
+                logger.warning("Missing word/document.xml in DOCX file: %s", file_path)
+                return ""
             root = ET.fromstring(archive.read("word/document.xml"))
-    except Exception:
-        from langchain_community.document_loaders import Docx2txtLoader
-
-        docs = Docx2txtLoader(str(file_path)).load()
-        return "\n\n".join(doc.page_content.strip() for doc in docs if doc.page_content.strip())
+    except Exception as exc:
+        logger.warning("Failed to parse DOCX file %s: %s", file_path, exc)
+        return ""
 
     body = root.find(f"{_DOCX_W_NS}body")
     if body is None:
@@ -147,7 +146,11 @@ def extract_docx_text(file_path: Path) -> str:
                 for idx, val in enumerate(row_cells):
                     if not val:
                         continue
-                    header = headers[idx].strip() if idx < len(headers) and headers[idx].strip() else f"Cột {idx + 1}"
+                    header = (
+                        headers[idx].strip()
+                        if idx < len(headers) and headers[idx].strip()
+                        else f"Cột {idx + 1}"
+                    )
                     fields.append(f"{header}: {val}")
                 if fields:
                     table_lines.append(" | ".join(fields))
@@ -230,10 +233,11 @@ def _load_file_text(file_path: Path) -> str:
     suffix = file_path.suffix.lower()
 
     if suffix == ".pdf":
-        from langchain_community.document_loaders import PyPDFLoader
+        from pypdf import PdfReader
 
-        docs = PyPDFLoader(str(file_path)).load()
-        return "\n\n".join(doc.page_content.strip() for doc in docs if doc.page_content.strip())
+        reader = PdfReader(str(file_path))
+        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        return "\n\n".join(text for text in pages if text)
 
     if suffix == ".docx":
         return extract_docx_text(file_path)
@@ -246,30 +250,17 @@ def _load_file_text(file_path: Path) -> str:
         return "\n\n---\n\n".join(rec["content"] for rec in records).strip()
 
     if suffix == ".xls":
-        import pandas as pd
-
-        lines: list[str] = []
-        excel_data = pd.read_excel(file_path, sheet_name=None)
-        for sheet_name, df in excel_data.items():
-            df = df.dropna(how="all").fillna("")
-            for _, row in df.iterrows():
-                row_items = [
-                    f"{col}: {val}"
-                    for col, val in row.items()
-                    if str(val).strip() != ""
-                ]
-                if row_items:
-                    lines.append(
-                        f"Tài liệu: {file_path.name} | Sheet: {sheet_name} | "
-                        + " | ".join(row_items)
-                    )
-        return "\n".join(lines).strip()
+        logger.warning(
+            "Legacy .xls file '%s' is not supported without pandas; please convert it to .xlsx.",
+            file_path.name,
+        )
+        return ""
 
     return ""
 
 
 class KnowledgeService:
-    """Coordinates SQLite knowledge CRUD, vector index sync, and initial seeding."""
+    """Coordinates SQLite knowledge CRUD, RAG index sync, and initial seeding."""
 
     def __init__(
         self,
@@ -331,7 +322,7 @@ class KnowledgeService:
         *,
         sync_index: bool = True,
     ) -> KnowledgeResponse:
-        """Create a knowledge item and rebuild the team FAISS index if needed."""
+        """Create a knowledge item and rebuild the team RAG index if needed."""
         row = self.db.create_knowledge_item(
             team_id=team_id,
             title=payload.title,
@@ -357,7 +348,7 @@ class KnowledgeService:
         *,
         sync_index: bool = True,
     ) -> KnowledgeResponse | None:
-        """Update a team-scoped knowledge item and sync the FAISS index if needed."""
+        """Update a team-scoped knowledge item and sync the RAG index if needed."""
         existing = self.db.get_knowledge_item(team_id, item_id)
         if existing is None:
             return None
@@ -384,7 +375,7 @@ class KnowledgeService:
         *,
         sync_index: bool = True,
     ) -> bool:
-        """Delete a team-scoped knowledge item and sync the FAISS index if needed."""
+        """Delete a team-scoped knowledge item and sync the RAG index if needed."""
         existing = self.db.get_knowledge_item(team_id, item_id)
         if existing is None:
             return False
