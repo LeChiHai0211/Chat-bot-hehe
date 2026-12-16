@@ -776,28 +776,41 @@ class ChatService:
 
         # 1. Capture matched product & quantity into draft when ordering
         if (
-            not prev_payload.get("product_name")
-            and pu_res is not None
+            pu_res is not None
             and pu_res.status == "matched"
             and pu_res.matched_product is not None
             and has_order_intent
         ):
             mp = pu_res.matched_product
-            detail = self.knowledge_catalog.get_product_detail(team_id, mp.product_id)
-            retail_price = 0
-            for pr in (detail or {}).get("prices", []):
-                if "retail" in str(pr.get("price_type", "")).lower():
-                    retail_price = int(pr.get("amount_vnd", 0) or 0)
-                    break
-            if retail_price <= 0 and (detail or {}).get("prices"):
-                retail_price = int(detail["prices"][0].get("amount_vnd", 0) or 0)
+            same_or_new_product = (
+                not prev_payload.get("product_name")
+                or prev_payload.get("product_id") == mp.product_id
+                or prev_payload.get("product_name") == mp.name
+            )
+            if not prev_payload.get("product_name"):
+                detail = self.knowledge_catalog.get_product_detail(team_id, mp.product_id)
+                retail_price = 0
+                for pr in (detail or {}).get("prices", []):
+                    if "retail" in str(pr.get("price_type", "")).lower():
+                        retail_price = int(pr.get("amount_vnd", 0) or 0)
+                        break
+                if retail_price <= 0 and (detail or {}).get("prices"):
+                    retail_price = int(detail["prices"][0].get("amount_vnd", 0) or 0)
 
-            patch["product_id"] = mp.product_id
-            patch["product_name"] = mp.name
-            if requested_qty and requested_qty > 0:
+                patch["product_id"] = mp.product_id
+                patch["product_name"] = mp.name
+                if requested_qty and requested_qty > 0:
+                    patch["quantity"] = requested_qty
+                if retail_price > 0:
+                    patch["unit_price"] = retail_price
+            elif same_or_new_product and requested_qty and requested_qty > 0 and "?" not in clean_question:
                 patch["quantity"] = requested_qty
-            if retail_price > 0:
-                patch["unit_price"] = retail_price
+                if not prev_payload.get("unit_price"):
+                    detail = self.knowledge_catalog.get_product_detail(team_id, mp.product_id)
+                    for pr in (detail or {}).get("prices", []):
+                        if "retail" in str(pr.get("price_type", "")).lower():
+                            patch["unit_price"] = int(pr.get("amount_vnd", 0) or 0)
+                            break
 
         # 2. Extract phone number
         ascii_q = strip_vietnamese_accents(clean_question)
@@ -830,11 +843,22 @@ class ChatService:
         elif re.search(r"\bcod\b", ascii_lower) or "khi nhan hang" in ascii_lower:
             patch["payment_method"] = "COD"
 
-        # 4. Extract customer name when paired with phone/sdt in the same message
+        # 4. Extract customer name and optional pre-phone address when paired with phone/sdt
+        pre_phone_addr: str | None = None
+        pre_phone_addr_res: Any = None
         if phone_m:
             lead = re.split(r"\b(?:sdt|sđt|dt)\b", clean_question[: phone_m.start()], flags=re.IGNORECASE)[0]
             lead_clean = re.sub(r"^(?:anh|chị|em|tên|mình|tôi)\s+", "", lead.strip(" ,:-"), flags=re.IGNORECASE).strip()
-            if 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
+            split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
+                lead_clean,
+                need_name=True,
+            )
+            if split_addr_res is not None and split_addr_res.is_valid:
+                if split_name:
+                    patch["customer_name"] = split_name
+                pre_phone_addr = split_addr
+                pre_phone_addr_res = split_addr_res
+            elif 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
                 patch["customer_name"] = lead_clean
 
         # 5. Extract road hint / address and validate deterministically
@@ -860,6 +884,15 @@ class ChatService:
                     )
                 elif addr_res.error:
                     validation_notes.append(f"ĐỊA CHỈ CẦN BỔ SUNG: {addr_res.error}")
+            elif pre_phone_addr and pre_phone_addr_res is not None and pre_phone_addr_res.is_valid:
+                patch["address"] = pre_phone_addr
+                merged_c = OrderDraftService.merge_address_components(
+                    existing_comp, pre_phone_addr_res.address_components
+                )
+                patch["address_components"] = merged_c
+                validation_notes.append(
+                    f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {pre_phone_addr}"
+                )
         elif has_order_intent or active_draft is not None:
             # Handle bare rural addresses (no Thôn/Xã/commas), leading name + address, or road hints
             road_m = re.search(r"\b(?:duong\s+)?((?:dt|ql|tl)\s*\d+)\b", ascii_lower)

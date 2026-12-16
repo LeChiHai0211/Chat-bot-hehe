@@ -341,17 +341,19 @@ class AliasMatcher:
             if all_overlap and corrected_terms:
                 if p_overlap:
                     p_ratio = len(p_overlap) / max(1, len(corrected_terms))
-                    if not reasons and len(corrected_terms) >= 2 and (
+                    p_cov = len(p_overlap) / max(1, len(p_toks))
+                    strong_name_match = len(p_overlap) >= 3 or (len(p_overlap) >= 2 and p_cov >= 0.45)
+                    if not reasons and len(corrected_terms) >= 2 and not strong_name_match and (
                         (len(p_overlap) < 2 and p_ratio < 0.5) or p_ratio < 0.35
                     ):
                         pass
                     else:
-                        score += 0.55 * p_ratio
+                        score += 0.55 * max(p_ratio, 0.7 * p_cov if strong_name_match else 0.0)
                         reasons.append(f"name_tokens:{','.join(sorted(p_overlap))}")
                         has_direct_match = True
                 elif d_overlap:
                     d_ratio = len(d_overlap) / max(1, len(corrected_terms))
-                    if not reasons and len(corrected_terms) >= 2 and len(d_overlap) < 2 and d_ratio < 0.5:
+                    if not reasons and len(corrected_terms) >= 2 and ((len(d_overlap) < 2 and d_ratio < 0.5) or d_ratio < 0.25):
                         continue
                     score += 0.25 * d_ratio
                     reasons.append(f"desc_tokens:{','.join(sorted(d_overlap))}")

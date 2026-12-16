@@ -261,7 +261,10 @@ def test_journey_full_order_confirm_to_mock_sheet_and_invalid_cancel_flows(
         assert r4.status_code == 200
         assert "thành công" in r4.json()["answer"].lower()
 
-        orders = app.state.order_service.list_orders_with_outbox("dtfood")
+        orders = [
+            o for o in app.state.order_service.list_orders_with_outbox("dtfood")
+            if o["user_id"] in {"uo1", "uo2"}
+        ]
         assert len(orders) == 1
         assert orders[0]["quantity"] == 7
         assert orders[0]["sync_status"] == "synced"
@@ -272,7 +275,7 @@ def test_journey_full_order_confirm_to_mock_sheet_and_invalid_cancel_flows(
         # Turn 5: Replaying confirmation does NOT create a duplicate order or duplicate Sheet row
         r5 = client.post("/v1/chat", json={"user_id": "uo1", "conversation_id": "co1", "question": "xác nhận lại"})
         assert r5.status_code == 200
-        assert len(app.state.order_service.list_orders_with_outbox("dtfood")) == 1
+        assert len([o for o in app.state.order_service.list_orders_with_outbox("dtfood") if o["user_id"] in {"uo1", "uo2"}]) == 1
         assert len(donhang_ws.rows) == 1
 
         # Negative journey: invalid phone / incomplete village does NOT commit any new order
@@ -281,4 +284,4 @@ def test_journey_full_order_confirm_to_mock_sheet_and_invalid_cancel_flows(
         d_bad = app.state.order_draft_service.get_draft("dtfood", "uo2", "co2")["payload"]
         assert "phone" not in d_bad
         assert "address" not in d_bad
-        assert len(app.state.order_service.list_orders_with_outbox("dtfood")) == 1
+        assert len([o for o in app.state.order_service.list_orders_with_outbox("dtfood") if o["user_id"] in {"uo1", "uo2"}]) == 1
