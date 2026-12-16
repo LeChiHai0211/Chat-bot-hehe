@@ -6,16 +6,22 @@ from contextlib import asynccontextmanager
 import logging
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from app.auth import _extract_token, _lookup_team_with_db
 from app.config import Settings, get_settings
+from app.core.logging import install_log_masking
+from app.core.security import TeamRateLimiter
 from app.db import Database
-from app.routers import chat_router, health_router, knowledge_router
+from app.routers import chat_router, health_router, knowledge_router, ops_router
+from app.services.backup_service import BackupService
 from app.services.chat_service import ChatService
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
+from app.services.metrics_service import MetricsService
 from app.services.orders.order_draft import OrderDraftService
 from app.services.orders.order_outbox import OrderOutboxWorker
 from app.services.orders.order_service import OrderService
@@ -91,6 +97,11 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
+    install_log_masking()
+    rate_limiter = TeamRateLimiter(
+        max_requests=resolved_settings.team_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
@@ -143,6 +154,17 @@ def create_app(
         )
         order_service = OrderService(db, resolved_settings)
         outbox_worker = OrderOutboxWorker(db=db, sinks=order_sinks)
+        metrics_service = MetricsService(
+            db=db,
+            enabled=resolved_settings.metrics_enabled,
+            cost_tracking_enabled=resolved_settings.cost_tracking_enabled,
+            pricing_json=resolved_settings.llm_pricing_json,
+        )
+        backup_service = BackupService(
+            db=db,
+            rag_service=rag_service,
+            backups_dir=f"{resolved_settings.storage_dir}/backups",
+        )
 
         chat_service = ChatService(
             db=db,
@@ -153,6 +175,7 @@ def create_app(
             order_service=order_service,
             outbox_worker=outbox_worker,
             order_draft_service=order_draft_service,
+            metrics_service=metrics_service,
         )
 
         messenger_queue_store = MessengerQueueStore(
@@ -178,6 +201,9 @@ def create_app(
         fastapi_app.state.order_draft_service = order_draft_service
         fastapi_app.state.order_service = order_service
         fastapi_app.state.outbox_worker = outbox_worker
+        fastapi_app.state.metrics_service = metrics_service
+        fastapi_app.state.backup_service = backup_service
+        fastapi_app.state.rate_limiter = rate_limiter
         fastapi_app.state.chat_service = chat_service
         fastapi_app.state.messenger_queue_store = messenger_queue_store
         fastapi_app.state.messenger_queue_worker = messenger_queue_worker
@@ -209,9 +235,33 @@ def create_app(
         allow_headers=["*"],
     )
 
+    @fastapi_app.middleware("http")
+    async def security_guard_middleware(request: Request, call_next):
+        max_bytes = resolved_settings.max_request_bytes
+        if max_bytes > 0:
+            content_length = request.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+            body = await request.body()
+            if len(body) > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+
+        if request.url.path.startswith("/v1/"):
+            token, header_present = _extract_token(request)
+            rate_team = (
+                _lookup_team_with_db(request, token, resolved_settings)
+                if (header_present and token)
+                else resolved_settings.default_team_id
+            )
+            if rate_team and not rate_limiter.allow(rate_team):
+                return JSONResponse(status_code=429, content={"detail": "Team rate limit exceeded"})
+
+        return await call_next(request)
+
     fastapi_app.include_router(health_router)
     fastapi_app.include_router(knowledge_router)
     fastapi_app.include_router(chat_router)
+    fastapi_app.include_router(ops_router)
 
     if resolved_settings.enable_messenger:
         fastapi_app.include_router(

@@ -29,6 +29,7 @@ from app.services.llm_router import (
     SideEffectAmbiguousError,
     classify_llm_error,
 )
+from app.services.metrics_service import MetricsService
 from app.services.orders.order_draft import OrderDraftService
 from app.services.orders.order_outbox import OrderOutboxWorker
 from app.services.orders.order_service import OrderService
@@ -147,6 +148,7 @@ class ChatService:
         order_service: OrderService | None = None,
         outbox_worker: OrderOutboxWorker | None = None,
         order_draft_service: OrderDraftService | None = None,
+        metrics_service: MetricsService | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
@@ -159,6 +161,7 @@ class ChatService:
         self.order_draft_service = order_draft_service or OrderDraftService(
             db, default_ttl_hours=settings.chat_history_ttl_hours
         )
+        self.metrics_service = metrics_service
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -230,6 +233,32 @@ class ChatService:
         clean_user_id = user_id.strip() or "anonymous"
         clean_conv_id = conversation_id.strip() or str(uuid.uuid4())
         clean_question = question.strip()
+        turn_start = time.perf_counter()
+        request_id = uuid.uuid4().hex[:16]
+
+        def _record_metric(
+            *,
+            provider: str = self.settings.llm_provider,
+            model_name: str = self.settings.llm_model.strip() or self.settings.groq_model,
+            fallback_used: bool = False,
+            error_type: str | None = None,
+            order_status: str | None = None,
+        ) -> None:
+            if self.metrics_service is not None:
+                try:
+                    self.metrics_service.record_turn(
+                        request_id=request_id,
+                        team_id=team_id,
+                        conversation_id=clean_conv_id,
+                        provider=provider,
+                        model=model_name,
+                        latency_ms=(time.perf_counter() - turn_start) * 1000.0,
+                        fallback_used=fallback_used,
+                        error_type=error_type,
+                        order_status=order_status,
+                    )
+                except Exception:
+                    pass
         clean_answer = answer.strip()
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
@@ -945,6 +974,32 @@ class ChatService:
         clean_user_id = user_id.strip() or "anonymous"
         clean_conv_id = conversation_id.strip() or str(uuid.uuid4())
         clean_question = question.strip()
+        turn_start = time.perf_counter()
+        request_id = uuid.uuid4().hex[:16]
+
+        def _record_metric(
+            *,
+            provider: str = self.settings.llm_provider,
+            model_name: str = self.settings.llm_model.strip() or self.settings.groq_model,
+            fallback_used: bool = False,
+            error_type: str | None = None,
+            order_status: str | None = None,
+        ) -> None:
+            if self.metrics_service is not None:
+                try:
+                    self.metrics_service.record_turn(
+                        request_id=request_id,
+                        team_id=team_id,
+                        conversation_id=clean_conv_id,
+                        provider=provider,
+                        model=model_name,
+                        latency_ms=(time.perf_counter() - turn_start) * 1000.0,
+                        fallback_used=fallback_used,
+                        error_type=error_type,
+                        order_status=order_status,
+                    )
+                except Exception:
+                    pass
 
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
@@ -1478,6 +1533,7 @@ class ChatService:
                 if (is_brand_new and not greeting_already_sent)
                 else None
             )
+            _record_metric(order_status="confirmed" if order_committed[0] else None)
             return ChatResponse(
                 user_id=clean_user_id,
                 conversation_id=clean_conv_id,

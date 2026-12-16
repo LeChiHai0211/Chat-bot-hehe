@@ -108,6 +108,8 @@ class Settings(BaseSettings):
     metrics_enabled: bool = True
     cost_tracking_enabled: bool = True
     llm_pricing_json: str = ""
+    max_request_bytes: int = 1_048_576
+    team_rate_limit_per_minute: int = 120
 
     openai_base_url: str = ""
     openai_api_key: str = ""
