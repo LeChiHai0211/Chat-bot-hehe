@@ -20,6 +20,7 @@ from app.services.orders.order_draft import OrderDraftService
 from app.services.orders.order_outbox import OrderOutboxWorker
 from app.services.orders.order_service import OrderService
 from app.services.providers.embedding import HuggingFaceEmbeddingProvider
+from app.services.queue import MessengerDispatcher, MessengerQueueStore, MessengerQueueWorker
 from app.services.rag_service import RAGService
 
 
@@ -154,6 +155,22 @@ def create_app(
             order_draft_service=order_draft_service,
         )
 
+        messenger_queue_store = MessengerQueueStore(
+            db=db,
+            debounce_seconds=resolved_settings.messenger_debounce_seconds,
+            grace_period_seconds=resolved_settings.messenger_grace_period_seconds,
+            max_wait_seconds=resolved_settings.messenger_max_wait_seconds,
+        )
+        messenger_dispatcher = MessengerDispatcher(
+            settings=resolved_settings,
+            chat_service=chat_service,
+        )
+        messenger_queue_worker = MessengerQueueWorker(
+            queue_store=messenger_queue_store,
+            dispatcher=messenger_dispatcher,
+            max_concurrency=resolved_settings.messenger_max_concurrency,
+        )
+
         fastapi_app.state.settings = resolved_settings
         fastapi_app.state.db = db
         fastapi_app.state.rag_service = rag_service
@@ -162,13 +179,18 @@ def create_app(
         fastapi_app.state.order_service = order_service
         fastapi_app.state.outbox_worker = outbox_worker
         fastapi_app.state.chat_service = chat_service
+        fastapi_app.state.messenger_queue_store = messenger_queue_store
+        fastapi_app.state.messenger_queue_worker = messenger_queue_worker
 
         if resolved_settings.order_sync_enabled and order_sinks and not resolved_settings.order_sync_dispatch_in_test:
             outbox_worker.start()
+        if resolved_settings.enable_messenger and not resolved_settings.messenger_sync_drain_in_test:
+            messenger_queue_worker.start()
 
         try:
             yield
         finally:
+            messenger_queue_worker.stop()
             outbox_worker.stop()
             db.close()
 
