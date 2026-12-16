@@ -41,7 +41,13 @@ class Settings(BaseSettings):
     llm_max_tokens: int | None = None
     llm_use_tool_calling: bool = True
 
-    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    embedding_provider: str = "gemini"
+    embedding_model: str = "gemini-embedding-001"
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
+    embedding_timeout_seconds: float = 20.0
+    gemini_api_key: str = ""
+    hf_token: str = ""
 
     storage_dir: str = "storage"
     db_path: str = "storage/chatbot.db"
@@ -74,6 +80,49 @@ class Settings(BaseSettings):
     enable_google_sheet: bool = False
     google_sheet_id: str = ""
     google_credentials_path: str = "credentials.json"
+    google_credentials_json: str = ""
+    google_support_sheet_name: str = "Cần hỗ trợ"
+    escalation_cooldown_minutes: int = 30
+
+    @field_validator("embedding_provider")
+    @classmethod
+    def normalize_embedding_provider(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        aliases = {
+            "openai": "openai_compatible",
+            "hf": "huggingface",
+            "disabled": "none",
+            "off": "none",
+            "bm25": "none",
+        }
+        normalized = aliases.get(normalized, normalized)
+        return normalized or "gemini"
+
+    def resolved_embedding_api_key(self) -> str:
+        """Return the effective API key for the configured embedding provider."""
+        explicit = self.embedding_api_key.strip()
+        if explicit:
+            return explicit
+        if self.embedding_provider == "gemini":
+            return self.gemini_api_key.strip()
+        if self.embedding_provider == "huggingface":
+            return self.hf_token.strip()
+        return ""
+
+    def resolved_embedding_model(self) -> str:
+        """Return the effective embedding model name for the configured provider."""
+        provider_defaults = {
+            "gemini": "gemini-embedding-001",
+            "openai_compatible": "text-embedding-3-small",
+            "huggingface": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        }
+        explicit = self.embedding_model.strip()
+        if "embedding_model" in self.model_fields_set and explicit:
+            return explicit
+        return provider_defaults.get(
+            self.embedding_provider,
+            explicit or "gemini-embedding-001",
+        )
 
     @field_validator("llm_provider")
     @classmethod

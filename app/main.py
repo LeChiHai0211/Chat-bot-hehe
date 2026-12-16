@@ -13,6 +13,7 @@ from app.config import Settings, get_settings
 from app.db import Database
 from app.routers import chat_router, health_router, knowledge_router
 from app.services.chat_service import ChatService
+from app.services.embeddings import build_embeddings
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
 from app.services.rag_service import RAGService
@@ -89,11 +90,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
         db = Database(resolved_settings.db_path)
+        resolved_embeddings = (
+            embeddings if embeddings is not None else build_embeddings(resolved_settings)
+        )
         rag_service = RAGService(
             db=db,
             faiss_dir=resolved_settings.faiss_dir,
-            embedding_model=resolved_settings.embedding_model,
-            embeddings=embeddings,
+            embedding_model=resolved_settings.resolved_embedding_model(),
+            embeddings=resolved_embeddings,
         )
         knowledge_service = KnowledgeService(
             db=db,
@@ -102,7 +106,16 @@ def create_app(
             default_team_id=resolved_settings.default_team_id,
         )
         if resolved_settings.seed_on_startup:
-            knowledge_service.seed_default_data()
+            try:
+                knowledge_service.seed_default_data()
+            except Exception as exc:
+                logger.warning("Startup default data seeding failed: %s", exc)
+
+        if resolved_settings.warmup_on_startup:
+            try:
+                rag_service.warmup(team_id=resolved_settings.default_team_id)
+            except Exception as exc:
+                logger.warning("Startup RAG warm-up failed: %s", exc)
 
         if resolved_settings.warmup_on_startup:
             try:

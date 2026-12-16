@@ -18,7 +18,16 @@ from langchain_openai import ChatOpenAI
 
 from app.config import Settings
 from app.db import Database, utc_now_iso
-from app.schemas import ChatResponse, ChatSource
+from app.schemas import ChatResponse, ChatSource, EscalationReason
+from app.services.escalation_service import (
+    DIRECT_HUMAN_HANDOFF_REPLY,
+    ESCALATION_SYSTEM_INSTRUCTION,
+    REASON_HUMAN_REQUEST,
+    EscalationService,
+    detect_direct_human_request,
+    ensure_escalation_notice,
+    parse_escalation_marker,
+)
 from app.services.integrations.google_sheet import build_order_tool
 from app.services.knowledge_service import KnowledgeService
 from app.services.rag_service import RAGService, strip_vietnamese_accents
@@ -48,6 +57,58 @@ def _extract_text(content: Any) -> str:
     else:
         text = str(content or "")
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+_IDENTITY_QUESTION_RE = re.compile(
+    r"(?:"
+    r"em\s+là\s+ai|"
+    r"bạn\s+là\s+ai|"
+    r"shop\s+là\s+ai|"
+    r"tên\s+gì|"
+    r"danh\s+tính|"
+    r"người\s+thật|"
+    r"(?:người|nhân\s+viên)\s+hay\s+(?:ai|bot|máy)|"
+    r"(?:ai|bot|máy)\s+hay\s+(?:người|nhân\s+viên)|"
+    r"là\s+(?:bot|chatbot|robot|máy|trợ\s+lý\s+(?:ai|ảo))|"
+    r"\b(?:chatbot|robot|trợ\s+lý\s+(?:ai|ảo))\b|"
+    r"^\s*(?:ai\s+(?:đấy|vậy|đó)|là\s+ai)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_LEADING_AI_INTRO_RE = re.compile(
+    r"^\s*"
+    r"(?:(?:dạ|vâng|(?:xin\s+)?chào(?:\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách))?)[,!.\s]*)*"
+    r"(?:em|mình|tôi)\s+là\s+trợ\s+lý(?:\s+bán\s+hàng)?\s+ai"
+    r"(?:\s+(?:bán\s+hàng\s+)?(?:chính\s+thức\s+)?của\s+(?:siêu\s+thị\s+dt|dt\s+food))?"
+    r"(?:\s*,?\s*(?:rất\s+vui\s+được\s+(?:hỗ\s+trợ|phục\s+vụ|đồng\s+hành\s+cùng)\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách)|sẵn\s+sàng\s+hỗ\s+trợ\s+(?:anh(?:/chị)?|chị|bạn|quý\s+khách)))?"
+    r"(?:\s+(?:nhé|ạ))*(?:\s+ạ)?"
+    r"\s*(?:[.!?\n]+|[,;:\-–—])\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_identity_question(question: str) -> bool:
+    """Return True when the customer is directly asking who the assistant is."""
+    if not question:
+        return False
+    return bool(
+        _IDENTITY_QUESTION_RE.search(question)
+        or re.search(r"\blà\s+AI\b", question)
+    )
+
+
+def _strip_repeated_ai_intro(answer: str, user_question: str) -> str:
+    """Remove a repeated leading AI self-introduction on follow-up turns."""
+    if not answer or _is_identity_question(user_question):
+        return answer
+    match = _LEADING_AI_INTRO_RE.match(answer)
+    if not match:
+        return answer
+    remainder = answer[match.end():].lstrip()
+    if not remainder:
+        return answer
+    return remainder[0].upper() + remainder[1:]
 
 
 class ChatService:
@@ -133,6 +194,7 @@ class ChatService:
         self.rag_service = rag_service
         self.settings = settings
         self.llm = llm
+        self.escalation_service = EscalationService(db=db, settings=settings)
         self._locks_guard = threading.Lock()
         self._conv_locks: dict[tuple[str, str, str], threading.RLock] = defaultdict(threading.RLock)
         self._model_lock = threading.Lock()
@@ -270,6 +332,28 @@ class ChatService:
         prompts = self.knowledge_service.get_active_prompts(team_id)
         joined = "\n\n".join(p.strip() for p in prompts if p and p.strip())
         return joined if joined else FALLBACK_SYSTEM_PROMPT
+
+    @staticmethod
+    def _append_turn_state_instruction(
+        composed_prompt: str,
+        is_first_assistant_turn: bool,
+    ) -> str:
+        """Append explicit first-turn vs follow-up self-introduction guidance."""
+        if is_first_assistant_turn:
+            turn_note = (
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Đây là câu trả lời ĐẦU TIÊN của bạn trong cuộc trò chuyện này. "
+                "Hãy tự giới thiệu ngắn gọn mình là trợ lý AI của Siêu Thị DT trước khi trả lời khách hàng."
+            )
+        else:
+            turn_note = (
+                "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
+                "- Bạn ĐÃ trả lời và tự giới thiệu ở lượt trước trong cùng cuộc trò chuyện này rồi.\n"
+                "- TUYỆT ĐỐI KHÔNG lặp lại lời chào hay câu tự giới thiệu bản thân "
+                "(như 'Dạ, em là trợ lý AI của Siêu Thị DT...') ở đầu câu trả lời; "
+                "hãy đi thẳng vào nội dung cần giải đáp (chỉ nhắc lại danh tính nếu khách hỏi trực tiếp bạn là ai)."
+            )
+        return f"{composed_prompt}\n\n{turn_note}"
 
     @staticmethod
     def _collect_sources(docs: list[Any], sources: list[ChatSource], seen_source_ids: set[str]) -> None:
@@ -605,7 +689,9 @@ class ChatService:
                     "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
                     "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
                 )
-            elif not is_brand_new and not self._is_identity_question(clean_question):
+            elif is_brand_new:
+                composed_prompt = self._append_turn_state_instruction(composed_prompt, True)
+            elif not self._is_identity_question(clean_question):
                 composed_prompt = (
                     f"{composed_prompt}\n\n"
                     "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
@@ -614,6 +700,7 @@ class ChatService:
                     "(\"Em là Trợ lý AI của Siêu Thị DT...\") ở đầu câu trả lời; "
                     "hãy đi thẳng vào trả lời câu hỏi hiện tại của khách."
                 )
+            composed_prompt = f"{composed_prompt}\n\n{ESCALATION_SYSTEM_INSTRUCTION}"
 
             order_tool = build_order_tool(self.settings)
 
@@ -624,6 +711,43 @@ class ChatService:
                 limit=self.settings.chat_history_limit,
                 max_age_hours=self.settings.chat_history_ttl_hours,
             )
+
+            if detect_direct_human_request(clean_question):
+                answer = DIRECT_HUMAN_HANDOFF_REPLY
+                escalation_reason = REASON_HUMAN_REQUEST
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
+                )
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_assistant = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=answer,
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=[],
+                    escalated=True,
+                    escalation_reason=escalation_reason,
+                    created_at=saved_assistant["created_at"],
+                )
+
             history_messages: list[HumanMessage | AIMessage] = []
             for row in recent_rows:
                 role = row.get("role")
@@ -1024,6 +1148,22 @@ class ChatService:
                     and not self._is_pure_greeting_or_intro_block(answer)
                 ):
                     answer = self._strip_redundant_greeting_prefix(answer)
+                    answer = _strip_repeated_ai_intro(answer, clean_question)
+
+            escalation_reason: EscalationReason | None = None
+            if answer:
+                answer, escalation_reason = parse_escalation_marker(answer)
+
+            if escalation_reason is not None:
+                answer = ensure_escalation_notice(answer, escalation_reason)
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
+                )
 
             if not answer:
                 answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
@@ -1055,5 +1195,7 @@ class ChatService:
                 welcome_message=welcome_message,
                 answer=answer,
                 sources=sources,
+                escalated=escalation_reason is not None,
+                escalation_reason=escalation_reason,
                 created_at=saved_assistant["created_at"],
             )

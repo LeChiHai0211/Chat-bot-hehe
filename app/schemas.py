@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 KnowledgeType = Literal["prompt", "document", "faq", "policy"]
+EscalationReason = Literal["human_request", "complaint", "uncertain"]
 
 
 def _require_non_empty(value: str, field_name: str) -> str:
@@ -155,6 +156,8 @@ class ChatResponse(BaseModel):
     answer: str
     sources: list[ChatSource] = Field(default_factory=list)
     created_at: str
+    escalated: bool = False
+    escalation_reason: EscalationReason | None = None
 
 
 class ConversationMessage(BaseModel):

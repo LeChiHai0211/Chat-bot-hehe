@@ -1,0 +1,50 @@
+services:
+  - type: web
+    name: dt-chatbot-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEFAULT_TEAM_ID
+        value: dtfood
+      - key: REQUIRE_AUTH_FOR_CHAT
+        value: "false"
+      - key: APP_API_KEYS
+        sync: false
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: qwen/qwen3.8-27b
+      - key: GROQ_MAX_TOKENS
+        value: "700"
+      - key: EMBEDDING_PROVIDER
+        value: gemini
+      - key: EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: EMBEDDING_API_KEY
+        sync: false
+      - key: EMBEDDING_BASE_URL
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: WARMUP_ON_STARTUP
+        value: "true"
+      - key: SEED_ON_STARTUP
+        value: "true"
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: ENABLE_MESSENGER
+        value: "false"
+      - key: ENABLE_GOOGLE_SHEET
+        value: "false"
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GOOGLE_CREDENTIALS_JSON
+        sync: false
