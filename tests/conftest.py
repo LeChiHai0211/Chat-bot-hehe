@@ -154,6 +154,7 @@ def make_settings(tmp_path: Path, sample_data_dir: Path):
             "enable_messenger": False,
             "verify_token": "test-verify-token",
             "enable_google_sheet": False,
+            "order_sync_dispatch_in_test": True,
         }
         defaults.update(overrides)
         return Settings(**defaults)

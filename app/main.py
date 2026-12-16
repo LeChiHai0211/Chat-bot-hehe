@@ -13,8 +13,12 @@ from app.config import Settings, get_settings
 from app.db import Database
 from app.routers import chat_router, health_router, knowledge_router
 from app.services.chat_service import ChatService
+from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
+from app.services.orders.order_draft import OrderDraftService
+from app.services.orders.order_outbox import OrderOutboxWorker
+from app.services.orders.order_service import OrderService
 from app.services.providers.embedding import HuggingFaceEmbeddingProvider
 from app.services.rag_service import RAGService
 
@@ -121,23 +125,51 @@ def create_app(
             except Exception as exc:
                 logger.warning("Startup RAG warm-up failed: %s", exc)
 
+        order_sinks: dict[str, Any] = {}
+        if resolved_settings.enable_google_sheet and resolved_settings.google_sheet_id:
+            order_sinks["google_sheet"] = GoogleSheetOrderSink(
+                sheet_id=resolved_settings.google_sheet_id,
+                credentials_path=resolved_settings.google_credentials_path,
+            )
+        if resolved_settings.order_webhook_url.strip():
+            order_sinks["webhook"] = WebhookOrderSink(
+                webhook_url=resolved_settings.order_webhook_url,
+                webhook_secret=resolved_settings.order_webhook_secret,
+            )
+
+        order_draft_service = OrderDraftService(
+            db, default_ttl_hours=resolved_settings.chat_history_ttl_hours
+        )
+        order_service = OrderService(db, resolved_settings)
+        outbox_worker = OrderOutboxWorker(db=db, sinks=order_sinks)
+
         chat_service = ChatService(
             db=db,
             knowledge_service=knowledge_service,
             rag_service=rag_service,
             settings=resolved_settings,
             llm=llm,
+            order_service=order_service,
+            outbox_worker=outbox_worker,
+            order_draft_service=order_draft_service,
         )
 
         fastapi_app.state.settings = resolved_settings
         fastapi_app.state.db = db
         fastapi_app.state.rag_service = rag_service
         fastapi_app.state.knowledge_service = knowledge_service
+        fastapi_app.state.order_draft_service = order_draft_service
+        fastapi_app.state.order_service = order_service
+        fastapi_app.state.outbox_worker = outbox_worker
         fastapi_app.state.chat_service = chat_service
+
+        if resolved_settings.order_sync_enabled and order_sinks and not resolved_settings.order_sync_dispatch_in_test:
+            outbox_worker.start()
 
         try:
             yield
         finally:
+            outbox_worker.stop()
             db.close()
 
     fastapi_app = FastAPI(

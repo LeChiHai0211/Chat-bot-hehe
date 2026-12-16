@@ -29,6 +29,9 @@ from app.services.llm_router import (
     SideEffectAmbiguousError,
     classify_llm_error,
 )
+from app.services.orders.order_draft import OrderDraftService
+from app.services.orders.order_outbox import OrderOutboxWorker
+from app.services.orders.order_service import OrderService
 from app.services.providers.llm import (
     GroqLLMProvider,
     LLMCapabilities,
@@ -141,6 +144,9 @@ class ChatService:
         settings: Settings,
         llm: Any = None,
         llm_router: LLMRouter | None = None,
+        order_service: OrderService | None = None,
+        outbox_worker: OrderOutboxWorker | None = None,
+        order_draft_service: OrderDraftService | None = None,
     ) -> None:
         self.db = db
         self.knowledge_service = knowledge_service
@@ -148,6 +154,11 @@ class ChatService:
         self.settings = settings
         self.llm = llm
         self._injected_router = llm_router
+        self.order_service = order_service or OrderService(db, settings)
+        self.outbox_worker = outbox_worker
+        self.order_draft_service = order_draft_service or OrderDraftService(
+            db, default_ttl_hours=settings.chat_history_ttl_hours
+        )
         self._locks_guard = threading.Lock()
         self._conv_locks: OrderedDict[tuple[str, str, str], threading.RLock] = OrderedDict()
         self._max_conv_locks = 2048
@@ -489,6 +500,78 @@ class ChatService:
             )
 
         return "\n\n".join(modules)
+
+    def _build_transactional_order_tool(
+        self,
+        *,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        committed_flag: list[bool],
+    ) -> BaseTool | None:
+        """Build order tool backed by atomic SQLite orders + order_outbox (+ test-only sync dispatch)."""
+        legacy_tool = build_order_tool(self.settings)
+        has_webhook = bool(self.settings.order_webhook_url.strip()) and (
+            (self.settings.order_sink_provider or "").strip().lower() in {"webhook", "both"}
+        )
+        if legacy_tool is None and not has_webhook:
+            return None
+
+        order_service = self.order_service
+        outbox_worker = self.outbox_worker
+        settings = self.settings
+
+        def _create_order_tx(
+            customer_name: str,
+            phone_number: str,
+            address: str,
+            product_name: str,
+            quantity: int,
+            total_amount: str,
+            payment_method: str = "",
+        ) -> str:
+            res = order_service.create_order_atomic(
+                team_id=team_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                customer_name=customer_name,
+                phone_number=phone_number,
+                address=address,
+                product_name=product_name,
+                quantity=quantity,
+                total_amount=total_amount,
+                payment_method=payment_method,
+            )
+            if not res.success:
+                return f"LỖI: {res.error}"
+
+            committed_flag[0] = True
+            if (
+                settings.app_env.strip().lower() == "test"
+                and settings.order_sync_dispatch_in_test
+                and outbox_worker is not None
+            ):
+                outbox_worker.process_once(limit=5)
+
+            return f"THÀNH CÔNG: Đã ghi nhận đơn hàng {res.order_id} vào hệ thống với trạng thái Mới."
+
+        desc = (
+            legacy_tool.description
+            if legacy_tool is not None
+            else "Ghi đơn hàng mới vào hệ thống sau khi khách hàng đã xem tóm tắt và xác nhận đồng ý đặt đơn."
+        )
+        raw_tool = StructuredTool.from_function(
+            func=_create_order_tx,
+            name="create_order_in_sheet",
+            description=desc,
+            args_schema=getattr(legacy_tool, "args_schema", None) if legacy_tool is not None else None,
+        )
+        return self._wrap_idempotent_order_tool(
+            raw_tool,
+            team_id=team_id,
+            conversation_id=conversation_id,
+            committed_flag=committed_flag,
+        )
 
     def _wrap_idempotent_order_tool(
         self,
@@ -892,14 +975,12 @@ class ChatService:
             seen_source_ids: set[str] = set()
             order_committed = [False]
 
-            order_tool = build_order_tool(self.settings)
-            if order_tool is not None:
-                order_tool = self._wrap_idempotent_order_tool(
-                    order_tool,
-                    team_id=team_id,
-                    conversation_id=clean_conv_id,
-                    committed_flag=order_committed,
-                )
+            order_tool = self._build_transactional_order_tool(
+                team_id=team_id,
+                user_id=clean_user_id,
+                conversation_id=clean_conv_id,
+                committed_flag=order_committed,
+            )
 
             router = self._get_router(model)
 
