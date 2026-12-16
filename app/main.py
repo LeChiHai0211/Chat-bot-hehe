@@ -172,6 +172,7 @@ def create_app(
             similarity_threshold=resolved_settings.semantic_cache_threshold,
             ttl_seconds=resolved_settings.semantic_cache_ttl,
         )
+        knowledge_service.semantic_cache = semantic_cache
 
         chat_service = ChatService(
             db=db,

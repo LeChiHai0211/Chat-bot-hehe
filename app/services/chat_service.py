@@ -238,6 +238,7 @@ class ChatService:
         clean_question = question.strip()
         turn_start = time.perf_counter()
         request_id = uuid.uuid4().hex[:16]
+        metric_recorded = False
 
         def _record_metric(
             *,
@@ -248,22 +249,25 @@ class ChatService:
             cache_hit: str = "none",
             order_status: str | None = None,
         ) -> None:
-            if self.metrics_service is not None:
-                try:
-                    self.metrics_service.record_turn(
-                        request_id=request_id,
-                        team_id=team_id,
-                        conversation_id=clean_conv_id,
-                        provider=provider,
-                        model=model_name,
-                        latency_ms=(time.perf_counter() - turn_start) * 1000.0,
-                        fallback_used=fallback_used,
-                        error_type=error_type,
-                        cache_hit=cache_hit,
-                        order_status=order_status,
-                    )
-                except Exception:
-                    pass
+            nonlocal metric_recorded
+            if metric_recorded or self.metrics_service is None:
+                return
+            metric_recorded = True
+            try:
+                self.metrics_service.record_turn(
+                    request_id=request_id,
+                    team_id=team_id,
+                    conversation_id=clean_conv_id,
+                    provider=provider,
+                    model=model_name,
+                    latency_ms=(time.perf_counter() - turn_start) * 1000.0,
+                    fallback_used=fallback_used,
+                    error_type=error_type,
+                    cache_hit=cache_hit,
+                    order_status=order_status,
+                )
+            except Exception:
+                pass
         clean_answer = answer.strip()
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
@@ -981,6 +985,7 @@ class ChatService:
         clean_question = question.strip()
         turn_start = time.perf_counter()
         request_id = uuid.uuid4().hex[:16]
+        metric_recorded = False
 
         def _record_metric(
             *,
@@ -991,22 +996,25 @@ class ChatService:
             cache_hit: str = "none",
             order_status: str | None = None,
         ) -> None:
-            if self.metrics_service is not None:
-                try:
-                    self.metrics_service.record_turn(
-                        request_id=request_id,
-                        team_id=team_id,
-                        conversation_id=clean_conv_id,
-                        provider=provider,
-                        model=model_name,
-                        latency_ms=(time.perf_counter() - turn_start) * 1000.0,
-                        fallback_used=fallback_used,
-                        error_type=error_type,
-                        cache_hit=cache_hit,
-                        order_status=order_status,
-                    )
-                except Exception:
-                    pass
+            nonlocal metric_recorded
+            if metric_recorded or self.metrics_service is None:
+                return
+            metric_recorded = True
+            try:
+                self.metrics_service.record_turn(
+                    request_id=request_id,
+                    team_id=team_id,
+                    conversation_id=clean_conv_id,
+                    provider=provider,
+                    model=model_name,
+                    latency_ms=(time.perf_counter() - turn_start) * 1000.0,
+                    fallback_used=fallback_used,
+                    error_type=error_type,
+                    cache_hit=cache_hit,
+                    order_status=order_status,
+                )
+            except Exception:
+                pass
 
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
@@ -1165,6 +1173,13 @@ class ChatService:
                             role="assistant",
                             content=confirm_answer,
                         )
+                        _record_metric(
+                            provider=forced_route.provider_name,
+                            model_name=forced_route.model_name,
+                            fallback_used=forced_route.fallback_used,
+                            error_type=forced_route.last_error_type,
+                            order_status="confirmed" if order_committed[0] else "failed",
+                        )
                         return ChatResponse(
                             user_id=clean_user_id,
                             conversation_id=clean_conv_id,
@@ -1225,13 +1240,14 @@ class ChatService:
                     )
                     ai_message = small_route.value
                     answer = _extract_text(getattr(ai_message, "content", ai_message))
-                except Exception:
+                except Exception as exc:
                     logger.exception(
                         "Small-talk execution failed for team=%s user=%s conv=%s",
                         team_id,
                         clean_user_id,
                         clean_conv_id,
                     )
+                    _record_metric(error_type=classify_llm_error(exc).category)
                     return ChatResponse(
                         user_id=clean_user_id,
                         conversation_id=clean_conv_id,
@@ -1257,6 +1273,12 @@ class ChatService:
                     conversation_id=clean_conv_id,
                     role="assistant",
                     content=answer,
+                )
+                _record_metric(
+                    provider=small_route.provider_name,
+                    model_name=small_route.model_name,
+                    fallback_used=small_route.fallback_used,
+                    error_type=small_route.last_error_type,
                 )
                 return ChatResponse(
                     user_id=clean_user_id,
@@ -1361,6 +1383,11 @@ class ChatService:
                 and not self._has_order_or_validation_intent(clean_question, history_messages)
             )
 
+            used_provider = self.settings.llm_provider
+            used_model = self.settings.llm_model.strip() or self.settings.groq_model
+            used_fallback = False
+            used_error_type: str | None = None
+
             try:
                 if self.settings.llm_use_tool_calling and not use_single_pass_info:
                     @tool
@@ -1415,8 +1442,13 @@ class ChatService:
                             require_tools=True,
                             side_effect_committed=lambda: order_committed[0],
                         )
+                        used_provider = route_res.provider_name
+                        used_model = route_res.model_name
+                        used_fallback = route_res.fallback_used
+                        used_error_type = route_res.last_error_type
                         answer = route_res.value
                     except SideEffectAmbiguousError:
+                        used_error_type = "timeout"
                         logger.warning(
                             "Timeout after order side-effect committed for team=%s conv=%s",
                             team_id,
@@ -1434,7 +1466,7 @@ class ChatService:
                                 team_id,
                                 exc,
                             )
-                            answer = router.execute(
+                            fallback_route = router.execute(
                                 lambda cand, _r: self._invoke_direct_rag(
                                     model=cand.get_model(),
                                     team_id=team_id,
@@ -1446,7 +1478,12 @@ class ChatService:
                                     retrieved_docs=retrieved_docs,
                                 ),
                                 require_tools=False,
-                            ).value
+                            )
+                            used_provider = fallback_route.provider_name
+                            used_model = fallback_route.model_name
+                            used_fallback = fallback_route.fallback_used
+                            used_error_type = err_info.category
+                            answer = fallback_route.value
                         elif err_info.category in {"payload_too_large", "rate_limit_tpm", "rate_limit_tpd"}:
                             logger.warning(
                                 "Agent hit %s for team=%s; falling back to compact direct RAG: %s",
@@ -1454,7 +1491,7 @@ class ChatService:
                                 team_id,
                                 exc,
                             )
-                            answer = router.execute(
+                            fallback_route = router.execute(
                                 lambda cand, _r: self._invoke_direct_rag(
                                     model=cand.get_model(),
                                     team_id=team_id,
@@ -1469,11 +1506,16 @@ class ChatService:
                                     max_tokens_override=450,
                                 ),
                                 require_tools=False,
-                            ).value
+                            )
+                            used_provider = fallback_route.provider_name
+                            used_model = fallback_route.model_name
+                            used_fallback = fallback_route.fallback_used
+                            used_error_type = err_info.category
+                            answer = fallback_route.value
                         else:
                             raise
                 elif is_phone_only:
-                    answer = router.execute(
+                    phone_route = router.execute(
                         lambda cand, reduce_ctx: _extract_text(
                             getattr(
                                 cand.get_model().invoke(
@@ -1488,9 +1530,14 @@ class ChatService:
                             )
                         ),
                         require_tools=False,
-                    ).value
+                    )
+                    used_provider = phone_route.provider_name
+                    used_model = phone_route.model_name
+                    used_fallback = phone_route.fallback_used
+                    used_error_type = phone_route.last_error_type
+                    answer = phone_route.value
                 else:
-                    answer = router.execute(
+                    direct_route = router.execute(
                         lambda cand, reduce_ctx: self._invoke_direct_rag(
                             model=cand.get_model(),
                             team_id=team_id,
@@ -1507,14 +1554,20 @@ class ChatService:
                             ),
                         ),
                         require_tools=False,
-                    ).value
-            except Exception:
+                    )
+                    used_provider = direct_route.provider_name
+                    used_model = direct_route.model_name
+                    used_fallback = direct_route.fallback_used
+                    used_error_type = direct_route.last_error_type
+                    answer = direct_route.value
+            except Exception as exc:
                 logger.exception(
                     "Agent execution failed for team=%s user=%s conv=%s",
                     team_id,
                     clean_user_id,
                     clean_conv_id,
                 )
+                _record_metric(error_type=classify_llm_error(exc).category)
                 return ChatResponse(
                     user_id=clean_user_id,
                     conversation_id=clean_conv_id,
@@ -1609,7 +1662,13 @@ class ChatService:
                 if (is_brand_new and not greeting_already_sent)
                 else None
             )
-            _record_metric(order_status="confirmed" if order_committed[0] else None)
+            _record_metric(
+                provider=used_provider,
+                model_name=used_model,
+                fallback_used=used_fallback,
+                error_type=used_error_type,
+                order_status="confirmed" if order_committed[0] else None,
+            )
             return ChatResponse(
                 user_id=clean_user_id,
                 conversation_id=clean_conv_id,

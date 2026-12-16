@@ -277,11 +277,20 @@ class KnowledgeService:
         rag_service: RAGService,
         data_dir: str,
         default_team_id: str,
+        semantic_cache: Any = None,
     ) -> None:
         self.db = db
         self.rag_service = rag_service
         self.data_dir = Path(data_dir)
         self.default_team_id = default_team_id
+        self.semantic_cache = semantic_cache
+
+    def _invalidate_semantic_cache(self, team_id: str) -> None:
+        if self.semantic_cache is not None and getattr(self.semantic_cache, "enabled", False):
+            try:
+                self.semantic_cache.invalidate_team(team_id)
+            except Exception:
+                logger.debug("Failed invalidating semantic cache for team=%s", team_id, exc_info=True)
 
     def list_items(
         self,
@@ -335,6 +344,7 @@ class KnowledgeService:
         )
         if payload.item_type != "prompt":
             self.db.bump_knowledge_version(team_id)
+            self._invalidate_semantic_cache(team_id)
             if sync_index and payload.is_active:
                 self.rag_service.rebuild_team_index(team_id)
         return KnowledgeResponse.model_validate(row)
@@ -361,6 +371,7 @@ class KnowledgeService:
 
         if existing["item_type"] != "prompt" or updated["item_type"] != "prompt":
             self.db.bump_knowledge_version(team_id)
+            self._invalidate_semantic_cache(team_id)
             if sync_index:
                 self.rag_service.rebuild_team_index(team_id)
 
@@ -381,6 +392,7 @@ class KnowledgeService:
         deleted = self.db.delete_knowledge_item(team_id, item_id)
         if deleted and existing["item_type"] != "prompt":
             self.db.bump_knowledge_version(team_id)
+            self._invalidate_semantic_cache(team_id)
             if sync_index:
                 self.rag_service.rebuild_team_index(team_id)
         return deleted
