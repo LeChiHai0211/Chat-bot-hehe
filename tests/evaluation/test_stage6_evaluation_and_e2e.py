@@ -43,6 +43,7 @@ from app.services.rag_service import RAGService
 
 def _build_isolated_stack(tmp_path: Path, *, app_secret: str = "test-fb-secret"):
     settings = Settings(
+        _env_file=None,
         app_env="test",
         app_api_keys="eval-api-key",
         db_path=str(tmp_path / "stage6_e2e.db"),
@@ -50,9 +51,10 @@ def _build_isolated_stack(tmp_path: Path, *, app_secret: str = "test-fb-secret")
         embedding_provider="huggingface",
         llm_provider="groq",
         groq_api_key="dummy-groq",
+        enable_messenger=True,
         messenger_app_secret=app_secret,
         page_access_token="dummy-page-token",
-        messenger_verify_token="dummy-verify-token",
+        verify_token="dummy-verify-token",
         llm_single_pass_info_rag=False,
         semantic_cache_enabled=False,
         seed_on_startup=False,
@@ -178,6 +180,18 @@ def test_e2e_flow_01_messenger_hmac_webhook_to_chat_response(tmp_path: Path, mon
     with TestClient(app) as client:
         app_catalog = KnowledgeCatalogService(app.state.db)
         seed_evaluation_catalog(app_catalog, team_id="dtfood", as_of_date=date(2026, 12, 16))
+        # Webhook verification (GET /webhook)
+        verify_ok = client.get(
+            "/webhook",
+            params={"hub.mode": "subscribe", "hub.verify_token": "dummy-verify-token", "hub.challenge": "12345"},
+        )
+        assert verify_ok.status_code == 200 and verify_ok.text == "12345"
+        verify_bad = client.get(
+            "/webhook",
+            params={"hub.mode": "subscribe", "hub.verify_token": "wrong-token", "hub.challenge": "12345"},
+        )
+        assert verify_bad.status_code == 403
+
         # Invalid signature must be rejected
         bad_resp = client.post(
             "/webhook",
