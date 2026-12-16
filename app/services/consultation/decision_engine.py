@@ -38,21 +38,31 @@ class ResponseDecisionEngine:
         "cho gap nguoi", "ket noi nhan vien", "chuyen nhan vien", "ho tro truc tiep",
     )
     _COMPLAINT_MARKERS = (
-        "khieu nai", "be vo", "vo nat", "hong hang", "bi hong", "hang gia", "lua dao",
-        "hoan tien", "den bu", "te qua", "that vong", "sai don",
-        "giao thieu", "thieu san pham", "sai gia", "tinh sai",
+        "khieu nai", "be vo", "vo nat", "vo nap", "hong hang", "bi hong", "hang gia", "lua dao",
+        "hoan tien", "den bu", "te qua", "that vong", "sai don", "phan nan",
+        "giao thieu", "thieu san pham", "sai gia", "tinh sai", "khong hai long", "chat luong kem",
     )
+    _SMALL_TALK_PHRASES = {
+        "hello", "helo", "hi", "hii", "alo", "alooo", "chao", "xin chao",
+        "shop oi", "dt food oi", "cam on", "cam on shop", "cam on shop nhe",
+        "thank", "thanks", "tam biet", "bye",
+    }
 
     def __init__(self, catalog: KnowledgeCatalogService) -> None:
         self.catalog = catalog
 
     @classmethod
     def _detect_query_needs(cls, query: str) -> dict[str, bool]:
-        ascii_lower = strip_vietnamese_accents(query or "").lower()
+        ascii_lower = strip_vietnamese_accents(query or "").lower().strip()
+        cleaned_ascii = re.sub(r"[^\w\s]", "", ascii_lower).strip()
+        is_small_talk = cleaned_ascii in cls._SMALL_TALK_PHRASES
         return {
+            "is_small_talk": is_small_talk,
             "wants_human": any(m in ascii_lower for m in cls._HANDOFF_HUMAN_MARKERS),
             "is_complaint": any(m in ascii_lower for m in cls._COMPLAINT_MARKERS),
             "wants_price": any(k in ascii_lower for k in ("gia", "bao nhieu", "nhieu tien", "menu")),
+            "wants_wholesale": any(k in ascii_lower for k in ("gia si", "dai ly", "nha phan phoi", "chiet khau", "lay si")),
+            "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
             "wants_promo": any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")),
             "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")),
             "wants_policy": any(k in ascii_lower for k in ("doi tra", "hoan tra", "giao hang", "ship", "thanh toan", "bao hanh")),
@@ -77,6 +87,18 @@ class ResponseDecisionEngine:
                 if getattr(d, "page_content", "").strip()
             }
         )
+
+        # 0. Small-talk greeting / thanks / farewell (consistent with ChatService)
+        if needs["is_small_talk"] and (pu_res is None or pu_res.matched_product is None):
+            return DecisionResult(
+                decision="ANSWER",
+                reason="small_talk_greeting_or_farewell",
+                confidence=0.95,
+                verified_facts=[f"Thương hiệu giao tiếp: {BRAND_DISPLAY_NAME}"],
+                controlled_fallback_reply=(
+                    f"{BRAND_DISPLAY_NAME} xin chào quý khách ạ! Quý khách cần {BRAND_DISPLAY_NAME} hỗ trợ gì ạ?"
+                ),
+            )
 
         # 1. HANDOFF: explicit human request or complaint/dispute
         if needs["wants_human"] or needs["is_complaint"]:
@@ -114,6 +136,24 @@ class ResponseDecisionEngine:
 
         # 3. Product not found in verified catalog
         if pu_res is not None and pu_res.status == "not_found_in_verified_catalog":
+            # Check unresolved company-level conflict (e.g. legal_entity_name)
+            if needs["wants_legal_entity"]:
+                company_conflicts = [
+                    c for c in self.catalog.list_conflicts(team_id, status="pending_verification")
+                    if c.get("entity_type") == "company"
+                ]
+                if company_conflicts:
+                    return DecisionResult(
+                        decision="HANDOFF",
+                        reason="pending_verification_company_conflict",
+                        confidence=0.9,
+                        handoff_reason="Thông tin pháp nhân doanh nghiệp đang chờ xác minh giữa nhiều tài liệu",
+                        controlled_fallback_reply=(
+                            f"Dạ thông tin pháp nhân doanh nghiệp của {BRAND_DISPLAY_NAME} hiện có nhiều nguồn tài liệu đang chờ nhân viên xác minh. "
+                            f"{BRAND_DISPLAY_NAME} xin phép chuyển nhân viên hỗ trợ kiểm tra và xác nhận chính xác giúp quý khách nhé ạ."
+                        ),
+                    )
+
             # Check if it's actually a policy/general question answered by RAG (not a product query)
             if needs["wants_policy"] and docs and not pu_res.entities.product_kind_hint:
                 return DecisionResult(
@@ -152,7 +192,14 @@ class ResponseDecisionEngine:
             missing: list[str] = []
 
             prices = (detail or {}).get("prices", [])
-            if prices:
+            if needs["wants_wholesale"]:
+                wholesale_prices = [p for p in prices if str(p.get("price_type", "")).lower() in {"wholesale", "si", "agent", "dai_ly"}]
+                if wholesale_prices:
+                    for p in wholesale_prices:
+                        facts.append(f"Giá {p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ")
+                else:
+                    missing.append("giá sỉ / chính sách đại lý xác minh")
+            elif prices:
                 for p in prices:
                     facts.append(f"Giá {p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ")
             elif needs["wants_price"]:
@@ -167,10 +214,17 @@ class ResponseDecisionEngine:
             elif needs["wants_promo"]:
                 missing.append("chương trình khuyến mãi còn hiệu lực")
 
-            # Check unresolved conflicts affecting requested fields
+            # Check unresolved conflicts affecting specifically requested fields
             if pu_res.pending_conflicts:
-                conflict_refs = " | ".join(c["conflict_reason"] for c in pu_res.pending_conflicts)
-                if needs["wants_barcode"] or needs["wants_promo"]:
+                relevant_conflicts = []
+                for c in pu_res.pending_conflicts:
+                    ctype = str(c.get("entity_type", "")).lower()
+                    if needs["wants_promo"] and ctype == "promotion":
+                        relevant_conflicts.append(c)
+                    elif needs["wants_barcode"] and ctype in {"product", "barcode"}:
+                        relevant_conflicts.append(c)
+                if relevant_conflicts:
+                    conflict_refs = " | ".join(c["conflict_reason"] for c in relevant_conflicts)
                     missing.append(f"thông tin đang chờ xác minh ({conflict_refs})")
                     return DecisionResult(
                         decision="PARTIAL_ANSWER",
@@ -185,6 +239,9 @@ class ResponseDecisionEngine:
                             "tuy nhiên phần thông tin khuyến mãi/mã sản phẩm quý khách đang hỏi hiện đang chờ nhân viên xác minh thêm để tránh sai sót ạ."
                         ),
                     )
+
+            if mp.verification_status == "pending_verification" and not missing:
+                missing.append("trạng thái xác minh đầy đủ của sản phẩm")
 
             if missing:
                 return DecisionResult(

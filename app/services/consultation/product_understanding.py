@@ -90,7 +90,7 @@ class ProductEntityExtractor:
         "cho", "hoi", "muon", "tim", "mua", "tu", "van", "gia", "bao", "nhieu", "tien",
         "loai", "san", "pham", "nay", "do", "luc", "ua", "cho", "ma", "la", "y", "ay",
         "a", "nha", "nhe", "voi", "cua", "duoc", "khac", "hon", "nhat", "nao", "gi",
-        "danh", "tre", "be",  # handled explicitly via target_audience
+        "danh", "tre", "be", "dt", "food",  # handled explicitly via target_audience / brand name
     }
 
     @classmethod
@@ -110,26 +110,43 @@ class ProductEntityExtractor:
         elif "baby joy" in ascii_lower:
             product_line = "Baby Joy"
 
-        # Distinguish raw material vs finished product carefully
+        # Distinguish raw material vs finished product carefully.
+        # Use accented raw text first so "thố" (finished bowl) is never confused with "thô" (raw).
+        raw_lower = raw.lower()
+        has_accented_tho_bowl = bool(re.search(r"\bthố\b", raw_lower))
+        has_accented_tho_raw = bool(re.search(r"\bthô\b", raw_lower)) or any(
+            m in raw_lower for m in ("yến tổ", "tổ yến thô", "tổ yến khô", "nguyên liệu thô")
+        )
+
         raw_material_markers = (
-            "yen tho", "yen to tho", "yen to kho", "yen tuoi tho",
+            "yen tho", "yen to tho", "yen to kho",
             "to yen tho", "nguyen lieu tho", "co yen to khong", "yen to",
         )
         finished_markers = (
             "yen chung", "da chung", "chung san", "sua yen", "che yen",
-            "hu ", " hu", "tho ", " tho", "chen ", " chen", "loc ", "hop qua", "thach",
+            "hop qua", "thach",
         )
+        has_weight_or_vol = bool(re.search(r"\b\d+\s*(ml|g|gr|kg)\b", ascii_lower))
+        has_finished_signal = (
+            has_accented_tho_bowl
+            or any(m in ascii_lower for m in finished_markers)
+            or bool(re.search(r"\b(hu|chen|loc)\b", ascii_lower))
+            or (bool(re.search(r"\btho\b", ascii_lower)) and has_weight_or_vol and not has_accented_tho_raw)
+        )
+
         kind_hint: str | None = None
-        if any(m in ascii_lower for m in raw_material_markers):
+        if has_accented_tho_raw:
             kind_hint = "raw_material"
-        elif any(m in ascii_lower for m in finished_markers) or re.search(r"\b(hu|tho|chen|loc)\b", ascii_lower):
+        elif has_finished_signal:
             kind_hint = "finished_product"
+        elif any(m in ascii_lower for m in raw_material_markers) or ("yen tuoi tho" in ascii_lower and not has_weight_or_vol):
+            kind_hint = "raw_material"
 
         # Special ambiguity: "yến tươi" alone without "thố", "800g", "thô", "chưng"
         raw_fresh_ambiguous = (
             "yen tuoi" in ascii_lower
             and kind_hint is None
-            and not re.search(r"\b\d+\s*(ml|g|gr|kg)\b", ascii_lower)
+            and not has_weight_or_vol
         )
 
         package_form: str | None = None
@@ -275,18 +292,20 @@ class AliasMatcher:
                 for s in syns:
                     expanded_terms.update(re.findall(r"[^\W_]+", s))
 
-        # Build team vocabulary for light typo correction
+        # Build team vocabulary for light typo correction (from primary names/SKUs/lines/aliases + descriptions)
         vocab: set[str] = set()
-        cand_tokens_list: list[set[str]] = []
-        cand_haystacks: list[str] = []
+        cand_primary_tokens: list[set[str]] = []
+        cand_desc_tokens: list[set[str]] = []
         for c in candidates:
-            hay = strip_vietnamese_accents(
-                " ".join([c.name, c.sku or "", c.product_line, c.spec_unit, c.description, *c.aliases])
+            primary_hay = strip_vietnamese_accents(
+                " ".join([c.name, c.sku or "", c.product_line, c.spec_unit, *c.aliases])
             ).lower()
-            cand_haystacks.append(hay)
-            toks = set(re.findall(r"[^\W_]+", hay))
-            cand_tokens_list.append(toks)
-            vocab.update(t for t in toks if len(t) >= 3)
+            desc_hay = strip_vietnamese_accents(c.description).lower()
+            p_toks = set(re.findall(r"[^\W_]+", primary_hay))
+            d_toks = set(re.findall(r"[^\W_]+", desc_hay))
+            cand_primary_tokens.append(p_toks)
+            cand_desc_tokens.append(d_toks)
+            vocab.update(t for t in (p_toks | d_toks) if len(t) >= 3)
 
         corrected_terms = set(expanded_terms)
         for tok in expanded_terms:
@@ -295,39 +314,63 @@ class AliasMatcher:
                 if close:
                     corrected_terms.add(close[0])
 
-        scored: list[ProductCandidate] = []
-        for c, hay, toks in zip(candidates, cand_haystacks, cand_tokens_list):
+        direct_matches: list[ProductCandidate] = []
+        desc_only_matches: list[ProductCandidate] = []
+        for c, p_toks, d_toks in zip(candidates, cand_primary_tokens, cand_desc_tokens):
             score = 0.0
             reasons: list[str] = []
+            has_direct_match = False
 
             if c.sku and c.sku.lower() in entities.normalized_ascii:
                 score += 1.0
                 reasons.append(f"sku:{c.sku}")
+                has_direct_match = True
 
             for al in c.aliases:
                 al_ascii = strip_vietnamese_accents(al).lower()
                 if al_ascii and len(al_ascii) >= 4 and al_ascii in entities.normalized_ascii:
                     score += 0.65
                     reasons.append(f"alias:{al}")
+                    has_direct_match = True
                     break
 
-            overlap = corrected_terms & toks
-            if overlap and corrected_terms:
-                ratio = len(overlap) / max(1, len(corrected_terms))
-                if not reasons and len(corrected_terms) >= 2 and len(overlap) < 2 and ratio < 0.5:
-                    continue
-                score += 0.55 * ratio
-                reasons.append(f"tokens:{','.join(sorted(overlap))}")
+            p_overlap = corrected_terms & p_toks
+            d_overlap = (corrected_terms & d_toks) - p_overlap
+            all_overlap = p_overlap | d_overlap
+
+            if all_overlap and corrected_terms:
+                if p_overlap:
+                    p_ratio = len(p_overlap) / max(1, len(corrected_terms))
+                    if not reasons and len(corrected_terms) >= 2 and (
+                        (len(p_overlap) < 2 and p_ratio < 0.5) or p_ratio < 0.35
+                    ):
+                        pass
+                    else:
+                        score += 0.55 * p_ratio
+                        reasons.append(f"name_tokens:{','.join(sorted(p_overlap))}")
+                        has_direct_match = True
+                elif d_overlap:
+                    d_ratio = len(d_overlap) / max(1, len(corrected_terms))
+                    if not reasons and len(corrected_terms) >= 2 and len(d_overlap) < 2 and d_ratio < 0.5:
+                        continue
+                    score += 0.25 * d_ratio
+                    reasons.append(f"desc_tokens:{','.join(sorted(d_overlap))}")
 
             if entities.product_line and c.product_line.lower() == entities.product_line.lower():
                 score += 0.25
                 reasons.append(f"line:{c.product_line}")
+                has_direct_match = True
 
             if score > 0.0:
                 c.score = round(score, 4)
                 c.matched_reasons = reasons
-                scored.append(c)
+                if has_direct_match:
+                    direct_matches.append(c)
+                else:
+                    desc_only_matches.append(c)
 
+        # Prefer direct name/alias/SKU matches over incidental description-only mentions
+        scored = direct_matches if direct_matches else desc_only_matches
         scored.sort(key=lambda x: (-x.score, x.name))
         return scored
 
@@ -406,10 +449,15 @@ class AttributeMatcher:
         # Package form filtering (use word-boundary match so 'tho' does not match 'thoi'/'thong')
         if entities.package_form and filtered:
             pkg_ascii = strip_vietnamese_accents(entities.package_form).lower()
-            pkg_re = re.compile(rf"\b{re.escape(pkg_ascii)}\b")
+            if pkg_ascii == "tui/goi":
+                pkg_re = re.compile(r"\b(tui|goi)\b")
+            else:
+                pkg_re = re.compile(rf"\b{re.escape(pkg_ascii)}\b")
             pkg_matches = [
                 c for c in filtered
                 if c.attributes.get("package_form") == entities.package_form
+                or c.attributes.get("packaging") == entities.package_form
+                or (entities.package_form == "túi/gói" and c.attributes.get("packaging") in {"túi", "gói", "túi/gói"})
                 or pkg_re.search(strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower())
             ]
             if not pkg_matches:

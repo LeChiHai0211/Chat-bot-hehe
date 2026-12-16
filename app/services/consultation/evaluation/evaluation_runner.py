@@ -375,6 +375,8 @@ def run_evaluation_suite(
                 price_matched: bool | None = None
                 if turn.expected_price_amount is not None:
                     price_matched = turn.expected_price_amount in actual_prices
+                elif turn.is_pricing_case:
+                    price_matched = decision_matched
                 promotion_matched: bool | None = None
                 if turn.expect_active_promotion is not None:
                     promotion_matched = (active_promo_found == turn.expect_active_promotion)

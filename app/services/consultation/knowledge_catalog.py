@@ -508,11 +508,18 @@ class KnowledgeCatalogService:
                         (team_id, product_id),
                     ).fetchall()
                 ]
+                ref_day = (as_of_date or date.today().isoformat())[:10]
                 prod["prices"] = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT * FROM price_rules WHERE team_id = ? AND product_id = ? AND is_active = 1",
-                        (team_id, product_id),
+                        """
+                        SELECT * FROM price_rules
+                        WHERE team_id = ? AND product_id = ? AND is_active = 1
+                          AND verification_status = 'verified'
+                          AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?)
+                          AND (valid_to IS NULL OR valid_to = '' OR valid_to >= ?)
+                        """,
+                        (team_id, product_id, ref_day, ref_day),
                     ).fetchall()
                 ]
             finally:
@@ -532,7 +539,7 @@ class KnowledgeCatalogService:
     ) -> list[dict[str, Any]]:
         """Return strictly valid promotions for ``as_of_date`` (YYYY-MM-DD); exclude expired ones."""
         check_day = as_of_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        clauses = ["team_id = ?", "is_active = 1"]
+        clauses = ["team_id = ?", "is_active = 1", "verification_status = 'verified'"]
         params: list[Any] = [team_id]
         if product_id is not None:
             clauses.append("(product_id = ? OR product_id IS NULL)")
@@ -552,6 +559,8 @@ class KnowledgeCatalogService:
         for r in rows:
             vf = r["valid_from"]
             vt = r["valid_to"]
+            if not vf and not vt:
+                continue
             if vf and check_day < str(vf):
                 continue
             if vt and check_day > str(vt):

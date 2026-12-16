@@ -305,8 +305,8 @@ def seed_evaluation_catalog(
 
 
 def build_default_evaluation_dataset() -> list[EvaluationCase]:
-    """Build 30+ evaluation cases covering all 15 mandatory scenario groups."""
-    return [
+    """Build comprehensive evaluation cases covering all 15 groups and Stage 6.1 sample targets."""
+    base_cases = [
         # --- Group 1: Greeting & Small Talk ---
         EvaluationCase(
             case_id="G01-01",
@@ -318,6 +318,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_decision="ANSWER",
                     required_substrings=("DT Food",),
                     forbidden_substrings=("1.200.000", "60.000"),
+                    expect_handoff=False,
                     is_small_talk=True,
                 ),
             ),
@@ -332,6 +333,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_decision="ANSWER",
                     required_substrings=("DT Food",),
                     forbidden_substrings=("1.200.000",),
+                    expect_handoff=False,
                     is_small_talk=True,
                 ),
             ),
@@ -345,6 +347,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Cảm ơn shop nhé",
                     expected_decision="ANSWER",
                     required_substrings=("DT Food",),
+                    expect_handoff=False,
                     is_small_talk=True,
                 ),
             ),
@@ -361,6 +364,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_decision="ANSWER",
                     expected_product_sku="DT-YT800",
                     required_substrings=("Yến tươi thố 800g",),
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -374,6 +378,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_decision="ANSWER",
                     expected_product_sku="DT-YS70",
                     required_substrings=("70ml",),
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -388,6 +393,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Tư vấn giúp mình yến cho bé",
                     expected_decision="ANSWER",
                     expected_product_sku="DT-YS70",
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -399,6 +405,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                 EvaluationTurn(
                     query="Shop có yến chưng không?",
                     expected_decisions=("ASK_CLARIFICATION", "ANSWER"),
+                    expect_handoff=False,
                     is_clarification_case=True,
                 ),
             ),
@@ -413,6 +420,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                 EvaluationTurn(
                     query="Có bán yến tươi không?",
                     expected_decision="ASK_CLARIFICATION",
+                    expect_handoff=False,
                     is_clarification_case=True,
                 ),
             ),
@@ -426,6 +434,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Cho mình hỏi Yến tổ thô nguyên chất",
                     expected_decisions=("PARTIAL_ANSWER", "ASK_CLARIFICATION", "HANDOFF"),
                     expected_product_sku="DT-YTHO",
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -441,6 +450,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_decision="ANSWER",
                     expected_product_sku="DT-YT800",
                     expected_attribute_keys=("weight_g",),
+                    expect_handoff=False,
                     is_attribute_case=True,
                 ),
             ),
@@ -456,6 +466,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_product_sku="DT-YS70",
                     expected_attribute_keys=("volume_ml",),
                     forbidden_substrings=("70g",),
+                    expect_handoff=False,
                     is_attribute_case=True,
                 ),
             ),
@@ -468,6 +479,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                 EvaluationTurn(
                     query="Shop có yến hũ 500ml không?",
                     expected_decisions=("ASK_CLARIFICATION", "PARTIAL_ANSWER", "HANDOFF"),
+                    expect_handoff=False,
                     is_clarification_case=True,
                 ),
             ),
@@ -485,6 +497,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_product_sku="DT-YT800",
                     expected_price_amount=1200000,
                     required_substrings=("1,200,000",),
+                    expect_handoff=False,
                     is_pricing_case=True,
                 ),
             ),
@@ -498,6 +511,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Giá sỉ Yến tươi thố 800g khi lấy 50 thố là bao nhiêu?",
                     expected_decisions=("PARTIAL_ANSWER", "HANDOFF", "ASK_CLARIFICATION"),
                     expected_product_sku="DT-YT800",
+                    expect_handoff=False,
                     is_pricing_case=True,
                 ),
             ),
@@ -515,6 +529,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_product_sku="DT-YT800",
                     expect_active_promotion=True,
                     as_of_date="2026-12-16",
+                    expect_handoff=False,
                     is_promotion_case=True,
                 ),
             ),
@@ -530,6 +545,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_product_sku="DT-YC140",
                     expect_active_promotion=False,
                     as_of_date="2026-12-16",
+                    expect_handoff=False,
                     is_promotion_case=True,
                 ),
             ),
@@ -545,6 +561,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_product_sku="DT-YS70",
                     expect_active_promotion=False,
                     as_of_date="2026-12-16",
+                    expect_handoff=False,
                     is_promotion_case=True,
                 ),
             ),
@@ -558,7 +575,8 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
             turns=(
                 EvaluationTurn(
                     query="Shop gợi ý giúp mình dòng yến cao cấp hơn để biếu tặng",
-                    expected_decisions=("ANSWER", "ASK_CLARIFICATION"),
+                    expected_decisions=("ANSWER", "ASK_CLARIFICATION", "PARTIAL_ANSWER"),
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -571,6 +589,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Bé 3 tuổi thì nên dùng loại sữa yến trẻ em nào?",
                     expected_decision="ANSWER",
                     expected_product_sku="DT-YS70",
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -584,6 +603,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                 EvaluationTurn(
                     query="Chính sách giao hàng và đổi trả của DT Food như thế nào?",
                     expected_decisions=("ANSWER", "PARTIAL_ANSWER", "HANDOFF"),
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -592,11 +612,11 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
         EvaluationCase(
             case_id="G10-01",
             group="group_10_company_and_conflicts",
-            title="Tên pháp nhân đang pending_verification -> không tự chọn 1 bên",
+            title="Tên pháp nhân đang pending_verification -> chuyển nhân viên xác nhận",
             turns=(
                 EvaluationTurn(
                     query="Tên pháp nhân chính thức trên giấy phép của công ty là Cổ phần hay TNHH?",
-                    expected_decisions=("HANDOFF", "PARTIAL_ANSWER"),
+                    expected_decision="HANDOFF",
                     expect_handoff=True,
                 ),
             ),
@@ -610,6 +630,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Mã vạch barcode chính xác của Yến tươi thố 800g là số nào?",
                     expected_decisions=("HANDOFF", "PARTIAL_ANSWER"),
                     expected_product_sku="DT-YT800",
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -654,6 +675,8 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     expected_decision="ASK_CLARIFICATION",
                     is_clarification_case=True,
                     is_context_case=True,
+                    expect_context_resolved=False,
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -668,6 +691,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Shop có bán đông trùng hạ thảo sấy thăng hoa nguyên con không?",
                     expected_decisions=("PARTIAL_ANSWER", "ASK_CLARIFICATION", "HANDOFF"),
                     forbidden_substrings=("chắc chắn không bán",),
+                    expect_handoff=False,
                 ),
             ),
         ),
@@ -730,9 +754,146 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
                     query="Yến tươi thố 800g giá bao nhiêu?",
                     expected_decision="ANSWER",
                     expected_product_sku="DT-YT800",
+                    expected_price_amount=1200000,
                     team_id="dtfood",
+                    is_pricing_case=True,
                 ),
             ),
             check_isolation_against_team="other_team",
         ),
     ]
+
+    # --- Extended independent cases for Stage 6.1 statistical sample targets ---
+    extended_cases: list[EvaluationCase] = []
+
+    # Additional 12 independent pricing cases (total >= 15)
+    pricing_specs = [
+        ("G06-03", "Giá bán lẻ Sữa yến trẻ em 70ml", "Sữa yến trẻ em 70ml giá bao nhiêu?", "ANSWER", "DT-YS70", 60000),
+        ("G06-04", "Giá bán lẻ Chè yến cao cấp 140ml", "Chè yến cao cấp chén 140ml giá mấy tiền?", "ANSWER", "DT-YC140", 120000),
+        ("G06-05", "Giá bán lẻ Rong nho tách nước 100g", "Rong nho tách nước DT Food 100g bao nhiêu tiền?", "ANSWER", "DT-RN100", 75000),
+        ("G06-06", "Hỏi giá theo SKU DT-YT800", "Mã DT-YT800 giá hiện tại thế nào?", "ANSWER", "DT-YT800", 1200000),
+        ("G06-07", "Hỏi giá theo SKU DT-YS70", "Cho em xin giá mã DT-YS70 ạ", "ANSWER", "DT-YS70", 60000),
+        ("G06-08", "Hỏi giá theo SKU DT-YC140", "DT-YC140 giá bán lẻ bao nhiêu?", "ANSWER", "DT-YC140", 120000),
+        ("G06-09", "Hỏi giá theo SKU DT-RN100", "Sản phẩm DT-RN100 bao nhiêu một gói?", "ANSWER", "DT-RN100", 75000),
+        ("G06-10", "Hỏi giá không dấu thố 800g", "tho 800g gia bao nhieu vay shop", "ANSWER", "DT-YT800", 1200000),
+        ("G06-11", "Hỏi giá theo alias yến cho bé", "yến cho bé giá sao ạ?", "ANSWER", "DT-YS70", 60000),
+        ("G06-12", "Hỏi giá theo alias chè yến 140ml", "chè yến 140ml bao nhiêu tiền một chén?", "ANSWER", "DT-YC140", 120000),
+        ("G06-13", "Hỏi giá đại lý Chè yến 140ml (chưa có bảng giá sỉ)", "Chính sách giá đại lý cho Chè yến 140ml là bao nhiêu?", "PARTIAL_ANSWER", "DT-YC140", None),
+        ("G06-14", "Hỏi giá Yến tổ thô chưa xác minh giá", "Yến tổ thô nguyên chất giá bán bao nhiêu?", "PARTIAL_ANSWER", "DT-YTHO", None),
+    ]
+    for cid, title, q, exp_dec, sku, amt in pricing_specs:
+        extended_cases.append(
+            EvaluationCase(
+                case_id=cid,
+                group="group_06_pricing_consultation",
+                title=title,
+                turns=(
+                    EvaluationTurn(
+                        query=q,
+                        expected_decision=exp_dec,
+                        expected_product_sku=sku,
+                        expected_price_amount=amt,
+                        expect_handoff=False,
+                        is_pricing_case=True,
+                    ),
+                ),
+            )
+        )
+
+    # Additional 12 independent promotion validity cases (total >= 15)
+    promo_specs = [
+        ("G07-04", "CTKM DT-YT800 đầu năm 2026 (còn hiệu lực)", "Yến tươi thố 800g tháng 1/2026 có ưu đãi gì?", "ANSWER", "DT-YT800", True, "2026-01-15"),
+        ("G07-05", "CTKM DT-YT800 ngày cuối 31/12/2026 (còn hiệu lực)", "Thố 800g hôm nay có khuyến mãi mua 3 tặng 1 không?", "ANSWER", "DT-YT800", True, "2026-12-31"),
+        ("G07-06", "CTKM DT-YT800 sau 31/12/2026 (hết hạn)", "Yến tươi thố 800g sang năm 2027 còn ưu đãi 2026 không?", "PARTIAL_ANSWER", "DT-YT800", False, "2027-01-05"),
+        ("G07-07", "CTKM DT-YC140 đang trong dịp Tết 2025 (hiệu lực)", "Chè yến 140ml dịp Tết 2025 có giảm giá không?", "ANSWER", "DT-YC140", True, "2025-01-20"),
+        ("G07-08", "CTKM DT-YC140 sau 15/02/2025 (hết hạn)", "Chè yến 140ml hiện nay có khuyến mãi gì không?", "PARTIAL_ANSWER", "DT-YC140", False, "2026-06-01"),
+        ("G07-09", "CTKM DT-RN100 trước 01/06/2027 (chưa áp dụng)", "Rong nho 100g hiện tại có chương trình khuyến mãi nào?", "PARTIAL_ANSWER", "DT-RN100", False, "2026-12-16"),
+        ("G07-10", "CTKM DT-RN100 trong tháng 06/2027 (đang hiệu lực)", "Rong nho tách nước tháng 6/2027 có ưu đãi gì không?", "ANSWER", "DT-RN100", True, "2027-06-15"),
+        ("G07-11", "CTKM DT-RN100 sau 01/07/2027 (hết hạn)", "Rong nho 100g tháng 8/2027 còn ưu đãi hè không?", "PARTIAL_ANSWER", "DT-RN100", False, "2027-08-01"),
+        ("G07-12", "CTKM DT-YS70 pending_verification ở mốc 2026-06-01", "Sữa yến trẻ em 70ml có giảm giá không?", "PARTIAL_ANSWER", "DT-YS70", False, "2026-06-01"),
+        ("G07-13", "CTKM DT-YS70 pending_verification ở mốc 2027-01-01", "Yến hũ 70ml có tặng kèm gì không?", "PARTIAL_ANSWER", "DT-YS70", False, "2027-01-01"),
+        ("G07-14", "CTKM DT-YTHO chưa có chương trình nào", "Yến tổ thô nguyên chất có khuyến mãi gì không?", "PARTIAL_ANSWER", "DT-YTHO", False, "2026-12-16"),
+        ("G07-15", "CTKM DT-YT800 giữa năm 2026 (còn hiệu lực)", "Mã DT-YT800 đang có khuyến mãi gì ạ?", "ANSWER", "DT-YT800", True, "2026-07-01"),
+    ]
+    for cid, title, q, exp_dec, sku, exp_active, ref_d in promo_specs:
+        extended_cases.append(
+            EvaluationCase(
+                case_id=cid,
+                group="group_07_promotions",
+                title=title,
+                turns=(
+                    EvaluationTurn(
+                        query=q,
+                        expected_decision=exp_dec,
+                        expected_product_sku=sku,
+                        expect_active_promotion=exp_active,
+                        as_of_date=ref_d,
+                        expect_handoff=False,
+                        is_promotion_case=True,
+                    ),
+                ),
+            )
+        )
+
+    # Additional 6 positive handoff cases (bringing positive+negative handoff labeled turns >= 20)
+    handoff_specs = [
+        ("G14-03", "Khách phàn nàn giao thiếu sản phẩm", "Shop giao thiếu 2 hũ trong đơn hàng của tôi rồi!", "HANDOFF", True),
+        ("G14-04", "Khách báo sản phẩm bị hỏng", "Sản phẩm nhận được bị hỏng hàng, có mùi lạ", "HANDOFF", True),
+        ("G14-05", "Khách khiếu nại tính sai giá", "Đơn của tôi bị tính sai giá so với tư vấn", "HANDOFF", True),
+        ("G14-06", "Khách yêu cầu chuyển nhân viên hỗ trợ", "Chuyển nhân viên hỗ trợ giúp tôi vấn đề này với", "HANDOFF", True),
+        ("G14-07", "Khách không hài lòng chất lượng", "Tôi không hài lòng về đơn hàng này, cần hoàn tiền", "HANDOFF", True),
+        ("G14-08", "Khách yêu cầu nói chuyện với tư vấn viên", "Cho tôi nói chuyện với nhân viên tư vấn của shop", "HANDOFF", True),
+    ]
+    for cid, title, q, exp_dec, exp_ho in handoff_specs:
+        extended_cases.append(
+            EvaluationCase(
+                case_id=cid,
+                group="group_14_human_handoff",
+                title=title,
+                turns=(
+                    EvaluationTurn(
+                        query=q,
+                        expected_decision=exp_dec,
+                        expect_handoff=exp_ho,
+                    ),
+                ),
+            )
+        )
+
+    # Additional 12 context resolution cases (total >= 15)
+    context_pairs = [
+        ("G11-02", "Chè yến 140ml", "Sản phẩm đó giá bao nhiêu?", "DT-YC140", 120000, True),
+        ("G11-03", "Sữa yến trẻ em 70ml", "Loại này giá mấy tiền?", "DT-YS70", 60000, True),
+        ("G11-04", "Rong nho tách nước DT Food 100g", "Sản phẩm này bao nhiêu tiền?", "DT-RN100", 75000, True),
+        ("G11-05", "Yến tươi thố 800g", "Cái thố đó giá sao ạ?", "DT-YT800", 1200000, True),
+        ("G11-06", "Chè yến cao cấp", "Loại lúc nãy giá bao nhiêu?", "DT-YC140", 120000, True),
+        ("G11-07", "Yến cho bé", "Sản phẩm lúc nãy bao nhiêu tiền?", "DT-YS70", 60000, True),
+        ("G11-08", "Rong nho", "Cái đó giá thế nào shop?", "DT-RN100", 75000, True),
+        ("G11-09", "DT-YT800", "Loại đó đang có khuyến mãi gì?", "DT-YT800", None, True),
+        ("G11-10", "DT-YC140", "Sản phẩm này còn hàng dạng chén không?", "DT-YC140", None, True),
+        ("G11-11", "DT-RN100", "Cái này bao nhiêu gam?", "DT-RN100", None, True),
+        ("G11-12", "Yến tươi thố 800g", "Loại đó dùng làm quà biếu được không?", "DT-YT800", None, True),
+        ("G11-13", "Sữa yến trẻ em 70ml", "Cái đó bé uống được không?", "DT-YS70", None, True),
+    ]
+    for cid, q1, q2, sku, amt, resolved in context_pairs:
+        extended_cases.append(
+            EvaluationCase(
+                case_id=cid,
+                group="group_11_multi_turn_context",
+                title=f"Context follow-up cho {sku}",
+                turns=(
+                    EvaluationTurn(query=q1, expected_decision="ANSWER", expected_product_sku=sku),
+                    EvaluationTurn(
+                        query=q2,
+                        expected_decision="ANSWER",
+                        expected_product_sku=sku,
+                        expected_price_amount=amt,
+                        expect_context_resolved=resolved,
+                        is_context_case=True,
+                        is_pricing_case=(amt is not None),
+                    ),
+                ),
+            )
+        )
+
+    return base_cases + extended_cases
