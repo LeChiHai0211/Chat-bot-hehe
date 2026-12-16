@@ -19,6 +19,7 @@ from app.routers import chat_router, health_router, knowledge_router, ops_router
 from app.services.backup_service import BackupService
 from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
+from app.services.consultation import KnowledgeCatalogService
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
@@ -173,6 +174,11 @@ def create_app(
             ttl_seconds=resolved_settings.semantic_cache_ttl,
         )
         knowledge_service.semantic_cache = semantic_cache
+        knowledge_catalog = KnowledgeCatalogService(
+            db=db,
+            rag_service=rag_service,
+            semantic_cache=semantic_cache,
+        )
 
         chat_service = ChatService(
             db=db,
@@ -207,6 +213,7 @@ def create_app(
         fastapi_app.state.db = db
         fastapi_app.state.rag_service = rag_service
         fastapi_app.state.knowledge_service = knowledge_service
+        fastapi_app.state.knowledge_catalog = knowledge_catalog
         fastapi_app.state.order_draft_service = order_draft_service
         fastapi_app.state.order_service = order_service
         fastapi_app.state.outbox_worker = outbox_worker

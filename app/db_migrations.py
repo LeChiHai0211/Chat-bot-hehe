@@ -207,8 +207,126 @@ def _migration_001_enterprise_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_002_consultation_knowledge_tables(conn: sqlite3.Connection) -> None:
+    """Create Stage 1 structured product catalog, pricing, promotion, and conflict tables."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS product_catalog (
+            id TEXT PRIMARY KEY,
+            team_id TEXT NOT NULL,
+            sku TEXT,
+            barcode TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT '',
+            product_kind TEXT NOT NULL DEFAULT 'finished_product',
+            product_line TEXT NOT NULL DEFAULT '',
+            spec_unit TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            source_ref TEXT NOT NULL DEFAULT '',
+            verification_status TEXT NOT NULL DEFAULT 'verified',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (team_id, sku)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_product_catalog_team_kind
+            ON product_catalog (team_id, product_kind, category, is_active);
+
+        CREATE TABLE IF NOT EXISTS product_attributes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            product_id TEXT NOT NULL REFERENCES product_catalog(id) ON DELETE CASCADE,
+            attr_key TEXT NOT NULL,
+            attr_value TEXT NOT NULL,
+            source_ref TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE (team_id, product_id, attr_key, attr_value)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_product_attrs_team_prod
+            ON product_attributes (team_id, product_id, attr_key);
+
+        CREATE TABLE IF NOT EXISTS product_aliases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            product_id TEXT NOT NULL REFERENCES product_catalog(id) ON DELETE CASCADE,
+            alias_text TEXT NOT NULL,
+            alias_ascii TEXT NOT NULL,
+            source_ref TEXT NOT NULL DEFAULT '',
+            UNIQUE (team_id, product_id, alias_ascii)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_product_aliases_team_ascii
+            ON product_aliases (team_id, alias_ascii);
+
+        CREATE TABLE IF NOT EXISTS price_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            product_id TEXT NOT NULL REFERENCES product_catalog(id) ON DELETE CASCADE,
+            price_type TEXT NOT NULL,
+            spec_unit TEXT NOT NULL DEFAULT '',
+            amount_vnd INTEGER NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'VND',
+            vat_included INTEGER NOT NULL DEFAULT 1,
+            valid_from TEXT,
+            valid_to TEXT,
+            source_ref TEXT NOT NULL DEFAULT '',
+            verification_status TEXT NOT NULL DEFAULT 'verified',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (team_id, product_id, price_type, spec_unit)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_price_rules_team_prod
+            ON price_rules (team_id, product_id, is_active);
+
+        CREATE TABLE IF NOT EXISTS promotions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            product_id TEXT REFERENCES product_catalog(id) ON DELETE SET NULL,
+            conditions TEXT NOT NULL DEFAULT '',
+            valid_from TEXT,
+            valid_to TEXT,
+            source_ref TEXT NOT NULL DEFAULT '',
+            verification_status TEXT NOT NULL DEFAULT 'verified',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (team_id, title, source_ref)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_promotions_team_active_dates
+            ON promotions (team_id, is_active, valid_from, valid_to);
+
+        CREATE TABLE IF NOT EXISTS knowledge_conflicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_ref TEXT NOT NULL,
+            conflict_reason TEXT NOT NULL,
+            source_a TEXT NOT NULL,
+            value_a TEXT NOT NULL,
+            source_b TEXT NOT NULL,
+            value_b TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending_verification',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (team_id, entity_type, entity_ref, conflict_reason)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_conflicts_team_status
+            ON knowledge_conflicts (team_id, status);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
+    ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
 ]
 
 
