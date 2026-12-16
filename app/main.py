@@ -6,15 +6,28 @@ from contextlib import asynccontextmanager
 import logging
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from app.auth import _extract_token, _lookup_team_with_db
 from app.config import Settings, get_settings
+from app.core.logging import install_log_masking
+from app.core.security import TeamRateLimiter
 from app.db import Database
-from app.routers import chat_router, health_router, knowledge_router
+from app.routers import chat_router, health_router, knowledge_router, ops_router
+from app.services.backup_service import BackupService
+from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
+from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
 from app.services.knowledge_service import KnowledgeService
+from app.services.metrics_service import MetricsService
+from app.services.orders.order_draft import OrderDraftService
+from app.services.orders.order_outbox import OrderOutboxWorker
+from app.services.orders.order_service import OrderService
+from app.services.providers.embedding import HuggingFaceEmbeddingProvider
+from app.services.queue import MessengerDispatcher, MessengerQueueStore, MessengerQueueWorker
 from app.services.rag_service import RAGService
 
 
@@ -85,15 +98,30 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
+    install_log_masking()
+    rate_limiter = TeamRateLimiter(
+        max_requests=resolved_settings.team_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
         db = Database(resolved_settings.db_path)
+        embedding_provider = (
+            HuggingFaceEmbeddingProvider(
+                model_name=resolved_settings.embedding_model,
+            )
+            if embeddings is None and resolved_settings.embedding_provider == "huggingface"
+            else None
+        )
         rag_service = RAGService(
             db=db,
             faiss_dir=resolved_settings.faiss_dir,
             embedding_model=resolved_settings.embedding_model,
             embeddings=embeddings,
+            embedding_provider=embedding_provider,
+            rag_cache_enabled=resolved_settings.rag_cache_enabled,
+            rag_cache_ttl=resolved_settings.rag_cache_ttl,
         )
         knowledge_service = KnowledgeService(
             db=db,
@@ -110,23 +138,95 @@ def create_app(
             except Exception as exc:
                 logger.warning("Startup RAG warm-up failed: %s", exc)
 
+        order_sinks: dict[str, Any] = {}
+        if resolved_settings.enable_google_sheet and resolved_settings.google_sheet_id:
+            order_sinks["google_sheet"] = GoogleSheetOrderSink(
+                sheet_id=resolved_settings.google_sheet_id,
+                credentials_path=resolved_settings.google_credentials_path,
+            )
+        if resolved_settings.order_webhook_url.strip():
+            order_sinks["webhook"] = WebhookOrderSink(
+                webhook_url=resolved_settings.order_webhook_url,
+                webhook_secret=resolved_settings.order_webhook_secret,
+            )
+
+        order_draft_service = OrderDraftService(
+            db, default_ttl_hours=resolved_settings.chat_history_ttl_hours
+        )
+        order_service = OrderService(db, resolved_settings)
+        outbox_worker = OrderOutboxWorker(db=db, sinks=order_sinks)
+        metrics_service = MetricsService(
+            db=db,
+            enabled=resolved_settings.metrics_enabled,
+            cost_tracking_enabled=resolved_settings.cost_tracking_enabled,
+            pricing_json=resolved_settings.llm_pricing_json,
+        )
+        backup_service = BackupService(
+            db=db,
+            rag_service=rag_service,
+            backups_dir=f"{resolved_settings.storage_dir}/backups",
+        )
+        semantic_cache = SemanticAnswerCache(
+            embed_fn=lambda q: rag_service._get_embeddings().embed_query(q),
+            enabled=resolved_settings.semantic_cache_enabled,
+            similarity_threshold=resolved_settings.semantic_cache_threshold,
+            ttl_seconds=resolved_settings.semantic_cache_ttl,
+        )
+
         chat_service = ChatService(
             db=db,
             knowledge_service=knowledge_service,
             rag_service=rag_service,
             settings=resolved_settings,
             llm=llm,
+            order_service=order_service,
+            outbox_worker=outbox_worker,
+            order_draft_service=order_draft_service,
+            metrics_service=metrics_service,
+            semantic_cache=semantic_cache,
+        )
+
+        messenger_queue_store = MessengerQueueStore(
+            db=db,
+            debounce_seconds=resolved_settings.messenger_debounce_seconds,
+            grace_period_seconds=resolved_settings.messenger_grace_period_seconds,
+            max_wait_seconds=resolved_settings.messenger_max_wait_seconds,
+        )
+        messenger_dispatcher = MessengerDispatcher(
+            settings=resolved_settings,
+            chat_service=chat_service,
+        )
+        messenger_queue_worker = MessengerQueueWorker(
+            queue_store=messenger_queue_store,
+            dispatcher=messenger_dispatcher,
+            max_concurrency=resolved_settings.messenger_max_concurrency,
         )
 
         fastapi_app.state.settings = resolved_settings
         fastapi_app.state.db = db
         fastapi_app.state.rag_service = rag_service
         fastapi_app.state.knowledge_service = knowledge_service
+        fastapi_app.state.order_draft_service = order_draft_service
+        fastapi_app.state.order_service = order_service
+        fastapi_app.state.outbox_worker = outbox_worker
+        fastapi_app.state.metrics_service = metrics_service
+        fastapi_app.state.backup_service = backup_service
+        fastapi_app.state.semantic_cache = semantic_cache
+        fastapi_app.state.rate_limiter = rate_limiter
         fastapi_app.state.chat_service = chat_service
+        fastapi_app.state.messenger_queue_store = messenger_queue_store
+        fastapi_app.state.messenger_queue_worker = messenger_queue_worker
+
+        if resolved_settings.order_sync_enabled and order_sinks and not resolved_settings.order_sync_dispatch_in_test:
+            outbox_worker.start()
+        if resolved_settings.enable_messenger and not resolved_settings.messenger_sync_drain_in_test:
+            messenger_queue_worker.start()
 
         try:
             yield
         finally:
+            messenger_queue_worker.stop()
+            outbox_worker.stop()
             db.close()
 
     fastapi_app = FastAPI(
@@ -144,9 +244,33 @@ def create_app(
         allow_headers=["*"],
     )
 
+    @fastapi_app.middleware("http")
+    async def security_guard_middleware(request: Request, call_next):
+        max_bytes = resolved_settings.max_request_bytes
+        if max_bytes > 0:
+            content_length = request.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+            body = await request.body()
+            if len(body) > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+
+        if request.url.path.startswith("/v1/"):
+            token, header_present = _extract_token(request)
+            rate_team = (
+                _lookup_team_with_db(request, token, resolved_settings)
+                if (header_present and token)
+                else resolved_settings.default_team_id
+            )
+            if rate_team and not rate_limiter.allow(rate_team):
+                return JSONResponse(status_code=429, content={"detail": "Team rate limit exceeded"})
+
+        return await call_next(request)
+
     fastapi_app.include_router(health_router)
     fastapi_app.include_router(knowledge_router)
     fastapi_app.include_router(chat_router)
+    fastapi_app.include_router(ops_router)
 
     if resolved_settings.enable_messenger:
         fastapi_app.include_router(

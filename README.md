@@ -9,10 +9,12 @@ Dịch vụ Chatbot AI & RAG đa nhóm (multi-team) hỗ trợ quản lý tri th
 ## 1. Architecture / Kiến trúc hệ thống
 
 - **API Layer (`app/routers/`)**:
-  - `GET /`, `GET /health` — Service info & container health check.
+  - `GET /`, `GET /health`, `GET /health/ready`, `GET /health/providers` — Service info, liveness, readiness (DB/FAISS/workers), and non-sensitive provider capabilities.
   - `/v1/knowledge` (`GET`, `POST`, `PUT`, `DELETE`, `POST /v1/knowledge/reindex`) — Team-scoped Knowledge CRUD (`prompt`, `document`, `faq`, `policy`) with optional `?sync_index=false` for batch imports.
   - `/v1/chat`, `/v1/conversations/{conversation_id}` — Conversational RAG endpoint (with first-time `welcome_message`, history TTL, small-talk handling, and anti-echo guardrails) & history lookup.
-  - `/webhook`, `/webhook/messenger` *(optional, `ENABLE_MESSENGER=true`)* — Facebook Messenger webhook with `X-Hub-Signature-256` HMAC verification (`MESSENGER_APP_SECRET`) and one-time first-customer greeting.
+  - `/v1/queue/status`, `/v1/metrics`, `/v1/orders`, `/v1/orders/outbox/{id}/replay`, `/v1/auth/keys*` — Team-authenticated operations, reconciliation, metrics (`p50`/`p95`), and hashed API key management.
+  - `/webhook`, `/webhook/messenger` *(optional, `ENABLE_MESSENGER=true`)* — Facebook Messenger webhook with `X-Hub-Signature-256` HMAC verification (`MESSENGER_APP_SECRET`) backed by SQLite persistent queue (`messenger_queue`).
+- **Enterprise & Local-First Guide:** See [docs/ENTERPRISE_UPGRADE.md](docs/ENTERPRISE_UPGRADE.md) for local-first setup, backup/restore, worker operations, SQLite single-instance limits, and paid provider/PostgreSQL/Redis migration paths.
 - **Core Services (`app/services/`)**:
   - `Database` (`app/db.py`) — Thread-safe SQLite (WAL mode) storing `knowledge_items` and `chat_messages` isolated by `team_id`, with TTL filtering (`CHAT_HISTORY_TTL_HOURS`).
   - `RAGService` (`app/services/rag_service.py`) — Per-team hybrid search combining pure-Python Okapi **BM25** (accented + accent-stripped Vietnamese) and **FAISS** vector search via **Reciprocal Rank Fusion (RRF)**, phonetic/fuzzy typo correction, lazy index rebuild, and startup warm-up (`WARMUP_ON_STARTUP=true`).

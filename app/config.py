@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,11 +41,28 @@ class Settings(BaseSettings):
     llm_temperature: float | None = None
     llm_max_tokens: int | None = None
     llm_use_tool_calling: bool = True
+    llm_fallback_enabled: bool = True
+    llm_fallback_models: str = ""
+    llm_fallback_providers: str = ""
+    llm_timeout_seconds: float = 30.0
+    llm_max_retries: int = 2
+    llm_circuit_breaker_enabled: bool = True
+    llm_single_pass_info_rag: bool = False
 
+    embedding_provider: str = "huggingface"
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
+    address_validator_provider: str = "offline_vn"
+    order_sink_provider: str = "google_sheet"
+    order_sync_enabled: bool = True
+    order_webhook_url: str = ""
+    order_webhook_secret: str = ""
+
+    app_mode: str = "local"
     storage_dir: str = "storage"
     db_path: str = "storage/chatbot.db"
+    database_url: str = ""
+    sqlite_wal: bool = True
     faiss_dir: str = "storage/faiss"
     data_dir: str = "data"
     seed_on_startup: bool = True
@@ -52,6 +70,11 @@ class Settings(BaseSettings):
 
     rag_top_k: int = 4
     rag_max_context_chars: int = 3200
+    rag_cache_enabled: bool = True
+    rag_cache_ttl: int = 600
+    semantic_cache_enabled: bool = False
+    semantic_cache_ttl: int = 600
+    semantic_cache_threshold: float = 0.92
     chat_history_limit: int = 10
     chat_history_ttl_hours: float = 6.0
 
@@ -68,12 +91,75 @@ class Settings(BaseSettings):
     page_access_token: str = ""
     verify_token: str = ""
     messenger_app_secret: str = ""
+    messenger_queue_backend: str = "sqlite"
+    messenger_debounce_seconds: float = 3.0
+    messenger_max_wait_seconds: float = 8.0
+    messenger_grace_period_seconds: float = 1.5
+    messenger_max_concurrency: int = 10
+    messenger_sync_drain_in_test: bool = False
 
     cors_origins: str = "*"
 
     enable_google_sheet: bool = False
     google_sheet_id: str = ""
     google_credentials_path: str = "credentials.json"
+    order_sync_dispatch_in_test: bool = False
+
+    metrics_enabled: bool = True
+    cost_tracking_enabled: bool = True
+    llm_pricing_json: str = ""
+    max_request_bytes: int = 1_048_576
+    team_rate_limit_per_minute: int = 120
+
+    openai_base_url: str = ""
+    openai_api_key: str = ""
+    google_maps_api_key: str = ""
+    goong_api_key: str = ""
+
+    @staticmethod
+    def _parse_sqlite_database_url(database_url: str) -> str:
+        raw = database_url.strip()
+        if not raw.lower().startswith("sqlite:///"):
+            raise ValueError(
+                "Unsupported DATABASE_URL scheme; only sqlite:/// is supported in local mode."
+            )
+        target = raw[len("sqlite:///") :]
+        if not target:
+            raise ValueError("DATABASE_URL sqlite:/// path cannot be empty.")
+        return target
+
+    @staticmethod
+    def _normalize_db_target(path_str: str) -> str:
+        cleaned = path_str.strip()
+        if cleaned == ":memory:":
+            return ":memory:"
+        return str(Path(cleaned).resolve())
+
+    @model_validator(mode="after")
+    def validate_compatibility_and_safety(self) -> "Settings":
+        if self.database_url.strip():
+            url_db_path = self._parse_sqlite_database_url(self.database_url)
+            if "db_path" in self.model_fields_set:
+                if self._normalize_db_target(self.db_path) != self._normalize_db_target(url_db_path):
+                    raise ValueError(
+                        "Conflicting DB_PATH and DATABASE_URL settings: "
+                        f"DB_PATH={self.db_path!r} vs DATABASE_URL={self.database_url!r}."
+                    )
+            else:
+                self.db_path = url_db_path
+
+        env_name = self.app_env.strip().lower()
+        if env_name != "test":
+            if self.messenger_sync_drain_in_test:
+                raise ValueError(
+                    "MESSENGER_SYNC_DRAIN_IN_TEST can only be enabled when APP_ENV='test'."
+                )
+            if self.order_sync_dispatch_in_test:
+                raise ValueError(
+                    "ORDER_SYNC_DISPATCH_IN_TEST can only be enabled when APP_ENV='test'."
+                )
+
+        return self
 
     @field_validator("llm_provider")
     @classmethod

@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from app.db_migrations import run_migrations
+
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format."""
@@ -46,6 +48,7 @@ class Database:
                 conn = sqlite3.connect(":memory:", check_same_thread=False)
                 conn.row_factory = sqlite3.Row
                 conn.create_function("PY_LOWER", 1, _py_lower)
+                conn.execute("PRAGMA foreign_keys = ON;")
                 self._memory_conn = conn
             return self._memory_conn
 
@@ -53,6 +56,7 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.create_function("PY_LOWER", 1, _py_lower)
         conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     def _close_conn(self, conn: sqlite3.Connection) -> None:
@@ -100,6 +104,7 @@ class Database:
                     """
                 )
                 conn.commit()
+                run_migrations(conn, self.db_path)
             finally:
                 self._close_conn(conn)
 
@@ -511,5 +516,174 @@ class Database:
                 )
                 conn.commit()
                 return cur.rowcount
+            finally:
+                self._close_conn(conn)
+
+    def get_team_state(self, team_id: str) -> dict[str, Any]:
+        """Return or initialize versioned state (knowledge_version, active_index_version) for a team."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 1, 0, ?)
+                    """,
+                    (team_id, now),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM team_state WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()
+                return {
+                    "team_id": row["team_id"],
+                    "knowledge_version": int(row["knowledge_version"]),
+                    "active_index_version": int(row["active_index_version"]),
+                    "updated_at": row["updated_at"],
+                }
+            finally:
+                self._close_conn(conn)
+
+    def bump_knowledge_version(self, team_id: str) -> int:
+        """Atomically increment knowledge_version for a team and return the new version."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 2, 0, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        knowledge_version = team_state.knowledge_version + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (team_id, now),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT knowledge_version FROM team_state WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()
+                return int(row["knowledge_version"]) if row is not None else 1
+            finally:
+                self._close_conn(conn)
+
+    def set_active_index_version(self, team_id: str, index_version: int) -> None:
+        """Persist the active FAISS index version for a team."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 1, ?, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        active_index_version = excluded.active_index_version,
+                        updated_at = excluded.updated_at
+                    """,
+                    (team_id, int(index_version), now),
+                )
+                conn.commit()
+            finally:
+                self._close_conn(conn)
+
+    def get_tool_execution(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted tool execution record by idempotency key."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                self._close_conn(conn)
+
+    def claim_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        team_id: str,
+        conversation_id: str,
+        tool_name: str,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically claim a tool execution slot.
+
+        Returns ``(True, None)`` if this caller won the claim (including retrying a prior
+        ``'failed'`` attempt), or ``(False, existing_row)`` when already ``'completed'``
+        or currently ``'running'``.
+        """
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tool_executions (
+                        idempotency_key, team_id, conversation_id, tool_name,
+                        status, result_json, error_text, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?)
+                    """,
+                    (idempotency_key, team_id, conversation_id, tool_name, now, now),
+                )
+                if cur.rowcount == 1:
+                    conn.commit()
+                    return True, None
+
+                row = conn.execute(
+                    "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if row is not None and row["status"] == "failed":
+                    conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = 'running', error_text = NULL, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'failed'
+                        """,
+                        (now, idempotency_key),
+                    )
+                    conn.commit()
+                    return True, dict(row)
+
+                conn.commit()
+                return False, dict(row) if row is not None else None
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._close_conn(conn)
+
+    def complete_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        status: str,
+        result_json: str | None = None,
+        error_text: str | None = None,
+    ) -> None:
+        """Persist final status/output for a claimed tool execution."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET status = ?, result_json = ?, error_text = ?, updated_at = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (status, result_json, error_text, now, idempotency_key),
+                )
+                conn.commit()
             finally:
                 self._close_conn(conn)
