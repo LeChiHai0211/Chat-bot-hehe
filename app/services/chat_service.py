@@ -689,7 +689,9 @@ class ChatService:
                     "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
                     "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
                 )
-            elif not is_brand_new and not self._is_identity_question(clean_question):
+            elif is_brand_new:
+                composed_prompt = self._append_turn_state_instruction(composed_prompt, True)
+            elif not self._is_identity_question(clean_question):
                 composed_prompt = (
                     f"{composed_prompt}\n\n"
                     "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
@@ -698,6 +700,7 @@ class ChatService:
                     "(\"Em là Trợ lý AI của Siêu Thị DT...\") ở đầu câu trả lời; "
                     "hãy đi thẳng vào trả lời câu hỏi hiện tại của khách."
                 )
+            composed_prompt = f"{composed_prompt}\n\n{ESCALATION_SYSTEM_INSTRUCTION}"
 
             order_tool = build_order_tool(self.settings)
 
@@ -769,6 +772,215 @@ class ChatService:
                                 continue
                             content = self._strip_redundant_greeting_prefix(content)
                     history_messages.append(AIMessage(content=content))
+
+            small_talk_kind = self._classify_small_talk(clean_question)
+            is_phone_only = self._is_phone_only_message(clean_question)
+            is_order_confirm = (
+                order_tool is not None
+                and self._is_order_confirmation_turn(clean_question, history_messages)
+            )
+
+            if is_order_confirm and self.settings.llm_use_tool_calling:
+                try:
+                    confirm_system = (
+                        f"{composed_prompt}\n\n"
+                        "# LƯỢT XÁC NHẬN CHỐT ĐƠN\n"
+                        "Khách hàng vừa xác nhận đặt đơn hàng sau bảng tóm tắt trong lịch sử. "
+                        "BẮT BUỘC gọi ngay công cụ `create_order_in_sheet` một lần với đầy đủ 7 tham số "
+                        "(`customer_name`, `phone_number`, `address`, `product_name`, `quantity`, `total_amount`, `payment_method`) "
+                        "lấy chính xác từ bảng tóm tắt gần nhất."
+                    )
+                    forced_model = model.bind_tools([order_tool], tool_choice="required")
+                    tool_resp = forced_model.invoke(
+                        [
+                            SystemMessage(content=confirm_system),
+                            *history_messages,
+                            HumanMessage(content=clean_question),
+                        ]
+                    )
+                    tool_calls = getattr(tool_resp, "tool_calls", None) or []
+                    order_call = next(
+                        (tc for tc in tool_calls if tc.get("name") == "create_order_in_sheet"),
+                        None,
+                    )
+                    if order_call is not None:
+                        args = dict(order_call.get("args") or {})
+                        tool_output = str(order_tool.invoke(args))
+                        if tool_output.startswith("THÀNH CÔNG"):
+                            prod = str(args.get("product_name", "")).strip()
+                            qty = args.get("quantity", "")
+                            name = str(args.get("customer_name", "")).strip()
+                            phone = str(args.get("phone_number", "")).strip()
+                            addr = str(args.get("address", "")).strip()
+                            pay = str(args.get("payment_method", "")).strip() or "Theo thỏa thuận"
+                            total = str(args.get("total_amount", "")).strip()
+                            confirm_answer = (
+                                "Dạ em đã ghi nhận đơn hàng của anh/chị vào hệ thống thành công rồi ạ!\n\n"
+                                f"- Sản phẩm: {prod} (SL: {qty})\n"
+                                f"- Người nhận: {name} - {phone}\n"
+                                f"- Địa chỉ: {addr}\n"
+                                f"- Thanh toán: {pay}\n"
+                                f"- Tổng tiền: {total}\n\n"
+                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị. "
+                                "Em cảm ơn anh/chị đã tin tưởng ủng hộ shop ạ!"
+                            )
+                        elif tool_output.startswith("LỖI HỆ THỐNG"):
+                            logger.warning("Order sheet write system error: %s", tool_output)
+                            confirm_answer = (
+                                "Dạ hiện hệ thống lưu đơn tự động đang gặp sự cố kết nối tạm thời nên em chưa ghi được đơn ạ. "
+                                "Em xin phép chuyển thông tin sang nhân viên hỗ trợ của Siêu Thị DT liên hệ xác nhận giúp anh/chị ngay nhé!"
+                            )
+                        else:
+                            clean_err = re.sub(r"^LỖI:\s*", "", tool_output).strip()
+                            confirm_answer = f"Dạ để hoàn tất đơn hàng, anh/chị vui lòng kiểm tra giúp em: {clean_err}"
+
+                        self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="user",
+                            content=clean_question,
+                        )
+                        saved_assistant = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=confirm_answer,
+                        )
+                        return ChatResponse(
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            team_id=team_id,
+                            welcome_message=(
+                                self.settings.first_time_greeting_with_question_text
+                                if (is_brand_new and not greeting_already_sent)
+                                else None
+                            ),
+                            answer=confirm_answer,
+                            sources=sources,
+                            created_at=saved_assistant["created_at"],
+                        )
+                    logger.warning(
+                        "Forced order tool call returned no create_order_in_sheet call for team=%s conv=%s; falling back to agent",
+                        team_id,
+                        clean_conv_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Forced order tool call failed for team=%s conv=%s (%s); falling back to agent",
+                        team_id,
+                        clean_conv_id,
+                        exc,
+                    )
+
+            if small_talk_kind is not None:
+                try:
+                    if small_talk_kind == "greeting":
+                        small_talk_prompt = (
+                            f"{composed_prompt}\n\n"
+                            "# LƯỢT CHÀO HỎI\n"
+                            "Khách hàng chỉ đang chào hỏi và chưa hỏi sản phẩm cụ thể. "
+                            "Hãy chào lại lịch sự, giới thiệu ngắn gọn danh tính và hỏi anh/chị đang cần tư vấn gì. "
+                            "KHÔNG tự ý liệt kê tên hoặc giá một sản phẩm cụ thể khi khách chưa hỏi."
+                        )
+                        invoke_messages = [
+                            SystemMessage(content=small_talk_prompt),
+                            HumanMessage(content=clean_question),
+                        ]
+                    else:
+                        small_talk_prompt = (
+                            f"{composed_prompt}\n\n"
+                            "# LƯỢT CẢM ƠN / TẠM BIỆT\n"
+                            "Khách hàng đang cảm ơn hoặc chào tạm biệt. "
+                            "Hãy phản hồi ngắn gọn, lịch sự, thân thiện theo ngữ cảnh cuộc trò chuyện."
+                        )
+                        invoke_messages = [
+                            SystemMessage(content=small_talk_prompt),
+                            *history_messages,
+                            HumanMessage(content=clean_question),
+                        ]
+                    ai_message = model.invoke(invoke_messages)
+                    answer = _extract_text(getattr(ai_message, "content", ai_message))
+                except Exception:
+                    logger.exception(
+                        "Small-talk execution failed for team=%s user=%s conv=%s",
+                        team_id,
+                        clean_user_id,
+                        clean_conv_id,
+                    )
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        answer="Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!",
+                        sources=sources,
+                        created_at=utc_now_iso(),
+                    )
+
+                if not answer:
+                    answer = "Dạ em chào anh/chị ạ, anh/chị cần em tư vấn thông tin gì ạ?"
+
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_assistant = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=answer,
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=sources,
+                    created_at=saved_assistant["created_at"],
+                )
+
+            if is_phone_only or is_order_confirm:
+                retrieval_query = clean_question
+                retrieved_docs: list[Any] = []
+                grounded_prompt = (
+                    f"{composed_prompt}\n\n"
+                    "# LƯỢT XÁC NHẬN CHỐT ĐƠN\n"
+                    "Khách hàng vừa xác nhận đặt đơn hàng sau bảng tóm tắt. "
+                    "Nếu có công cụ `create_order_in_sheet`, BẮT BUỘC gọi ngay công cụ này với đủ 7 tham số."
+                    if is_order_confirm
+                    else composed_prompt
+                )
+                pre_retrieved_text = ""
+                normalized_initial_queries: set[str] = set()
+            else:
+                # Retrieve against the current question (enriched with recent context on follow-ups).
+                retrieval_query = self._build_retrieval_query(clean_question, history_messages)
+                retrieved_docs = self.rag_service.search(
+                    team_id,
+                    retrieval_query,
+                    k=self.settings.rag_top_k,
+                    typo_query=clean_question,
+                )
+                if retrieved_docs:
+                    self._collect_sources(retrieved_docs, sources, seen_source_ids)
+                grounded_prompt = self._prompt_with_knowledge(
+                    composed_prompt,
+                    retrieved_docs,
+                    self.settings.rag_max_context_chars,
+                )
+                pre_retrieved_text = self._format_docs(
+                    retrieved_docs,
+                    self.settings.rag_max_context_chars,
+                )
+                normalized_initial_queries = {
+                    clean_question.lower(),
+                    retrieval_query.lower(),
+                }
 
             try:
                 if self.settings.llm_use_tool_calling:
@@ -893,6 +1105,64 @@ class ChatService:
                     answer="Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!",
                     sources=sources,
                     created_at=utc_now_iso(),
+                )
+
+            if (
+                not is_phone_only
+                and not self._is_identity_question(clean_question)
+            ):
+                if self._is_pure_greeting_or_intro_block(answer):
+                    logger.warning(
+                        "Detected degenerate greeting-only reply for team=%s conv=%s; retrying with direct RAG",
+                        team_id,
+                        clean_conv_id,
+                    )
+                    corrective_prompt = (
+                        f"{composed_prompt}\n\n"
+                        "# SỬA LỖI TRẢ LỜI\n"
+                        "Không lặp lại câu chào hay tự giới thiệu. "
+                        "Hãy trả lời trực tiếp câu hỏi hiện tại của khách hàng dựa trên thông tin đã tra cứu ở trên."
+                    )
+                    try:
+                        retried = self._invoke_direct_rag(
+                            model=model,
+                            team_id=team_id,
+                            composed_prompt=corrective_prompt,
+                            history_messages=history_messages,
+                            clean_question=clean_question,
+                            sources=sources,
+                            seen_source_ids=seen_source_ids,
+                            retrieved_docs=retrieved_docs,
+                        )
+                        if retried and not self._is_pure_greeting_or_intro_block(retried):
+                            answer = retried
+                    except Exception:
+                        logger.exception(
+                            "Direct RAG retry failed after degenerate greeting reply for team=%s conv=%s",
+                            team_id,
+                            clean_conv_id,
+                        )
+
+                if (
+                    (greeting_already_sent or not is_brand_new)
+                    and not self._is_pure_greeting_or_intro_block(answer)
+                ):
+                    answer = self._strip_redundant_greeting_prefix(answer)
+                    answer = _strip_repeated_ai_intro(answer, clean_question)
+
+            escalation_reason: EscalationReason | None = None
+            if answer:
+                answer, escalation_reason = parse_escalation_marker(answer)
+
+            if escalation_reason is not None:
+                answer = ensure_escalation_notice(answer, escalation_reason)
+                self.escalation_service.record_escalation(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    reason=escalation_reason,
+                    customer_message=clean_question,
+                    recent_rows=recent_rows,
                 )
 
             if not answer:
