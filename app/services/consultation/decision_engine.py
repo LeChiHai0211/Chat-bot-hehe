@@ -34,8 +34,9 @@ class ResponseDecisionEngine:
     """Deterministic consultation decision engine enforcing DT Food anti-fabrication rules."""
 
     _HANDOFF_HUMAN_MARKERS = (
-        "gap nhan vien", "noi chuyen voi nhan vien", "gap tu van vien",
-        "cho gap nguoi", "ket noi nhan vien", "chuyen nhan vien", "ho tro truc tiep",
+        "gap nhan vien", "noi chuyen voi nhan vien", "noi chuyen voi tu van vien",
+        "gap tu van vien", "cho gap nguoi", "ket noi nhan vien",
+        "chuyen nhan vien", "ho tro truc tiep",
     )
     _COMPLAINT_MARKERS = (
         "khieu nai", "be vo", "vo nat", "vo nap", "hong hang", "bi hong", "hang gia", "lua dao",
@@ -43,9 +44,9 @@ class ResponseDecisionEngine:
         "giao thieu", "thieu san pham", "sai gia", "tinh sai", "khong hai long", "chat luong kem",
     )
     _SMALL_TALK_PHRASES = {
-        "hello", "helo", "hi", "hii", "alo", "alooo", "chao", "xin chao",
-        "shop oi", "dt food oi", "cam on", "cam on shop", "cam on shop nhe",
-        "thank", "thanks", "tam biet", "bye",
+        "hello", "helo", "hi", "hii", "hi shop", "hello shop", "alo", "alooo",
+        "chao", "xin chao", "shop oi", "dt food oi", "cam on", "cam on shop",
+        "cam on shop nhe", "thank", "thanks", "tam biet", "bye",
     }
 
     def __init__(self, catalog: KnowledgeCatalogService) -> None:
