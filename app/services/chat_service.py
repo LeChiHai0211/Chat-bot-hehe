@@ -124,6 +124,7 @@ class ChatService:
             "oi", "a", "da", "nha", "nhe", "nhi", "voi", "ne", "hen", "cho",
             "hoi", "tu", "van", "chut", "xiu", "on", "nhieu", "tam", "buoi",
             "sang", "trua", "chieu", "toi", "good",
+            "dt", "food", "dtfood", "sieu", "thi",
         }
     )
     _GREETING_INTRO_ONLY_TOKENS = {
@@ -761,6 +762,8 @@ class ChatService:
             return "greeting"
         if any(tok in cls._THANKS_FAREWELL_CORE_TOKENS for tok in tokens):
             return "thanks_farewell"
+        if "oi" in tokens and len(tokens) <= 5:
+            return "greeting"
         return None
 
     @staticmethod
@@ -954,6 +957,7 @@ class ChatService:
         top_k: int | None = None,
         max_chars: int | None = None,
         max_tokens_override: int | None = None,
+        prompt_already_grounded: bool = False,
     ) -> str:
         """Search team knowledge directly, inject context into prompt, and invoke model once."""
         resolved_k = top_k if top_k is not None else self.settings.rag_top_k
@@ -961,22 +965,25 @@ class ChatService:
             max_chars if max_chars is not None else self.settings.rag_max_context_chars
         )
 
-        docs = retrieved_docs
-        if docs is None:
-            docs = self.rag_service.search(
-                team_id,
-                retrieval_query or clean_question,
-                k=resolved_k,
-                typo_query=clean_question,
-            )
-        if docs:
-            self._collect_sources(docs, sources, seen_source_ids)
+        if prompt_already_grounded:
+            direct_prompt = composed_prompt
+        else:
+            docs = retrieved_docs
+            if docs is None:
+                docs = self.rag_service.search(
+                    team_id,
+                    retrieval_query or clean_question,
+                    k=resolved_k,
+                    typo_query=clean_question,
+                )
+            if docs:
+                self._collect_sources(docs, sources, seen_source_ids)
 
-        direct_prompt = self._prompt_with_knowledge(
-            composed_prompt,
-            docs,
-            resolved_max_chars,
-        )
+            direct_prompt = self._prompt_with_knowledge(
+                composed_prompt,
+                docs,
+                resolved_max_chars,
+            )
 
         invokable = model
         if max_tokens_override is not None and hasattr(model, "bind"):
@@ -1593,6 +1600,7 @@ class ChatService:
                         created_at=saved_assistant["created_at"],
                     )
 
+                consultation_suffix = ""
                 if decision_res is not None and pu_res is not None:
                     decision_block = (
                         f"# QUYẾT ĐỊNH TƯ VẤN: {decision_res.decision}\n"
@@ -1618,11 +1626,11 @@ class ChatService:
                             else ""
                         )
                     )
-                    grounded_prompt = (
-                        f"{grounded_prompt}\n\n"
+                    consultation_suffix = (
                         f"{self._build_consultation_context_block(team_id, pu_res)}\n\n"
                         f"{decision_block}"
                     )
+                    grounded_prompt = f"{grounded_prompt}\n\n{consultation_suffix}"
                 pre_retrieved_text = self._format_docs(
                     retrieved_docs,
                     self.settings.rag_max_context_chars,
@@ -1726,12 +1734,13 @@ class ChatService:
                                 lambda cand, _r: self._invoke_direct_rag(
                                     model=cand.get_model(),
                                     team_id=team_id,
-                                    composed_prompt=composed_prompt,
+                                    composed_prompt=grounded_prompt,
                                     history_messages=history_messages,
                                     clean_question=clean_question,
                                     sources=sources,
                                     seen_source_ids=seen_source_ids,
                                     retrieved_docs=retrieved_docs,
+                                    prompt_already_grounded=True,
                                 ),
                                 require_tools=False,
                             )
@@ -1747,11 +1756,16 @@ class ChatService:
                                 team_id,
                                 exc,
                             )
+                            compact_prompt = (
+                                f"{composed_prompt}\n\n{consultation_suffix}"
+                                if consultation_suffix
+                                else composed_prompt
+                            )
                             fallback_route = router.execute(
                                 lambda cand, _r: self._invoke_direct_rag(
                                     model=cand.get_model(),
                                     team_id=team_id,
-                                    composed_prompt=composed_prompt,
+                                    composed_prompt=compact_prompt,
                                     history_messages=history_messages[-6:],
                                     clean_question=clean_question,
                                     sources=sources,
@@ -1797,7 +1811,11 @@ class ChatService:
                         lambda cand, reduce_ctx: self._invoke_direct_rag(
                             model=cand.get_model(),
                             team_id=team_id,
-                            composed_prompt=composed_prompt,
+                            composed_prompt=(
+                                f"{composed_prompt}\n\n{consultation_suffix}"
+                                if (reduce_ctx and consultation_suffix)
+                                else (composed_prompt if reduce_ctx else grounded_prompt)
+                            ),
                             history_messages=history_messages[-6:] if reduce_ctx else history_messages,
                             clean_question=clean_question,
                             sources=sources,
@@ -1808,6 +1826,7 @@ class ChatService:
                                 if reduce_ctx
                                 else self.settings.rag_max_context_chars
                             ),
+                            prompt_already_grounded=(not reduce_ctx),
                         ),
                         require_tools=False,
                     )
@@ -1844,7 +1863,7 @@ class ChatService:
                         clean_conv_id,
                     )
                     corrective_prompt = (
-                        f"{composed_prompt}\n\n"
+                        f"{grounded_prompt}\n\n"
                         "# SỬA LỖI TRẢ LỜI\n"
                         "Không lặp lại câu chào hay tự giới thiệu. "
                         "Hãy trả lời trực tiếp câu hỏi hiện tại của khách hàng dựa trên thông tin đã tra cứu ở trên."
@@ -1859,6 +1878,7 @@ class ChatService:
                             sources=sources,
                             seen_source_ids=seen_source_ids,
                             retrieved_docs=retrieved_docs,
+                            prompt_already_grounded=True,
                         )
                         if retried and not self._is_pure_greeting_or_intro_block(retried):
                             answer = retried

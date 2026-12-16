@@ -45,9 +45,11 @@ class ResponseDecisionEngine:
         "giao thieu", "thieu san pham", "sai gia", "tinh sai", "khong hai long", "chat luong kem",
     )
     _SMALL_TALK_PHRASES = {
-        "hello", "helo", "hi", "hii", "hi shop", "hello shop", "alo", "alooo",
-        "chao", "xin chao", "shop oi", "dt food oi", "cam on", "cam on shop",
-        "cam on shop nhe", "thank", "thanks", "tam biet", "bye",
+        "hello", "helo", "hi", "hii", "hi shop", "hello shop", "hello dt food",
+        "hi shop dt food", "chao dt food", "xin chao dt food", "xin chao shop dt food",
+        "xin chao shop dt food a", "cam on dt food", "cam on dt food nhe",
+        "alo", "alooo", "chao", "xin chao", "shop oi", "dt food oi",
+        "cam on", "cam on shop", "cam on shop nhe", "thank", "thanks", "tam biet", "bye",
     }
 
     def __init__(self, catalog: KnowledgeCatalogService) -> None:
