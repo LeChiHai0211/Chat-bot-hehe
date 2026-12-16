@@ -1,13 +1,33 @@
-"""Customer consultation intelligence services (Stage 1+: Knowledge Catalog)."""
+"""Customer consultation intelligence services (Stage 1 Knowledge Catalog & Stage 2 Product Understanding)."""
 
 from app.services.consultation.knowledge_catalog import (
     BRAND_DISPLAY_NAME,
     BRAND_SAMPLE_GREETING,
     KnowledgeCatalogService,
 )
+from app.services.consultation.product_understanding import (
+    AliasMatcher,
+    AttributeMatcher,
+    ExtractedProductEntities,
+    ProductCandidate,
+    ProductContextResolver,
+    ProductDisambiguator,
+    ProductEntityExtractor,
+    ProductUnderstandingResult,
+    ProductUnderstandingService,
+)
 
 __all__ = [
+    "AliasMatcher",
+    "AttributeMatcher",
     "BRAND_DISPLAY_NAME",
     "BRAND_SAMPLE_GREETING",
+    "ExtractedProductEntities",
     "KnowledgeCatalogService",
+    "ProductCandidate",
+    "ProductContextResolver",
+    "ProductDisambiguator",
+    "ProductEntityExtractor",
+    "ProductUnderstandingResult",
+    "ProductUnderstandingService",
 ]

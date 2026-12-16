@@ -34,17 +34,17 @@ def _parse_vnd(raw: str) -> int | None:
 
 def _detect_package_form(name: str, spec: str) -> str:
     combined = strip_vietnamese_accents(f"{name} {spec}").lower()
-    if "tho 800" in combined or "tho" in combined:
+    if "tho 800" in combined or re.search(r"\btho\b", combined):
         return "thố"
-    if "hu" in combined:
+    if re.search(r"\bhu\b", combined):
         return "hũ"
-    if "chen" in combined:
+    if re.search(r"\bchen\b", combined):
         return "chén"
-    if "loc" in combined or "log" in combined:
+    if re.search(r"\b(loc|log)\b", combined):
         return "lốc"
-    if "hop qua" in combined or "hop" in combined:
+    if "hop qua" in combined or re.search(r"\bhop\b", combined):
         return "hộp"
-    if "tui" in combined or "goi" in combined:
+    if re.search(r"\b(tui|goi)\b", combined):
         return "túi/gói"
     return ""
 

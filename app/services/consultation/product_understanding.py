@@ -1,0 +1,689 @@
+"""Stage 2 Product Understanding: entity extraction, alias/attribute matching, disambiguation, and context resolution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from difflib import get_close_matches
+import re
+from typing import Any
+
+from app.db import Database
+from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
+from app.services.rag_service import strip_vietnamese_accents
+
+
+@dataclass(frozen=True)
+class ExtractedProductEntities:
+    """Structured product signals extracted from a customer utterance."""
+
+    raw_query: str
+    normalized_ascii: str
+    product_line: str | None = None
+    product_kind_hint: str | None = None  # 'raw_material' | 'finished_product' | None
+    package_form: str | None = None  # 'hũ' | 'thố' | 'chén' | 'lốc' | 'hộp' | 'túi/gói'
+    volume_ml: str | None = None
+    weight_g: str | None = None
+    target_audience: str | None = None
+    referential_markers: tuple[str, ...] = ()
+    upgrade_hint: str | None = None  # e.g. 'cao_cap'
+    raw_fresh_ambiguous: bool = False
+    keywords: tuple[str, ...] = ()
+
+
+@dataclass
+class ProductCandidate:
+    """A grounded product candidate from SQLite product_catalog."""
+
+    product_id: str
+    sku: str | None
+    name: str
+    category: str
+    product_kind: str
+    product_line: str
+    spec_unit: str
+    description: str
+    source_ref: str
+    verification_status: str
+    attributes: dict[str, str] = field(default_factory=dict)
+    aliases: list[str] = field(default_factory=list)
+    score: float = 0.0
+    matched_reasons: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ProductUnderstandingResult:
+    """Structured Stage 2 output consumed by Stage 3 (Context) and Stage 4 (Decision Engine)."""
+
+    status: str  # 'matched' | 'ambiguous' | 'missing_context' | 'not_found_in_verified_catalog'
+    entities: ExtractedProductEntities
+    matched_product: ProductCandidate | None = None
+    candidates: list[ProductCandidate] = field(default_factory=list)
+    matched_attributes: dict[str, str] = field(default_factory=dict)
+    unclear_attributes: list[str] = field(default_factory=list)
+    confidence: float = 0.0
+    sources: list[str] = field(default_factory=list)
+    verification_status: str = "verified"
+    pending_conflicts: list[dict[str, Any]] = field(default_factory=list)
+    needs_clarification: bool = False
+    clarification_question: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+class ProductEntityExtractor:
+    """Extracts product line, kind, package form, strict ml/g units, audience, and references."""
+
+    _REFERENTIAL_PHRASES = (
+        "loai luc nay",
+        "san pham luc nay",
+        "san pham do",
+        "loai do",
+        "loai nay",
+        "san pham nay",
+        "cai do",
+        "cai nay",
+        "cai tho",
+        "loai con lai",
+        "no",
+    )
+    _STOPWORDS = {
+        "co", "ban", "khong", "ko", "kh", "shop", "em", "anh", "chi", "ad", "admin",
+        "cho", "hoi", "muon", "tim", "mua", "tu", "van", "gia", "bao", "nhieu", "tien",
+        "loai", "san", "pham", "nay", "do", "luc", "ua", "cho", "ma", "la", "y", "ay",
+        "a", "nha", "nhe", "voi", "cua", "duoc", "khac", "hon", "nhat", "nao", "gi",
+        "danh", "tre", "be",  # handled explicitly via target_audience
+    }
+
+    @classmethod
+    def extract(cls, query: str) -> ExtractedProductEntities:
+        raw = (query or "").strip()
+        ascii_lower = strip_vietnamese_accents(raw).lower()
+
+        product_line: str | None = None
+        if "khanest" in ascii_lower or "kha nest" in ascii_lower:
+            product_line = "KhaNest"
+        elif "dtnest" in ascii_lower or "dt nest" in ascii_lower:
+            product_line = "DTNest"
+        elif "che yen" in ascii_lower:
+            product_line = "Chè Yến"
+        elif "okinawa" in ascii_lower or "rong nho" in ascii_lower or "thach" in ascii_lower:
+            product_line = "Okinawa / Thạch"
+        elif "baby joy" in ascii_lower:
+            product_line = "Baby Joy"
+
+        # Distinguish raw material vs finished product carefully
+        raw_material_markers = (
+            "yen tho", "yen to tho", "yen to kho", "yen tuoi tho",
+            "to yen tho", "nguyen lieu tho", "co yen to khong", "yen to",
+        )
+        finished_markers = (
+            "yen chung", "da chung", "chung san", "sua yen", "che yen",
+            "hu ", " hu", "tho ", " tho", "chen ", " chen", "loc ", "hop qua", "thach",
+        )
+        kind_hint: str | None = None
+        if any(m in ascii_lower for m in raw_material_markers):
+            kind_hint = "raw_material"
+        elif any(m in ascii_lower for m in finished_markers) or re.search(r"\b(hu|tho|chen|loc)\b", ascii_lower):
+            kind_hint = "finished_product"
+
+        # Special ambiguity: "yến tươi" alone without "thố", "800g", "thô", "chưng"
+        raw_fresh_ambiguous = (
+            "yen tuoi" in ascii_lower
+            and kind_hint is None
+            and not re.search(r"\b\d+\s*(ml|g|gr|kg)\b", ascii_lower)
+        )
+
+        package_form: str | None = None
+        if re.search(r"\btho\b", ascii_lower):
+            package_form = "thố"
+        elif re.search(r"\bhu\b", ascii_lower):
+            package_form = "hũ"
+        elif re.search(r"\bchen\b", ascii_lower):
+            package_form = "chén"
+        elif re.search(r"\b(loc|log)\b", ascii_lower):
+            package_form = "lốc"
+        elif "hop qua" in ascii_lower or re.search(r"\bhop\b", ascii_lower):
+            package_form = "hộp"
+        elif re.search(r"\b(tui|goi)\b", ascii_lower):
+            package_form = "túi/gói"
+
+        # Strict separation of volume (ml) and weight (g/gr/kg)
+        vol_m = re.search(r"\b(\d+)\s*ml\b", ascii_lower)
+        volume_ml = f"{vol_m.group(1)}ml" if vol_m else None
+
+        weight_g: str | None = None
+        wt_m = re.search(r"\b(\d+)\s*(g|gr|gram|kg)\b", ascii_lower)
+        if wt_m:
+            num = int(wt_m.group(1))
+            unit = wt_m.group(2)
+            weight_g = f"{num * 1000}g" if unit == "kg" else f"{num}g"
+
+        target_audience: str | None = None
+        if any(k in ascii_lower for k in ("tre em", "cho be", "be ", "em be", "tre nho")):
+            target_audience = "trẻ em"
+        elif any(k in ascii_lower for k in ("khong duong", "tieu duong", "an kieng")):
+            target_audience = "không đường / ăn kiêng"
+        elif any(k in ascii_lower for k in ("qua bieu", "lam qua", "bieu tang", "hop qua")):
+            target_audience = "quà biếu"
+
+        upgrade_hint: str | None = None
+        if any(k in ascii_lower for k in ("cao cap", "thuong hang", "tot hon", "xin hon")):
+            upgrade_hint = "cao_cap"
+
+        refs = tuple(
+            phrase
+            for phrase in cls._REFERENTIAL_PHRASES
+            if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", ascii_lower)
+        )
+
+        tokens = re.findall(r"[^\W_]+", ascii_lower)
+        keywords = tuple(
+            tok for tok in tokens
+            if len(tok) >= 2 and tok not in cls._STOPWORDS
+        )
+
+        return ExtractedProductEntities(
+            raw_query=raw,
+            normalized_ascii=ascii_lower,
+            product_line=product_line,
+            product_kind_hint=kind_hint,
+            package_form=package_form,
+            volume_ml=volume_ml,
+            weight_g=weight_g,
+            target_audience=target_audience,
+            referential_markers=refs,
+            upgrade_hint=upgrade_hint,
+            raw_fresh_ambiguous=raw_fresh_ambiguous,
+            keywords=keywords,
+        )
+
+
+class AliasMatcher:
+    """Matches customer terms against product_catalog & product_aliases (supports typos & unaccented)."""
+
+    _INFORMAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+        "sua yen": ("sua yen", "dt-stk70"),
+        "tu vi": ("tu vi", "dt-ytv70"),
+        "dong trung": ("dong trung ha thao", "dt-ydt70"),
+        "nhan sam": ("nhan sam", "dt-ys70"),
+        "duong phen": ("duong phen",),
+        "khong duong": ("khong duong",),
+        "rong nho": ("rong nho",),
+        "yen chung": ("yen chung", "dtnest", "khanest"),
+    }
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def load_team_products(self, team_id: str) -> list[ProductCandidate]:
+        with self.db._lock:
+            conn = self.db._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM product_catalog WHERE team_id = ? AND is_active = 1 ORDER BY name ASC",
+                    (team_id,),
+                ).fetchall()
+                candidates: list[ProductCandidate] = []
+                for r in rows:
+                    pid = str(r["id"])
+                    attrs = {
+                        str(ar["attr_key"]): str(ar["attr_value"])
+                        for ar in conn.execute(
+                            "SELECT attr_key, attr_value FROM product_attributes WHERE team_id = ? AND product_id = ?",
+                            (team_id, pid),
+                        ).fetchall()
+                    }
+                    aliases = [
+                        str(al["alias_text"])
+                        for al in conn.execute(
+                            "SELECT alias_text FROM product_aliases WHERE team_id = ? AND product_id = ?",
+                            (team_id, pid),
+                        ).fetchall()
+                    ]
+                    candidates.append(
+                        ProductCandidate(
+                            product_id=pid,
+                            sku=r["sku"],
+                            name=str(r["name"]),
+                            category=str(r["category"]),
+                            product_kind=str(r["product_kind"]),
+                            product_line=str(r["product_line"]),
+                            spec_unit=str(r["spec_unit"]),
+                            description=str(r["description"]),
+                            source_ref=str(r["source_ref"]),
+                            verification_status=str(r["verification_status"]),
+                            attributes=attrs,
+                            aliases=aliases,
+                        )
+                    )
+                return candidates
+            finally:
+                self.db._close_conn(conn)
+
+    def match(
+        self,
+        team_id: str,
+        entities: ExtractedProductEntities,
+        pool: list[ProductCandidate] | None = None,
+    ) -> list[ProductCandidate]:
+        candidates = pool if pool is not None else self.load_team_products(team_id)
+        if not candidates:
+            return []
+
+        expanded_terms = set(entities.keywords)
+        for phrase, syns in self._INFORMAL_SYNONYMS.items():
+            if phrase in entities.normalized_ascii:
+                for s in syns:
+                    expanded_terms.update(re.findall(r"[^\W_]+", s))
+
+        # Build team vocabulary for light typo correction
+        vocab: set[str] = set()
+        cand_tokens_list: list[set[str]] = []
+        cand_haystacks: list[str] = []
+        for c in candidates:
+            hay = strip_vietnamese_accents(
+                " ".join([c.name, c.sku or "", c.product_line, c.spec_unit, c.description, *c.aliases])
+            ).lower()
+            cand_haystacks.append(hay)
+            toks = set(re.findall(r"[^\W_]+", hay))
+            cand_tokens_list.append(toks)
+            vocab.update(t for t in toks if len(t) >= 3)
+
+        corrected_terms = set(expanded_terms)
+        for tok in expanded_terms:
+            if len(tok) >= 4 and tok not in vocab:
+                close = get_close_matches(tok, vocab, n=1, cutoff=0.80)
+                if close:
+                    corrected_terms.add(close[0])
+
+        scored: list[ProductCandidate] = []
+        for c, hay, toks in zip(candidates, cand_haystacks, cand_tokens_list):
+            score = 0.0
+            reasons: list[str] = []
+
+            if c.sku and c.sku.lower() in entities.normalized_ascii:
+                score += 1.0
+                reasons.append(f"sku:{c.sku}")
+
+            for al in c.aliases:
+                al_ascii = strip_vietnamese_accents(al).lower()
+                if al_ascii and len(al_ascii) >= 4 and al_ascii in entities.normalized_ascii:
+                    score += 0.65
+                    reasons.append(f"alias:{al}")
+                    break
+
+            overlap = corrected_terms & toks
+            if overlap and corrected_terms:
+                ratio = len(overlap) / max(1, len(corrected_terms))
+                if not reasons and len(corrected_terms) >= 2 and len(overlap) < 2 and ratio < 0.5:
+                    continue
+                score += 0.55 * ratio
+                reasons.append(f"tokens:{','.join(sorted(overlap))}")
+
+            if entities.product_line and c.product_line.lower() == entities.product_line.lower():
+                score += 0.25
+                reasons.append(f"line:{c.product_line}")
+
+            if score > 0.0:
+                c.score = round(score, 4)
+                c.matched_reasons = reasons
+                scored.append(c)
+
+        scored.sort(key=lambda x: (-x.score, x.name))
+        return scored
+
+
+class AttributeMatcher:
+    """Applies strict ml/g, package_form, kind, and audience attribute matching."""
+
+    @staticmethod
+    def apply(
+        candidates: list[ProductCandidate],
+        entities: ExtractedProductEntities,
+    ) -> tuple[list[ProductCandidate], dict[str, str], list[str]]:
+        matched_attrs: dict[str, str] = {}
+        unmatched_attrs: list[str] = []
+
+        if entities.product_kind_hint:
+            matched_attrs["product_kind"] = entities.product_kind_hint
+        if entities.package_form:
+            matched_attrs["package_form"] = entities.package_form
+        if entities.volume_ml:
+            matched_attrs["volume_ml"] = entities.volume_ml
+        if entities.weight_g:
+            matched_attrs["weight_g"] = entities.weight_g
+        if entities.target_audience:
+            matched_attrs["target_audience"] = entities.target_audience
+
+        filtered = list(candidates)
+
+        # Explicit product_line filtering when customer names a specific line (e.g. KhaNest vs DTNest)
+        if entities.product_line and filtered:
+            line_matches = [c for c in filtered if c.product_line.lower() == entities.product_line.lower()]
+            if line_matches:
+                filtered = line_matches
+                matched_attrs["product_line"] = entities.product_line
+
+        # Strict product_kind filtering (never conflate raw_material and finished_product)
+        if entities.product_kind_hint:
+            filtered = [c for c in filtered if c.product_kind == entities.product_kind_hint]
+            if not filtered:
+                unmatched_attrs.append(f"product_kind={entities.product_kind_hint}")
+
+        # Strict ml filtering (must match ml, never g)
+        if entities.volume_ml and filtered:
+            vol_num = entities.volume_ml.replace("ml", "")
+            vol_re = re.compile(rf"\b{re.escape(vol_num)}\s*ml\b", re.IGNORECASE)
+            vol_matches = [
+                c for c in filtered
+                if vol_re.search(f"{c.name} {c.spec_unit} {c.description}")
+            ]
+            if not vol_matches:
+                unmatched_attrs.append(f"volume={entities.volume_ml}")
+                filtered = []
+            else:
+                for c in vol_matches:
+                    c.score += 0.35
+                    c.matched_reasons.append(f"volume:{entities.volume_ml}")
+                filtered = vol_matches
+
+        # Strict weight filtering (must match g/gr, never ml)
+        if entities.weight_g and filtered:
+            wt_num = entities.weight_g.replace("g", "")
+            wt_re = re.compile(rf"\b{re.escape(wt_num)}\s*(g|gr|gram)\b", re.IGNORECASE)
+            wt_matches = [
+                c for c in filtered
+                if wt_re.search(f"{c.name} {c.spec_unit} {c.description}")
+            ]
+            if not wt_matches:
+                unmatched_attrs.append(f"weight={entities.weight_g}")
+                filtered = []
+            else:
+                for c in wt_matches:
+                    c.score += 0.35
+                    c.matched_reasons.append(f"weight:{entities.weight_g}")
+                filtered = wt_matches
+
+        # Package form filtering (use word-boundary match so 'tho' does not match 'thoi'/'thong')
+        if entities.package_form and filtered:
+            pkg_ascii = strip_vietnamese_accents(entities.package_form).lower()
+            pkg_re = re.compile(rf"\b{re.escape(pkg_ascii)}\b")
+            pkg_matches = [
+                c for c in filtered
+                if c.attributes.get("package_form") == entities.package_form
+                or pkg_re.search(strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower())
+            ]
+            if not pkg_matches:
+                unmatched_attrs.append(f"package_form={entities.package_form}")
+                filtered = []
+            else:
+                for c in pkg_matches:
+                    c.score += 0.25
+                    c.matched_reasons.append(f"package:{entities.package_form}")
+                filtered = pkg_matches
+
+        # Audience / dietary filtering
+        if entities.target_audience and filtered:
+            aud_map = {
+                "trẻ em": ("tre em", "sua yen", "baby"),
+                "không đường / ăn kiêng": ("khong duong", "isomalt"),
+                "quà biếu": ("hop qua", "hop 2", "hop 4", "qua bieu"),
+            }
+            markers = aud_map.get(entities.target_audience, ())
+            aud_matches = [
+                c for c in filtered
+                if any(
+                    m in strip_vietnamese_accents(f"{c.name} {c.description} {c.spec_unit}").lower()
+                    for m in markers
+                )
+            ]
+            if aud_matches:
+                for c in aud_matches:
+                    c.score += 0.30
+                    c.matched_reasons.append(f"audience:{entities.target_audience}")
+                filtered = aud_matches
+
+        # Upgrade hint ("cao cấp hơn")
+        if entities.upgrade_hint == "cao_cap" and filtered:
+            prem = [
+                c for c in filtered
+                if any(k in strip_vietnamese_accents(f"{c.name} {c.product_line}").lower() for k in ("dtnest", "che yen", "cao cap"))
+            ]
+            if prem:
+                for c in prem:
+                    c.score += 0.25
+                    c.matched_reasons.append("tier:cao_cap")
+                filtered = prem
+
+        filtered.sort(key=lambda x: (-x.score, x.name))
+        return filtered, matched_attrs, unmatched_attrs
+
+
+class ProductDisambiguator:
+    """Decides whether a unique product is identified or clarification is required."""
+
+    @staticmethod
+    def evaluate(
+        candidates: list[ProductCandidate],
+        entities: ExtractedProductEntities,
+    ) -> tuple[ProductCandidate | None, bool, str | None]:
+        if not candidates:
+            return None, False, None
+
+        if len(candidates) == 1:
+            return candidates[0], False, None
+
+        top = candidates[0]
+        second = candidates[1]
+        # Only auto-select if top clearly dominates second AND SKU or unambiguous attributes matched
+        if (top.score - second.score) >= 0.25 and (
+            top.sku and top.sku.lower() in entities.normalized_ascii
+            or top.score >= 1.15
+        ):
+            return top, False, None
+
+        preview = ", ".join(
+            f"{c.name}" + (f" ({c.spec_unit})" if c.spec_unit else "")
+            for c in candidates[:4]
+        )
+        question = (
+            f"DT Food hiện có một số sản phẩm phù hợp: {preview}. "
+            "Anh/chị đang quan tâm cụ thể đến dòng hoặc quy cách nào để em báo thông tin chính xác nhất ạ?"
+        )
+        return None, True, question
+
+
+class ProductContextResolver:
+    """Resolves referential product mentions using per-customer conversation context."""
+
+    @staticmethod
+    def resolve(
+        entities: ExtractedProductEntities,
+        all_products: list[ProductCandidate],
+        conversation_context: dict[str, Any] | None,
+    ) -> tuple[list[ProductCandidate], bool, str | None]:
+        """Return (resolved_candidates, missing_context, clarification_question)."""
+        if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
+            return [], False, None
+
+        # If user explicitly named a new product line or full spec, treat as topic shift (don't force old product)
+        if entities.product_line or (entities.volume_ml and entities.keywords) or (entities.weight_g and entities.keywords):
+            return [], False, None
+
+        ctx = conversation_context or {}
+        mentioned_ids = [str(x) for x in ctx.get("mentioned_products", []) if x]
+        selected_id = str(ctx.get("selected_product_id") or "")
+
+        by_id = {p.product_id: p for p in all_products}
+        prior_candidates = [by_id[pid] for pid in ([selected_id] + mentioned_ids) if pid in by_id]
+        # Deduplicate preserving order
+        seen: set[str] = set()
+        unique_prior: list[ProductCandidate] = []
+        for p in prior_candidates:
+            if p.product_id not in seen:
+                seen.add(p.product_id)
+                unique_prior.append(p)
+
+        if "loai con lai" in entities.referential_markers and len(unique_prior) >= 2:
+            # Prefer the non-selected mentioned product
+            alt = [p for p in unique_prior if p.product_id != selected_id]
+            return (alt[:1] if alt else unique_prior[:1]), False, None
+
+        if entities.upgrade_hint == "cao_cap":
+            # Upgrade from KhaNest -> DTNest / Chè Yến
+            prem = [
+                p for p in all_products
+                if p.product_line in {"DTNest", "Chè Yến"}
+            ]
+            if unique_prior and unique_prior[0].attributes.get("package_form"):
+                pkg = unique_prior[0].attributes["package_form"]
+                same_pkg = [p for p in prem if p.attributes.get("package_form") == pkg]
+                if same_pkg:
+                    return same_pkg, False, None
+            return prem[:5], False, None
+
+        if not unique_prior:
+            return (
+                [],
+                True,
+                "Dạ anh/chị đang muốn hỏi về sản phẩm hoặc quy cách nào ạ? Anh/chị nhắn giúp em tên sản phẩm để em kiểm tra chính xác nhé!",
+            )
+
+        if entities.package_form:
+            pkg_prior = [p for p in unique_prior if p.attributes.get("package_form") == entities.package_form]
+            if pkg_prior:
+                return pkg_prior, False, None
+
+        if selected_id and selected_id in by_id:
+            return [by_id[selected_id]], False, None
+
+        return unique_prior, False, None
+
+
+class ProductUnderstandingService:
+    """Orchestrates Stage 2 product entity extraction, matching, disambiguation, and conflict lookup."""
+
+    def __init__(self, db: Database, catalog: KnowledgeCatalogService | None = None) -> None:
+        self.db = db
+        self.catalog = catalog or KnowledgeCatalogService(db=db)
+        self.alias_matcher = AliasMatcher(db=db)
+
+    def understand(
+        self,
+        *,
+        team_id: str,
+        query: str,
+        conversation_context: dict[str, Any] | None = None,
+    ) -> ProductUnderstandingResult:
+        entities = ProductEntityExtractor.extract(query)
+        all_products = self.alias_matcher.load_team_products(team_id)
+        all_conflicts = self.catalog.list_conflicts(team_id, status="pending_verification")
+
+        # 1. Ambiguous "yến tươi" alone (raw fresh nest vs finished fresh-nest products)
+        if entities.raw_fresh_ambiguous:
+            bowl_cands = [
+                c for c in all_products
+                if "yen tuoi" in strip_vietnamese_accents(c.name).lower()
+            ]
+            return ProductUnderstandingResult(
+                status="ambiguous",
+                entities=entities,
+                candidates=bowl_cands[:4],
+                unclear_attributes=["product_kind (nguyên liệu yến tươi thô vs thành phẩm yến chưng/thố)"],
+                confidence=0.35,
+                sources=sorted({c.source_ref for c in bowl_cands if c.source_ref}),
+                needs_clarification=True,
+                clarification_question=(
+                    "Dạ anh/chị đang tìm nguyên liệu yến tươi thô để tự chưng hay thành phẩm yến chưng/yến tươi thố dùng sẵn của DT Food ạ?"
+                ),
+            )
+
+        # 2. Context resolution for referential expressions ("loại lúc nãy", "sản phẩm đó", "cái thố", "cao cấp hơn")
+        ctx_candidates, missing_ctx, missing_q = ProductContextResolver.resolve(
+            entities,
+            all_products,
+            conversation_context,
+        )
+        if missing_ctx:
+            return ProductUnderstandingResult(
+                status="missing_context",
+                entities=entities,
+                unclear_attributes=["product_reference"],
+                confidence=0.0,
+                needs_clarification=True,
+                clarification_question=missing_q,
+            )
+
+        if ctx_candidates:
+            pool = ctx_candidates
+        else:
+            pool = self.alias_matcher.match(team_id, entities, pool=all_products)
+            if not pool and (entities.package_form or entities.volume_ml or entities.weight_g or entities.target_audience or entities.product_kind_hint):
+                pool = list(all_products)
+
+        filtered, matched_attrs, unmatched_attrs = AttributeMatcher.apply(pool, entities)
+
+        if not filtered:
+            notes = ["never_conclude_not_sold"]
+            if entities.product_kind_hint == "raw_material":
+                notes.append("raw_material_not_in_verified_catalog")
+            return ProductUnderstandingResult(
+                status="not_found_in_verified_catalog",
+                entities=entities,
+                matched_attributes=matched_attrs,
+                unclear_attributes=unmatched_attrs or ["product_match"],
+                confidence=0.0,
+                needs_clarification=False,
+                notes=notes,
+            )
+
+        matched_product, needs_clarif, clarif_q = ProductDisambiguator.evaluate(filtered, entities)
+
+        # Attach any pending conflicts for the matched/candidate products
+        relevant_refs = {
+            c.sku for c in ([matched_product] if matched_product else filtered[:4]) if c.sku
+        }
+        pending_conflicts = [
+            cf for cf in all_conflicts
+            if cf.get("entity_ref") in relevant_refs
+        ]
+        ver_status = (
+            "pending_verification"
+            if pending_conflicts or (matched_product and matched_product.verification_status != "verified")
+            else "verified"
+        )
+        sources = sorted({c.source_ref for c in ([matched_product] if matched_product else filtered[:4]) if c.source_ref})
+
+        notes: list[str] = []
+        if matched_product and matched_product.product_kind == "finished_product" and matched_product.attributes.get("package_form") == "thố":
+            notes.append("finished_product_distinct_from_raw")
+
+        if matched_product is not None:
+            conf = min(1.0, round(matched_product.score / 1.2, 2)) if matched_product.score > 0 else 0.85
+            return ProductUnderstandingResult(
+                status="matched",
+                entities=entities,
+                matched_product=matched_product,
+                candidates=[matched_product],
+                matched_attributes=matched_attrs,
+                confidence=conf,
+                sources=sources,
+                verification_status=ver_status,
+                pending_conflicts=pending_conflicts,
+                needs_clarification=False,
+                notes=notes,
+            )
+
+        return ProductUnderstandingResult(
+            status="ambiguous",
+            entities=entities,
+            candidates=filtered[:5],
+            matched_attributes=matched_attrs,
+            unclear_attributes=["specific_product_or_spec"],
+            confidence=0.45,
+            sources=sources,
+            verification_status=ver_status,
+            pending_conflicts=pending_conflicts,
+            needs_clarification=needs_clarif,
+            clarification_question=clarif_q,
+            notes=notes,
+        )
