@@ -145,6 +145,7 @@ class MessengerDispatcher:
             return
 
         self.send_sender_action(sender_id, "typing_on")
+        batch_event_id = "|".join(str(item.get("mid", "")) for item in batch if item.get("mid")) or None
 
         with self.chat_service.get_conversation_lock(team_id, sender_id, conv_id):
             if self.chat_service.is_new_conversation(team_id, sender_id, conv_id):
@@ -167,6 +168,7 @@ class MessengerDispatcher:
                     conversation_id=conv_id,
                     question=combined_text,
                     greeting_already_sent=True,
+                    event_id=batch_event_id,
                 )
                 self.send_text(sender_id, reply.answer)
                 return
@@ -176,5 +178,6 @@ class MessengerDispatcher:
                 user_id=sender_id,
                 conversation_id=conv_id,
                 question=combined_text,
+                event_id=batch_event_id,
             )
             self.send_text(sender_id, reply.answer)

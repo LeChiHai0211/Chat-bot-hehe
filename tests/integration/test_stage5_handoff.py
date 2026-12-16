@@ -23,7 +23,7 @@ def test_handoff_service_crud_dedup_6part_summary_and_isolation(tmp_path: Path) 
     try:
         hs = HandoffService(db=db)
 
-        # Create handoff with missing optional fields -> builds clean 6-part summary
+        # 1. Same event_id replayed multiple times while pending_agent -> only 1 handoff
         h1 = hs.create_handoff(
             team_id="dtfood",
             user_id="u_fb_1",
@@ -33,6 +33,7 @@ def test_handoff_service_crud_dedup_6part_summary_and_isolation(tmp_path: Path) 
             related_products=[{"name": "DTNest - Yến tươi thố 800g", "sku": "DT-YT800", "spec_unit": "18 Thố/Thùng"}],
             confirmed_info=["Khách hỏi mua 10 thố"],
             open_questions=["Giá chiết khấu đại lý"],
+            idempotency_key="mid_event_001",
         )
         assert h1["id"].startswith("HO-")
         assert h1["status"] == "pending_agent"
@@ -41,40 +42,72 @@ def test_handoff_service_crud_dedup_6part_summary_and_isolation(tmp_path: Path) 
         for section in ("1. Thông tin khách hàng:", "2. Nhu cầu khách hàng:", "3. Sản phẩm liên quan:", "4. Thông tin đã xác nhận:", "5. Thông tin còn thiếu / cần kiểm tra:", "6. Lý do chuyển nhân viên:"):
             assert section in h1["summary"]
 
-        # Duplicate same need/reason while pending -> returns existing without creating second row
         h1_dup = hs.create_handoff(
             team_id="dtfood",
             user_id="u_fb_1",
             conversation_id="fb:u_fb_1",
             customer_need="Cần nhân viên báo giá sỉ số 0399181878",
             reason="Khách yêu cầu gặp nhân viên hỗ trợ",
+            idempotency_key="mid_event_001",
         )
         assert h1_dup["id"] == h1["id"]
         assert h1_dup["duplicate"] is True
 
-        # Same customer, different handoff need -> creates second distinct handoff
+        # 2. Different event_id, different issue -> creates second handoff
         h2 = hs.create_handoff(
             team_id="dtfood",
             user_id="u_fb_1",
             conversation_id="fb:u_fb_1",
             customer_need="Khiếu nại giao thiếu sản phẩm",
             reason="Khiếu nại đơn hàng",
+            idempotency_key="mid_event_002",
         )
         assert h2["id"] != h1["id"]
-        assert len(hs.get_customer_handoffs("dtfood", "u_fb_1")) == 2
-        assert len(hs.get_pending_handoffs("dtfood")) == 2
 
-        # Team isolation: team_b cannot read or update dtfood's handoff
+        # 3. Same wording & reason, but DIFFERENT event_id -> creates separate handoff (not merged!)
+        h3 = hs.create_handoff(
+            team_id="dtfood",
+            user_id="u_fb_1",
+            conversation_id="fb:u_fb_1",
+            customer_need="Cần nhân viên báo giá sỉ số 0399181878",
+            reason="Khách yêu cầu gặp nhân viên hỗ trợ",
+            idempotency_key="mid_event_003",
+        )
+        assert h3["id"] not in {h1["id"], h2["id"]}
+        assert h3["duplicate"] is False
+        assert len(hs.get_customer_handoffs("dtfood", "u_fb_1")) == 3
+        assert len(hs.get_pending_handoffs("dtfood")) == 3
+
+        # 4 & 5. Replay same event_id AFTER accepted and AFTER closed -> still returns existing, NO new record!
+        acc = hs.update_handoff_status("dtfood", h1["id"], new_status="accepted")
+        assert acc is not None and acc["status"] == "accepted"
+        replay_acc = hs.create_handoff(
+            team_id="dtfood",
+            user_id="u_fb_1",
+            conversation_id="fb:u_fb_1",
+            customer_need="Cần nhân viên báo giá sỉ số 0399181878",
+            reason="Khách yêu cầu gặp nhân viên hỗ trợ",
+            idempotency_key="mid_event_001",
+        )
+        assert replay_acc["id"] == h1["id"] and replay_acc["duplicate"] is True and replay_acc["status"] == "accepted"
+
+        closed = hs.update_handoff_status("dtfood", h1["id"], new_status="closed")
+        assert closed is not None and closed["status"] == "closed"
+        replay_closed = hs.create_handoff(
+            team_id="dtfood",
+            user_id="u_fb_1",
+            conversation_id="fb:u_fb_1",
+            customer_need="Cần nhân viên báo giá sỉ số 0399181878",
+            reason="Khách yêu cầu gặp nhân viên hỗ trợ",
+            idempotency_key="mid_event_001",
+        )
+        assert replay_closed["id"] == h1["id"] and replay_closed["duplicate"] is True and replay_closed["status"] == "closed"
+
+        # 6. Team isolation: team_b cannot read or update dtfood's handoff
         assert hs.get_handoff("team_b", h1["id"]) is None
         assert hs.get_pending_handoffs("team_b") == []
         assert hs.update_handoff_status("team_b", h1["id"], new_status="accepted") is None
-
-        # Agent accepts & closes h1
-        acc = hs.update_handoff_status("dtfood", h1["id"], new_status="accepted")
-        assert acc is not None and acc["status"] == "accepted"
-        closed = hs.update_handoff_status("dtfood", h1["id"], new_status="closed")
-        assert closed is not None and closed["status"] == "closed"
-        assert [p["id"] for p in hs.get_pending_handoffs("dtfood")] == [h2["id"]]
+        assert len(hs.get_pending_handoffs("dtfood")) == 2
     finally:
         db.close()
 

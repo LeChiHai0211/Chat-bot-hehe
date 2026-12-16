@@ -100,25 +100,12 @@ class HandoffService:
     @staticmethod
     def _build_idempotency_key(
         team_id: str,
-        user_id: str,
-        conversation_id: str,
-        reason: str,
-        customer_need: str,
         explicit_key: str | None = None,
     ) -> str:
         if explicit_key and explicit_key.strip():
-            return f"ho:{team_id}:{explicit_key.strip()}"
-        raw = "|".join(
-            [
-                team_id.strip(),
-                user_id.strip(),
-                conversation_id.strip(),
-                reason.strip().lower(),
-                customer_need.strip().lower(),
-            ]
-        )
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
-        return f"ho:{team_id}:{digest}"
+            digest = hashlib.sha256(explicit_key.strip().encode("utf-8")).hexdigest()[:24]
+            return f"ho:{team_id.strip()}:evt:{digest}"
+        return f"ho:{team_id.strip()}:req:{uuid.uuid4().hex}"
 
     def create_handoff(
         self,
@@ -150,31 +137,27 @@ class HandoffService:
             open_questions=opens,
             reason=clean_reason,
         )
-        idem = self._build_idempotency_key(
-            team_id, user_id, conversation_id, clean_reason, clean_need, idempotency_key
-        )
+        idem = self._build_idempotency_key(team_id, idempotency_key)
         now = utc_now_iso()
 
         with self.db._lock:
             conn = self.db._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute(
-                    """
-                    SELECT * FROM handoff_requests
-                    WHERE team_id = ? AND (idempotency_key = ? OR (
-                        user_id = ? AND conversation_id = ? AND status = 'pending_agent'
-                        AND reason = ? AND customer_need = ?
-                    ))
-                    LIMIT 1
-                    """,
-                    (team_id, idem, user_id, conversation_id, clean_reason, clean_need),
-                ).fetchone()
-                if existing is not None:
-                    conn.commit()
-                    out = self._row_to_dict(existing)
-                    out["duplicate"] = True
-                    return out
+                if idempotency_key and idempotency_key.strip():
+                    existing = conn.execute(
+                        """
+                        SELECT * FROM handoff_requests
+                        WHERE team_id = ? AND idempotency_key = ?
+                        LIMIT 1
+                        """,
+                        (team_id, idem),
+                    ).fetchone()
+                    if existing is not None:
+                        conn.commit()
+                        out = self._row_to_dict(existing)
+                        out["duplicate"] = True
+                        return out
 
                 date_part = datetime.now(timezone.utc).strftime("%Y%m%d")
                 handoff_id = f"HO-{date_part}-{uuid.uuid4().hex[:8].upper()}"
