@@ -158,6 +158,7 @@ class ChatResponse(BaseModel):
     created_at: str
     escalated: bool = False
     escalation_reason: EscalationReason | None = None
+    handoff_id: str | None = None
 
 
 class ConversationMessage(BaseModel):

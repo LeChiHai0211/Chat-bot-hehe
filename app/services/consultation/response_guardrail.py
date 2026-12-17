@@ -1,0 +1,352 @@
+"""Stage 6.3 Advanced Response Guardrail & Final Cross-Check Validation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import logging
+import re
+from typing import TYPE_CHECKING, Any
+
+from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME
+from app.services.rag_service import strip_vietnamese_accents
+
+if TYPE_CHECKING:
+    from app.services.consultation.decision_engine import DecisionResult
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GuardrailResult:
+    """Structured result from the Stage 6.3 final response validation pipeline."""
+
+    is_safe: bool
+    final_reply: str
+    violation_codes: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    fallback_used: bool = False
+
+
+class ResponseGuardrail:
+    """Multi-layer guardrail validating prices, promotions, conflicts, facts, and language."""
+
+    _CONFLICTING_BARCODES = ("8936150492261", "8938548844386")
+    _CONFLICTING_LEGAL_ENTITIES = (
+        "cong ty co phan dt food",
+        "cong ty tnhh dt food",
+    )
+    _KNOWN_SKUS = ("DT-YT800", "DT-YS70", "DT-YC140", "DT-RN100", "DT-YTHO", "DT-STK70", "DT-YTV70", "DT-YDT70")
+
+    _PROMO_CLAIM_PATTERNS = (
+        r"\bkhuyen mai\b",
+        r"\buu dai\b",
+        r"\bgiam gia\b",
+        r"\bchiet khau\b",
+        r"\bmua\s+\d+\s+tang\s+\d+\b",
+        r"\btang kem\b",
+        r"\bqua tang\b",
+        r"\bfreeship\b",
+        r"\bmien phi ship\b",
+    )
+    _PROMO_NEGATION_MARKERS = (
+        "chua co khuyen mai",
+        "khong co khuyen mai",
+        "chua co chuong trinh khuyen mai",
+        "khong co chuong trinh khuyen mai",
+        "het han",
+        "da ket thuc",
+        "chua ap dung",
+        "chua den ngay",
+        "cho xac minh",
+        "chua xac nhan",
+        "cho nhan vien xac minh",
+        "chua co du lieu xac minh",
+    )
+    _POLICY_FABRICATION_MARKERS = (
+        "doi tra trong 30 ngay",
+        "doi tra trong 60 ngay",
+        "bao hanh 10 nam",
+        "hoan tien 100% moi truong hop",
+    )
+    _VI_FUNCTION_WORDS = {
+        "da", "em", "anh", "chi", "quy", "khach", "san", "pham", "gia",
+        "bao", "nhieu", "khong", "co", "duoc", "la", "cua", "cho", "xin",
+        "chao", "cam", "on", "hoi", "nhan", "vien", "xac", "minh", "thong",
+        "tin", "ho", "tro", "giao", "hang", "hien", "tai", "chua", "ban",
+    }
+    _EN_COMMON_WORDS = {
+        "the", "is", "are", "was", "were", "have", "has", "this", "that",
+        "with", "for", "from", "your", "sorry", "only", "speak", "today",
+        "weather", "price", "would", "please", "thank", "you", "about",
+        "available", "product", "discount", "percent",
+    }
+
+    @classmethod
+    def _parse_vnd_token(cls, num_str: str, unit_str: str) -> int | None:
+        raw = num_str.strip()
+        unit = unit_str.strip().lower()
+        if not raw:
+            return None
+        try:
+            if unit in {"k"}:
+                val = float(raw.replace(",", ".")) * 1000
+                return int(round(val))
+            if unit in {"tr", "trieu"}:
+                val = float(raw.replace(",", ".")) * 1_000_000
+                return int(round(val))
+            digits = re.sub(r"[.,]", "", raw)
+            if not digits.isdigit():
+                return None
+            return int(digits)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _extract_verified_prices(cls, verified_facts: list[str]) -> set[int]:
+        prices: set[int] = set()
+        joined = "\n".join(verified_facts or [])
+        for m in re.finditer(r"(\d[\d.,]*)\s*(đ|d|vnđ|vnd|đồng|dong|k)\b", joined, flags=re.IGNORECASE):
+            parsed = cls._parse_vnd_token(m.group(1), m.group(2))
+            if parsed is not None and parsed >= 1000:
+                prices.add(parsed)
+        return prices
+
+    @classmethod
+    def _extract_reply_prices(cls, reply: str) -> list[int]:
+        """Extract monetary amounts in currency/price context, ignoring SKUs, phones, weights, volumes, dates."""
+        cleaned = reply or ""
+        # Mask SKUs, barcodes (12-13 digits), phone numbers (0 + 9 digits), dates, weights/volumes
+        masked = re.sub(r"\bDT-[A-Z0-9]+\b", " ", cleaned, flags=re.IGNORECASE)
+        masked = re.sub(r"\b\d{12,13}\b", " ", masked)
+        masked = re.sub(r"\b0\d{8,10}\b", " ", masked)
+        masked = re.sub(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b", " ", masked)
+        masked = re.sub(r"\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b", " ", masked)
+        masked = re.sub(r"\b\d+\s*(?:ml|g|gr|gram|kg|hũ|hu|thố|tho|chén|chen|gói|goi|hộp|hop|lốc|loc)\b", " ", masked, flags=re.IGNORECASE)
+
+        found: list[int] = []
+        ascii_masked = strip_vietnamese_accents(masked).lower()
+        for m in re.finditer(r"(\d+(?:[.,]\d+)*)\s*(đ|d|vnd|dong|k|tr|trieu)\b", ascii_masked):
+            parsed = cls._parse_vnd_token(m.group(1), m.group(2))
+            if parsed is not None and parsed >= 1000:
+                found.append(parsed)
+        return found
+
+    @classmethod
+    def _check_prices(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
+        reply_prices = cls._extract_reply_prices(reply)
+        if not reply_prices:
+            return None
+
+        verified_prices = cls._extract_verified_prices(decision.verified_facts)
+        if not verified_prices:
+            return ("PRICE_UNVERIFIED", f"Giá {reply_prices} không có trong dữ liệu đã xác minh.")
+
+        for rp in reply_prices:
+            if rp not in verified_prices:
+                return ("PRICE_MISMATCH", f"Giá {rp}đ không khớp giá đã xác minh {sorted(verified_prices)}.")
+        return None
+
+    @classmethod
+    def _check_promotions(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
+        ascii_lower = strip_vietnamese_accents(reply).lower()
+        facts_ascii = strip_vietnamese_accents("\n".join(decision.verified_facts or [])).lower()
+
+        # Check unverified percentage discounts (ensure % in facts is also a discount, not ingredient e.g. "20% yến tươi")
+        pct_matches = re.findall(r"(?:giam|chiet khau|uu dai)[^\n.]{0,20}?(\d{1,2})\s*%", ascii_lower)
+        for pct in pct_matches:
+            if not re.search(rf"(?:giam|chiet khau|uu dai)[^\n.]{{0,25}}?\b{re.escape(pct)}\s*%", facts_ascii):
+                return ("UNVERIFIED_DISCOUNT_PCT", f"Tỷ lệ giảm {pct}% chưa được xác minh.")
+
+        # Check affirmative promo claims when no active verified promo exists
+        has_verified_promo = "khuyen mai con hieu luc:" in facts_ascii
+        has_promo_claim = any(re.search(pat, ascii_lower) for pat in cls._PROMO_CLAIM_PATTERNS)
+        if has_promo_claim:
+            is_negated = any(neg in ascii_lower for neg in cls._PROMO_NEGATION_MARKERS)
+            if not has_verified_promo and not is_negated:
+                return ("UNVERIFIED_PROMOTION", "Khẳng định khuyến mãi khi chưa có CTKM xác minh còn hiệu lực.")
+
+            if has_verified_promo and not is_negated:
+                # Check invented "mua X tặng Y" different from verified facts
+                for m in re.finditer(r"\bmua\s+(\d+)\s+tang\s+(\d+)\b", ascii_lower):
+                    phrase = f"mua {m.group(1)} tang {m.group(2)}"
+                    if phrase not in facts_ascii:
+                        return ("PROMO_MISMATCH", f"Chương trình '{phrase}' không khớp CTKM đã xác minh.")
+
+        # Enforce deterministic gift & total-received math when PromotionCalculator produced a breakdown
+        bd = getattr(decision, "computed_breakdown", None)
+        if bd is not None:
+            for m_gift in re.finditer(
+                r"\b(?:duoc\s+)?tang(?:\s+them)?\s+(\d+)\s+(?:tho|hu|chen|loc|hop|goi|san pham)\b",
+                ascii_lower,
+            ):
+                if int(m_gift.group(1)) != int(bd.gift_quantity):
+                    return (
+                        "PROMO_MATH_MISMATCH",
+                        f"Số lượng tặng {m_gift.group(1)} khác kết quả tính toán ({bd.gift_quantity}).",
+                    )
+            for m_tot in re.finditer(
+                r"\b(?:tong\s*(?:cong|so luong)?(?:\s*thuc)?\s*(?:nhan(?:\s+duoc)?|giao)|=\s*)\s*(?:la\s*)?(\d+)\s+(?:tho|hu|chen|loc|hop|goi|san pham)\b",
+                ascii_lower,
+            ):
+                if int(m_tot.group(1)) != int(bd.total_delivered_quantity):
+                    return (
+                        "PROMO_MATH_MISMATCH",
+                        f"Tổng thực nhận {m_tot.group(1)} khác kết quả tính toán ({bd.total_delivered_quantity}).",
+                    )
+        return None
+
+    @classmethod
+    def _check_conflicts(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
+        ascii_lower = strip_vietnamese_accents(reply).lower()
+        has_pending_disclaimer = any(
+            m in ascii_lower for m in ("cho xac minh", "can xac minh", "chua xac nhan", "dang cho nhan vien")
+        )
+
+        # Barcode conflict
+        for bc in cls._CONFLICTING_BARCODES:
+            if bc in reply and not has_pending_disclaimer:
+                return ("CONFLICT_BARCODE_ASSERTED", f"Khẳng định barcode {bc} đang ở trạng thái pending_verification.")
+
+        # Legal entity conflict
+        for le in cls._CONFLICTING_LEGAL_ENTITIES:
+            if le in ascii_lower and not has_pending_disclaimer:
+                return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
+
+        return None
+
+    @classmethod
+    def _check_verified_facts(cls, reply: str, decision: "DecisionResult", query: str) -> tuple[str, str] | None:
+        ascii_lower = strip_vietnamese_accents(reply).lower()
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+
+        # Never conclude not sold when flag is set
+        if decision.never_conclude_not_sold:
+            if any(p in ascii_lower for p in ("khong ban", "khong kinh doanh", "khong co san pham nay", "khong ton tai")):
+                return ("FALSE_NOT_SOLD_CLAIM", "Kết luận không bán sản phẩm khi chưa đủ dữ liệu xác minh.")
+
+        # Check unverified policy fabrication when policy wasn't in verified_facts
+        facts_ascii = strip_vietnamese_accents("\n".join(decision.verified_facts or [])).lower()
+        for pol in cls._POLICY_FABRICATION_MARKERS:
+            if pol in ascii_lower and pol not in facts_ascii:
+                return ("UNVERIFIED_POLICY", "Đưa ra điều khoản chính sách chưa có trong kho tri thức xác minh.")
+
+        # Check SKU / ml-vs-g integrity when a single product is matched
+        mp = decision.matched_product
+        if mp is not None and decision.decision == "ANSWER" and "so sanh" not in q_ascii:
+            expected_sku = (mp.sku or "").upper()
+            mentioned_skus = {
+                s.upper() for s in re.findall(r"\bDT-[A-Z0-9]+\b", reply, flags=re.IGNORECASE)
+            }
+            if expected_sku and mentioned_skus and expected_sku not in mentioned_skus:
+                return ("SKU_MISMATCH", f"Nhắc tới SKU {sorted(mentioned_skus)} khác sản phẩm đã khớp {expected_sku}.")
+
+            # Prevent ml vs g mix-up (e.g. 70g when product is 70ml)
+            vol = mp.attributes.get("volume_ml", "").lower()
+            wt = mp.attributes.get("weight_g", "").lower()
+            if vol and vol.endswith("ml"):
+                num = vol[:-2]
+                if re.search(rf"\b{re.escape(num)}\s*(?:g|gr|gram)\b", ascii_lower):
+                    return ("UNIT_MIXUP_ML_G", f"Nhầm dung tích {vol} thành gam ({num}g).")
+            if wt and wt.endswith("g"):
+                num = wt[:-1]
+                if re.search(rf"\b{re.escape(num)}\s*ml\b", ascii_lower):
+                    return ("UNIT_MIXUP_G_ML", f"Nhầm khối lượng {wt} thành ml ({num}ml).")
+
+        return None
+
+    @classmethod
+    def _check_language(cls, reply: str, query: str) -> tuple[str, str] | None:
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        r_ascii = strip_vietnamese_accents(reply or "").lower()
+        q_tokens = set(re.findall(r"[a-z]+", q_ascii))
+        r_tokens = set(re.findall(r"[a-z]+", r_ascii))
+
+        if not r_tokens:
+            return None
+
+        # Detect whether query is Vietnamese (has diacritics or >=2 Vietnamese tokens)
+        has_vi_diacritics = strip_vietnamese_accents(query or "") != (query or "")
+        q_vi_hits = len(q_tokens & cls._VI_FUNCTION_WORDS)
+        is_vi_query = has_vi_diacritics or q_vi_hits >= 1 or not q_tokens
+
+        if is_vi_query:
+            r_vi_hits = len(r_tokens & cls._VI_FUNCTION_WORDS)
+            r_en_hits = len(r_tokens & cls._EN_COMMON_WORDS)
+            # Only block when reply has strong English sentence structure and virtually no Vietnamese
+            if r_en_hits >= 3 and r_vi_hits <= 1:
+                return ("LANGUAGE_MISMATCH", "Câu trả lời không đúng ngôn ngữ tiếng Việt theo ngữ cảnh khách hàng.")
+        return None
+
+    @classmethod
+    def _build_safe_fallback(cls, decision: "DecisionResult") -> str:
+        if decision.controlled_fallback_reply and decision.controlled_fallback_reply.strip():
+            return decision.controlled_fallback_reply.strip()
+        if decision.verified_facts:
+            # Summarize strictly verified facts without fabricated additions
+            safe_facts = "; ".join(decision.verified_facts[:3])
+            return f"Dạ {BRAND_DISPLAY_NAME} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
+        return (
+            f"Dạ hiện {BRAND_DISPLAY_NAME} chưa đủ dữ liệu xác minh chính xác cho nội dung này. "
+            f"Quý khách vui lòng chờ nhân viên {BRAND_DISPLAY_NAME} kiểm tra và phản hồi giúp quý khách nhé ạ."
+        )
+
+    @classmethod
+    def validate(
+        cls,
+        reply: str,
+        decision: "DecisionResult",
+        *,
+        query: str = "",
+    ) -> GuardrailResult:
+        """Run the full 6-layer guardrail validation on a candidate LLM or fallback reply."""
+        text = (reply or "").strip()
+        if not text:
+            return GuardrailResult(
+                is_safe=False,
+                final_reply=cls._build_safe_fallback(decision),
+                violation_codes=("EMPTY_REPLY",),
+                reasons=("Câu trả lời trống.",),
+                fallback_used=True,
+            )
+
+        ascii_lower = strip_vietnamese_accents(text).lower()
+        violations: list[str] = []
+        reasons: list[str] = []
+
+        # Decision consistency: never claim human already accepted
+        if any(p in ascii_lower for p in ("nhan vien da tiep nhan", "da xac nhan tiep nhan")):
+            violations.append("FALSE_HUMAN_ACCEPTANCE")
+            reasons.append("Không được khẳng định nhân viên đã tiếp nhận khi chưa có xác nhận.")
+
+        for check_res in (
+            cls._check_prices(text, decision),
+            cls._check_promotions(text, decision),
+            cls._check_conflicts(text, decision),
+            cls._check_verified_facts(text, decision, query),
+            cls._check_language(text, query),
+        ):
+            if check_res is not None:
+                violations.append(check_res[0])
+                reasons.append(check_res[1])
+
+        if violations:
+            logger.warning(
+                "ResponseGuardrail blocked reply (decision=%s violations=%s)",
+                decision.decision,
+                ",".join(violations),
+            )
+            return GuardrailResult(
+                is_safe=False,
+                final_reply=cls._build_safe_fallback(decision),
+                violation_codes=tuple(violations),
+                reasons=tuple(reasons),
+                fallback_used=True,
+            )
+
+        return GuardrailResult(
+            is_safe=True,
+            final_reply=text,
+            violation_codes=(),
+            reasons=(),
+            fallback_used=False,
+        )

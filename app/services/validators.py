@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -111,7 +111,14 @@ _DETAIL_MARKERS = {
     "can", "ho", "lau", "tang", "lo", "block", "nha", "cho", "ben", "cang",
     "cong", "truong", "benh", "vien", "street", "st", "road", "rd", "ave",
     "avenue", "apt", "suite", "floor", "km", "ql", "tl", "dt",
+    "gan", "cach", "doi", "dien", "sat", "nga", "cau", "ubnd", "tram",
 }
+
+_RURAL_UNIT_MARKERS = ("thon", "xom", "ap", "ban", "buon", "to dan pho", "khu pho", "doi", "cum")
+_NO_HOUSE_NUMBER_RE = re.compile(r"\b(?:khong|ko|k)\s*(?:co\s*)?so\s*nha\b")
+_LANDMARK_RE = re.compile(
+    r"(?:gan|cach|doi dien|sat|ben canh|sau|truoc)\s+[^,.;]+",
+)
 
 
 def _normalize_text(text: str) -> str:
@@ -181,6 +188,13 @@ class AddressValidationResult:
     ward: str = ""
     is_international: bool = False
     error: str | None = None
+    area_resolved: bool = False
+    deliverable: bool = False
+    carrier_ready: bool = False
+    no_house_number: bool = False
+    needs_clarification: bool = False
+    delivery_note: str = ""
+    address_components: dict[str, str | bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -408,12 +422,21 @@ def validate_address(address: str) -> AddressValidationResult:
         )
 
     expanded = _expand_address_shorthand(raw)
+    no_house_number = bool(_NO_HOUSE_NUMBER_RE.search(expanded))
+    landmark_matches = _LANDMARK_RE.findall(expanded)
+    delivery_note = "; ".join(m.strip() for m in landmark_matches if m.strip())
+    if no_house_number and not delivery_note:
+        delivery_note = "không có số nhà"
+
     if expanded in _COUNTRY_ONLY_VALUES:
         return AddressValidationResult(
             is_valid=False,
+            no_house_number=no_house_number,
+            needs_clarification=True,
+            delivery_note=delivery_note,
             error=(
                 "Địa chỉ mới có tên quốc gia, chưa đủ để giao hàng. "
-                "Vui lòng cung cấp số nhà/đường/thôn, phường/xã, quận/huyện và tỉnh/thành phố."
+                "Vui lòng cung cấp thôn/xóm hoặc đường, phường/xã, quận/huyện và tỉnh/thành phố."
             ),
         )
 
@@ -432,8 +455,30 @@ def validate_address(address: str) -> AddressValidationResult:
         intl_result = _validate_international_address(segments, expanded)
         if intl_result is not None:
             return intl_result
+        has_rural_or_ref = (
+            any(re.search(rf"\b{re.escape(m)}\b", expanded) for m in _RURAL_UNIT_MARKERS)
+            or no_house_number
+            or bool(landmark_matches)
+        )
+        if has_rural_or_ref:
+            return AddressValidationResult(
+                is_valid=False,
+                area_resolved=False,
+                deliverable=False,
+                carrier_ready=False,
+                no_house_number=no_house_number,
+                needs_clarification=True,
+                delivery_note=delivery_note,
+                error=(
+                    "Dạ em đã ghi nhận thông tin địa điểm/thôn xóm ạ. "
+                    "Anh/chị vui lòng bổ sung thêm tên xã/phường, quận/huyện (nếu có) và tỉnh/thành phố để em xác định khu vực giao hàng nhé."
+                ),
+            )
         return AddressValidationResult(
             is_valid=False,
+            no_house_number=no_house_number,
+            needs_clarification=True,
+            delivery_note=delivery_note,
             error=(
                 f"Không tìm thấy tỉnh/thành phố hợp lệ của Việt Nam trong địa chỉ '{raw}'. "
                 "Vui lòng ghi rõ địa chỉ kèm phường/xã, quận/huyện (nếu có) và tỉnh/thành phố."
@@ -555,22 +600,43 @@ def validate_address(address: str) -> AddressValidationResult:
 
     remaining_segments = list(reversed(unmatched_rev))
 
-    # 2. Fallback for comma-less addresses (single segment containing street + ward + district)
-    if not matched_district and not matched_ward and len(remaining_segments) == 1:
-        single = remaining_segments[0]
-        for d_full in sorted(province_entry.districts_full.keys(), key=len, reverse=True):
-            for match in re.finditer(rf"\b{re.escape(d_full)}\b", single):
-                if not _match_preceded_by_street(single, match.start()):
-                    matched_district = d_full
-                    break
-            if matched_district:
-                break
-        for w_full in sorted(province_entry.all_wards_full, key=len, reverse=True):
-            for match in re.finditer(rf"\b{re.escape(w_full)}\b", single):
-                if not _match_preceded_by_street(single, match.start()):
-                    matched_ward = w_full
-                    break
-            if matched_ward:
+    # 2. Fallback for comma-less segments containing embedded ward/district (e.g. "Thôn Tân Sơn xã Tân Định")
+    if not matched_district or not matched_ward:
+        for seg in reversed(remaining_segments):
+            if not matched_district:
+                for d_full in sorted(province_entry.districts_full.keys(), key=len, reverse=True):
+                    for match in re.finditer(rf"\b{re.escape(d_full)}\b", seg):
+                        if not _match_preceded_by_street(seg, match.start()):
+                            matched_district = d_full
+                            break
+                    if matched_district:
+                        break
+            if not matched_ward:
+                for w_full in sorted(province_entry.all_wards_full, key=len, reverse=True):
+                    for match in re.finditer(rf"\b{re.escape(w_full)}\b", seg):
+                        if not _match_preceded_by_street(seg, match.start()):
+                            matched_ward = w_full
+                            break
+                    if matched_ward:
+                        break
+            if not matched_ward:
+                for w_bare in sorted(province_entry.all_wards_bare.keys(), key=len, reverse=True):
+                    if len(w_bare) < 4:
+                        continue
+                    cands = province_entry.all_wards_bare[w_bare]
+                    if matched_district:
+                        cands = cands & province_entry.districts_full.get(matched_district, set())
+                    if len(cands) != 1:
+                        continue
+                    for match in re.finditer(rf"\b{re.escape(w_bare)}\b", seg):
+                        if not _match_preceded_by_street(seg, match.start()) and (
+                            match.start() > 0 or len(remaining_segments) > 1
+                        ):
+                            matched_ward = next(iter(cands))
+                            break
+                    if matched_ward:
+                        break
+            if matched_district and matched_ward:
                 break
 
     if not matched_district and not matched_ward:
@@ -622,7 +688,7 @@ def validate_address(address: str) -> AddressValidationResult:
     detail_text = " ".join(detail_parts).strip()
     detail_tokens = re.findall(r"[a-z0-9]+", detail_text)
     has_meaningful_detail = bool(detail_tokens) and (
-        any(tok.isdigit() for tok in detail_tokens)
+        any(any(ch.isdigit() for ch in tok) for tok in detail_tokens)
         or any(tok in _DETAIL_MARKERS for tok in detail_tokens)
         or len(detail_tokens) >= 2
     )
@@ -632,9 +698,22 @@ def validate_address(address: str) -> AddressValidationResult:
             province=province_entry.display_name,
             district=matched_district,
             ward=matched_ward,
+            area_resolved=True,
+            deliverable=False,
+            carrier_ready=False,
+            no_house_number=no_house_number,
+            needs_clarification=True,
+            delivery_note=delivery_note,
+            address_components={
+                "province": province_entry.display_name,
+                "district": matched_district,
+                "ward": matched_ward,
+                "detail": detail_text,
+                "no_house_number": no_house_number,
+            },
             error=(
-                f"Địa chỉ tại {province_entry.display_name} chưa có số nhà/tên đường hoặc thôn/xóm cụ thể. "
-                "Vui lòng hỏi khách bổ sung chi tiết để nhân viên giao hàng tìm được."
+                f"Địa chỉ tại {province_entry.display_name} chưa có thôn/xóm, tên đường hoặc địa điểm gần nhà cụ thể. "
+                "Vui lòng bổ sung thôn/xóm hoặc điểm mốc gần nhà (không bắt buộc số nhà) để nhân viên giao hàng tìm được."
             ),
         )
 
@@ -643,6 +722,19 @@ def validate_address(address: str) -> AddressValidationResult:
         province=province_entry.display_name,
         district=matched_district,
         ward=matched_ward,
+        area_resolved=True,
+        deliverable=True,
+        carrier_ready=True,
+        no_house_number=no_house_number,
+        needs_clarification=False,
+        delivery_note=delivery_note,
+        address_components={
+            "province": province_entry.display_name,
+            "district": matched_district,
+            "ward": matched_ward,
+            "detail": detail_text,
+            "no_house_number": no_house_number,
+        },
     )
 
 

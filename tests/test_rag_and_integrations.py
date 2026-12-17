@@ -296,14 +296,19 @@ def test_docx_table_extraction_and_excel_per_row_ingestion(
         )
         assert res.status_code == 201
 
-    # Before reindex, team_b vector index file is not built yet
-    team_b_index_file = client.app.state.rag_service._team_index_dir("team_b") / "index.json"
-    assert not team_b_index_file.exists()
+    # Before reindex, team_b vector index is not built yet
+    team_b_dir = client.app.state.rag_service._team_index_dir("team_b")
+    team_b_current = team_b_dir / "current.json"
+    team_b_faiss = team_b_dir / "index.faiss"
+    assert not team_b_current.exists()
+    assert not team_b_faiss.exists()
 
     reindex_res = client.post("/v1/knowledge/reindex", headers=TEAM_B_BEARER)
     assert reindex_res.status_code == 200
     assert reindex_res.json()["chunks"] == 2
-    assert team_b_index_file.exists()
+    assert team_b_current.exists()
+    assert team_b_faiss.exists()
+    assert (team_b_dir / "index_v1" / "index.faiss").exists()
     assert len(client.app.state.rag_service.search("team_b", "freeship", k=3)) >= 1
 
 
@@ -1315,7 +1320,11 @@ def test_rag_bm25_only_mode_and_exception_fallback(make_settings) -> None:
             embedding_model="gemini-embedding-001",
             embeddings=FailingEmbedDocuments(),
         )
-        assert rag_fail_build.rebuild_team_index("team_bm25") == 1
+        # Controlled BM25 fallback: build failure MUST NOT swallow exception or overwrite active index
+        import pytest
+
+        with pytest.raises(RuntimeError, match="HTTP 503 embedding service unavailable"):
+            rag_fail_build.rebuild_team_index("team_bm25")
         assert "team_bm25" not in rag_fail_build._indexes
         fallback_docs = rag_fail_build.search("team_bm25", "đường phèn", k=3)
         assert any(d.metadata["id"] == item["id"] for d in fallback_docs)
@@ -1332,7 +1341,8 @@ def test_rag_bm25_only_mode_and_exception_fallback(make_settings) -> None:
             embeddings=FailOnQueryEmbeddings(),
         )
         assert rag_fail_query.rebuild_team_index("team_bm25") == 1
-        assert (rag_fail_query._team_index_dir("team_bm25") / "index.json").exists()
+        assert (rag_fail_query._team_index_dir("team_bm25") / "current.json").exists()
+        assert (rag_fail_query._team_index_dir("team_bm25") / "index.faiss").exists()
         query_fallback_docs = rag_fail_query.search("team_bm25", "yến chưng", k=3)
         assert any(d.metadata["id"] == item["id"] for d in query_fallback_docs)
     finally:
@@ -1387,7 +1397,7 @@ def test_pure_python_vector_store_persistence_reload_and_semantic_bridge(
             item_type="document",
         )
 
-        # Place stale legacy index files to verify cleanup on rebuild
+        # Place stale unversioned index files to verify atomic replacement on rebuild
         team_dir = rag1._team_index_dir("team_persist")
         team_dir.mkdir(parents=True, exist_ok=True)
         stale_faiss = team_dir / "index.faiss"
@@ -1397,10 +1407,11 @@ def test_pure_python_vector_store_persistence_reload_and_semantic_bridge(
 
         assert rag1.rebuild_team_index("team_persist") == 4
         assert emb1.doc_calls == 1
-        index_json = team_dir / "index.json"
-        assert index_json.exists()
-        assert not stale_faiss.exists()
-        assert not stale_pkl.exists()
+        assert (team_dir / "current.json").exists()
+        assert (team_dir / "index_v1" / "index.faiss").exists()
+        assert (team_dir / "index_v1" / "meta.json").exists()
+        # Unversioned legacy files preserved when current.json did not exist beforehand, while versioned index is active
+        assert stale_faiss.read_bytes() == b"stale"
 
         # Reload in a fresh RAGService instance: warmup & search must NOT re-embed documents
         emb2 = CountingSemanticBridgeEmbeddings()

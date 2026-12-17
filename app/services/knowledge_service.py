@@ -42,7 +42,7 @@ Trước mỗi lần trả lời, hãy tự rà soát lại TOÀN BỘ lịch s�
 - [3] Họ tên người nhận
 - [4] Số điện thoại (bắt đầu bằng số 0 và có đúng 10 chữ số)
 - [5] Địa chỉ giao hàng cụ thể:
-  + Trong nước: cần đủ chi tiết để nhân viên giao hàng tìm được (số nhà/điểm nhận nếu có, đường hoặc thôn/xóm, phường/xã/thị trấn, quận/huyện/thị xã nếu áp dụng, tỉnh/thành phố; nếu là chung cư/tòa nhà, hỏi thêm tên tòa, tầng và số căn hộ khi cần). Chỉ có tên quốc gia hoặc chỉ có tỉnh/thành phố là CHƯA ĐỦ; phải hỏi khách bổ sung địa chỉ cụ thể và chưa tóm tắt/xin xác nhận đơn.
+  + Trong nước: chấp nhận cả địa chỉ đô thị (số nhà, đường, phường/xã, quận/huyện, tỉnh/thành phố) LẪN địa chỉ nông thôn không có số nhà/không cần ghi quận (ví dụ: Thôn/Xóm/Ấp, Xã/Phường/Thị trấn, Tỉnh/Thành phố). Nếu `validate_order_info` trả về `HỢP LỆ:` thì CHẤP NHẬN NGAY, tuyệt đối không tự hỏi thêm số nhà hay quận/huyện nữa. Chỉ có tên quốc gia hoặc chỉ có tỉnh/thành phố là CHƯA ĐỦ; nếu khách báo không có số nhà hoặc thiếu xã/tỉnh thì hỏi phần địa lý còn thiếu hoặc điểm mốc gần nhà.
   + Quốc tế: cần địa chỉ chi tiết, thành phố, bang/tỉnh nếu áp dụng, mã bưu chính và quốc gia.
 - [6] Phương thức thanh toán: tiền mặt trực tiếp, thanh toán khi nhận hàng (COD), hoặc chuyển khoản (theo tài liệu).
 
@@ -268,11 +268,20 @@ class KnowledgeService:
         rag_service: RAGService,
         data_dir: str,
         default_team_id: str,
+        semantic_cache: Any = None,
     ) -> None:
         self.db = db
         self.rag_service = rag_service
         self.data_dir = Path(data_dir)
         self.default_team_id = default_team_id
+        self.semantic_cache = semantic_cache
+
+    def _invalidate_semantic_cache(self, team_id: str) -> None:
+        if self.semantic_cache is not None and getattr(self.semantic_cache, "enabled", False):
+            try:
+                self.semantic_cache.invalidate_team(team_id)
+            except Exception:
+                logger.debug("Failed invalidating semantic cache for team=%s", team_id, exc_info=True)
 
     def list_items(
         self,
@@ -324,8 +333,11 @@ class KnowledgeService:
             source=payload.source,
             is_active=payload.is_active,
         )
-        if sync_index and payload.item_type != "prompt" and payload.is_active:
-            self.rag_service.rebuild_team_index(team_id)
+        if payload.item_type != "prompt":
+            self.db.bump_knowledge_version(team_id)
+            self._invalidate_semantic_cache(team_id)
+            if sync_index and payload.is_active:
+                self.rag_service.rebuild_team_index(team_id)
         return KnowledgeResponse.model_validate(row)
 
     def update_item(
@@ -348,10 +360,11 @@ class KnowledgeService:
         if updated is None:
             return None
 
-        if sync_index and (
-            existing["item_type"] != "prompt" or updated["item_type"] != "prompt"
-        ):
-            self.rag_service.rebuild_team_index(team_id)
+        if existing["item_type"] != "prompt" or updated["item_type"] != "prompt":
+            self.db.bump_knowledge_version(team_id)
+            self._invalidate_semantic_cache(team_id)
+            if sync_index:
+                self.rag_service.rebuild_team_index(team_id)
 
         return KnowledgeResponse.model_validate(updated)
 
@@ -368,8 +381,11 @@ class KnowledgeService:
             return False
 
         deleted = self.db.delete_knowledge_item(team_id, item_id)
-        if deleted and sync_index and existing["item_type"] != "prompt":
-            self.rag_service.rebuild_team_index(team_id)
+        if deleted and existing["item_type"] != "prompt":
+            self.db.bump_knowledge_version(team_id)
+            self._invalidate_semantic_cache(team_id)
+            if sync_index:
+                self.rag_service.rebuild_team_index(team_id)
         return deleted
 
     def get_active_prompts(self, team_id: str) -> list[str]:

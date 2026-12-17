@@ -286,14 +286,20 @@ def test_layer1_direct_human_request_skips_llm_and_persists(
         assert data["escalated"] is True
         assert data["escalation_reason"] == REASON_HUMAN_REQUEST
         assert "em đã chuyển cho nhân viên" in data["answer"].lower()
-        assert data["answer"] == DIRECT_HUMAN_HANDOFF_REPLY
+        assert data["answer"].startswith(DIRECT_HUMAN_HANDOFF_REPLY)
+        assert data["handoff_id"] is not None
+        assert data["handoff_id"].startswith("HO-")
+        assert f"(Mã yêu cầu: {data['handoff_id']})" in data["answer"]
         assert data["sources"] == []
 
         # LLM was NOT called
         assert len(llm.calls) == 0
 
-        # DB support_escalations + chat_messages verified
+        # DB support_escalations + handoff_requests + chat_messages verified
         db: Database = app.state.db
+        handoff_row = app.state.chat_service.handoff_service.get_handoff("dtfood", data["handoff_id"])
+        assert handoff_row is not None
+        assert handoff_row["status"] == "pending_agent"
         escalations = db.list_support_escalations("dtfood")
         assert len(escalations) == 1
         assert escalations[0]["reason"] == REASON_HUMAN_REQUEST
@@ -306,7 +312,7 @@ def test_layer1_direct_human_request_skips_llm_and_persists(
         assert hist.status_code == 200
         assert [m["content"] for m in hist.json()["messages"]] == [
             question,
-            DIRECT_HUMAN_HANDOFF_REPLY,
+            data["answer"],
         ]
 
         # Sheet auto-created "Cần hỗ trợ" with header + 1 data row using RAW
