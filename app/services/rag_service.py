@@ -21,14 +21,20 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.db import Database
-from app.services.embeddings import _E5PrefixEmbeddings
+from app.services.embeddings import (
+    GeminiEmbeddings,
+    HuggingFaceInferenceEmbeddings,
+    OpenAICompatibleEmbeddings,
+    _E5PrefixEmbeddings,
+)
+
+if TYPE_CHECKING:
+    from app.services.providers.embedding import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +81,10 @@ class _SimpleVectorStore:
         self.documents = documents
         self.vectors = [_l2_normalize(vec) for vec in vectors]
         self.embedding_model = embedding_model
+
+    @property
+    def dimension(self) -> int:
+        return len(self.vectors[0]) if self.vectors else 0
 
     @classmethod
     def from_documents(
@@ -190,55 +200,6 @@ class _BM25Corpus:
     bigrams: list[set[tuple[str, str]]]
     ascii_bigrams: list[set[tuple[str, str]]]
 
-if TYPE_CHECKING:
-    from app.services.providers.embedding import EmbeddingProvider
-
-logger = logging.getLogger(__name__)
-
-
-def strip_vietnamese_accents(text: str) -> str:
-    """Convert Vietnamese text to accent-stripped lowercase/preserved form."""
-    replaced = text.replace("đ", "d").replace("Đ", "D")
-    normalized = unicodedata.normalize("NFD", replaced)
-    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
-
-
-class _E5PrefixEmbeddings(Embeddings):
-    """Adds E5 'passage: ' / 'query: ' prefixes when using multilingual-e5 models."""
-
-    def __init__(self, inner: Embeddings) -> None:
-        self._inner = inner
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        prefixed = [
-            text if text.startswith("passage: ") else f"passage: {text}"
-            for text in texts
-        ]
-        return self._inner.embed_documents(prefixed)
-
-    def embed_query(self, text: str) -> list[float]:
-        prefixed = text if text.startswith("query: ") else f"query: {text}"
-        return self._inner.embed_query(prefixed)
-
-
-@dataclass
-class _BM25Corpus:
-    """In-memory Okapi BM25 index for a team's chunks."""
-
-    docs: list[Document]
-    doc_tf: list[Counter[str]]
-    doc_ascii_tf: list[Counter[str]]
-    doc_lens: list[int]
-    doc_ascii_lens: list[int]
-    avgdl: float
-    avgdl_ascii: float
-    df: Counter[str]
-    df_ascii: Counter[str]
-    title_tokens: list[set[str]]
-    title_ascii_tokens: list[set[str]]
-    bigrams: list[set[tuple[str, str]]]
-    ascii_bigrams: list[set[tuple[str, str]]]
-
 
 class RAGService:
     """Manages per-team pure-Python cosine vector + BM25 indexes backed by SQLite knowledge items."""
@@ -300,7 +261,7 @@ class RAGService:
         self._embed_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._team_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
-        self._indexes: dict[str, FAISS] = {}
+        self._indexes: dict[str, _SimpleVectorStore] = {}
         self._loaded_index_meta: dict[str, dict[str, Any]] = {}
         self._team_vocabulary: dict[str, set[str]] = {}
         self._team_ascii_vocabulary: dict[str, set[str]] = {}
@@ -331,7 +292,14 @@ class RAGService:
         with self._embed_lock:
             if self._embeddings is None and not self._embeddings_resolved:
                 if self._embedding_provider is not None:
-                    self._embeddings = self._embedding_provider.as_langchain_embeddings()
+                    try:
+                        self._embeddings = self._embedding_provider.as_langchain_embeddings()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to initialize embedding provider (%s); falling back to BM25-only mode.",
+                            exc,
+                        )
+                        self._embeddings = None
                 elif self._embeddings_factory is not None:
                     try:
                         self._embeddings = self._embeddings_factory()
@@ -341,16 +309,6 @@ class RAGService:
                             exc,
                         )
                         self._embeddings = None
-                elif self.embedding_model:
-                    base_embeddings = HuggingFaceEmbeddings(
-                        model_name=self.embedding_model,
-                        model_kwargs={"device": "cpu"},
-                        encode_kwargs={"normalize_embeddings": True},
-                    )
-                    if "e5" in self.embedding_model.lower():
-                        self._embeddings = _E5PrefixEmbeddings(base_embeddings)
-                    else:
-                        self._embeddings = base_embeddings
                 self._embeddings_resolved = True
             return self._embeddings
 
@@ -363,9 +321,22 @@ class RAGService:
                 "dimension": caps.dimension,
                 "normalize_embeddings": caps.normalize_embeddings,
             }
+        emb = self._embeddings
+        if isinstance(emb, _E5PrefixEmbeddings):
+            emb = emb._inner
+        if isinstance(emb, GeminiEmbeddings):
+            provider = "gemini"
+        elif isinstance(emb, OpenAICompatibleEmbeddings):
+            provider = "openai_compatible"
+        elif isinstance(emb, HuggingFaceInferenceEmbeddings):
+            provider = "huggingface"
+        elif emb is not None:
+            provider = "custom"
+        else:
+            provider = "none"
         return {
-            "provider": "huggingface",
-            "model": self.embedding_model,
+            "provider": provider,
+            "model": self.embedding_model or getattr(emb, "model", ""),
             "dimension": None,
             "normalize_embeddings": True,
         }
@@ -413,18 +384,27 @@ class RAGService:
             if ver not in keep_versions:
                 shutil.rmtree(entry, ignore_errors=True)
 
-    def _load_versioned_index(self, team_id: str, team_dir: Path) -> tuple[FAISS, dict[str, Any]] | None:
+    def _load_versioned_index(
+        self,
+        team_id: str,
+        team_dir: Path,
+    ) -> tuple[_SimpleVectorStore, dict[str, Any]] | None:
         current_path = team_dir / "current.json"
         pointer = self._read_json(current_path)
         if pointer is None:
             # Backward-compatible read of legacy unversioned index if present.
-            if (team_dir / "index.faiss").exists():
-                vs = FAISS.load_local(
-                    str(team_dir),
-                    self._get_embeddings(),
-                    allow_dangerous_deserialization=True,
-                )
-                return vs, {"index_version": 0, "knowledge_version": 0, "legacy": True}
+            legacy_index_path = team_dir / VECTOR_INDEX_FILENAME
+            if legacy_index_path.exists():
+                try:
+                    vs = _SimpleVectorStore.load(legacy_index_path)
+                    return vs, {"index_version": 0, "knowledge_version": 0, "legacy": True}
+                except Exception as exc:
+                    logger.warning(
+                        "Failed loading legacy vector index %s for team=%s: %s",
+                        legacy_index_path,
+                        team_id,
+                        exc,
+                    )
             return None
 
         if pointer.get("empty") is True:
@@ -438,18 +418,15 @@ class RAGService:
 
         for ver in candidates:
             ver_dir = team_dir / f"index_v{ver}"
-            if not (ver_dir / "index.faiss").exists():
+            index_path = ver_dir / VECTOR_INDEX_FILENAME
+            if not index_path.exists():
                 continue
             meta = self._read_json(ver_dir / "meta.json") or {}
             try:
-                vs = FAISS.load_local(
-                    str(ver_dir),
-                    self._get_embeddings(),
-                    allow_dangerous_deserialization=True,
-                )
+                vs = _SimpleVectorStore.load(index_path)
                 if ver != pointer.get("active_version"):
                     logger.warning(
-                        "Recovered team=%s FAISS index by falling back from v%s to v%s",
+                        "Recovered team=%s vector index by falling back from v%s to v%s",
                         team_id,
                         pointer.get("active_version"),
                         ver,
@@ -466,7 +443,7 @@ class RAGService:
                     self.db.set_active_index_version(team_id, ver)
                 return vs, meta
             except Exception as exc:
-                logger.warning("Failed loading FAISS %s for team=%s: %s", ver_dir, team_id, exc)
+                logger.warning("Failed loading vector index %s for team=%s: %s", index_path, team_id, exc)
                 continue
         return None
 
@@ -805,8 +782,43 @@ class RAGService:
             return text
         return f"{text} {' '.join(extra_terms)}"
 
+    @staticmethod
+    def _mirror_root_index(team_dir: Path, version_dir: Path) -> None:
+        """Atomically mirror ``version_dir / index.json`` to ``team_dir / index.json``."""
+        src_f = version_dir / VECTOR_INDEX_FILENAME
+        dst_f = team_dir / VECTOR_INDEX_FILENAME
+        if not src_f.exists():
+            return
+        tmp_f = team_dir / f"{VECTOR_INDEX_FILENAME}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            shutil.copy2(src_f, tmp_f)
+            os.replace(str(tmp_f), str(dst_f))
+        except PermissionError:
+            tmp_f.unlink(missing_ok=True)
+
+    def _mark_index_empty(self, team_id: str, team_dir: Path, knowledge_version: int) -> None:
+        """Clear in-memory vector index and mark current.json empty if versioned."""
+        self._indexes.pop(team_id, None)
+        self._loaded_index_meta.pop(team_id, None)
+        current_path = team_dir / "current.json"
+        if current_path.exists():
+            prev_ptr = self._read_json(current_path) or {}
+            self._atomic_write_json(
+                current_path,
+                {
+                    "active_version": None,
+                    "previous_version": prev_ptr.get("active_version"),
+                    "knowledge_version": knowledge_version,
+                    "empty": True,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            (team_dir / VECTOR_INDEX_FILENAME).unlink(missing_ok=True)
+            self._cleanup_legacy_index_files(team_dir)
+        self.db.set_active_index_version(team_id, 0)
+
     def _rebuild_team_index_unlocked(self, team_id: str) -> int:
-        """Rebuild and persist a versioned FAISS + BM25 index via staging + atomic switch."""
+        """Rebuild and persist a versioned vector + BM25 index via staging + atomic switch."""
         items = self.db.get_active_indexable_items(team_id)
         team_dir = self._team_index_dir(team_id)
         team_state = self.db.get_team_state(team_id)
@@ -814,28 +826,11 @@ class RAGService:
         self._invalidate_team_rag_cache(team_id)
 
         if not items:
-            self._indexes.pop(team_id, None)
-            self._loaded_index_meta.pop(team_id, None)
             self._team_vocabulary.pop(team_id, None)
             self._team_ascii_vocabulary.pop(team_id, None)
             self._team_chunks.pop(team_id, None)
             self._team_bm25.pop(team_id, None)
-            current_path = team_dir / "current.json"
-            if current_path.exists():
-                prev_ptr = self._read_json(current_path) or {}
-                self._atomic_write_json(
-                    current_path,
-                    {
-                        "active_version": None,
-                        "previous_version": prev_ptr.get("active_version"),
-                        "knowledge_version": knowledge_version,
-                        "empty": True,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-                for fname in ("index.faiss", "index.pkl"):
-                    (team_dir / fname).unlink(missing_ok=True)
-            self.db.set_active_index_version(team_id, 0)
+            self._mark_index_empty(team_id, team_dir, knowledge_version)
             return 0
 
         self._populate_vocabularies(team_id, items)
@@ -844,24 +839,7 @@ class RAGService:
         self._team_bm25[team_id] = self._build_bm25_corpus(chunks)
 
         if not chunks:
-            self._indexes.pop(team_id, None)
-            self._loaded_index_meta.pop(team_id, None)
-            current_path = team_dir / "current.json"
-            if current_path.exists():
-                prev_ptr = self._read_json(current_path) or {}
-                self._atomic_write_json(
-                    current_path,
-                    {
-                        "active_version": None,
-                        "previous_version": prev_ptr.get("active_version"),
-                        "knowledge_version": knowledge_version,
-                        "empty": True,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-                for fname in ("index.faiss", "index.pkl"):
-                    (team_dir / fname).unlink(missing_ok=True)
-            self.db.set_active_index_version(team_id, 0)
+            self._mark_index_empty(team_id, team_dir, knowledge_version)
             return 0
 
         team_dir.mkdir(parents=True, exist_ok=True)
@@ -869,7 +847,10 @@ class RAGService:
 
         embeddings = self._get_embeddings()
         if embeddings is None:
-            logger.info("No embeddings configured for team '%s'; keeping BM25-only mode without altering existing FAISS index.", team_id)
+            logger.info(
+                "No embeddings configured for team '%s'; keeping BM25-only mode without altering existing vector index.",
+                team_id,
+            )
             return len(chunks)
 
         current_path = team_dir / "current.json"
@@ -889,22 +870,27 @@ class RAGService:
         target_dir = team_dir / f"index_v{next_ver}"
 
         try:
-            vectorstore = FAISS.from_documents(documents=chunks, embedding=embeddings)
+            vectorstore = _SimpleVectorStore.from_documents(
+                documents=chunks,
+                embeddings=embeddings,
+                embedding_model=self.embedding_model,
+            )
             staging_dir.mkdir(parents=True, exist_ok=True)
-            vectorstore.save_local(str(staging_dir))
+            staging_index_path = staging_dir / VECTOR_INDEX_FILENAME
+            vectorstore.save(staging_index_path)
 
-            actual_dim = int(getattr(vectorstore.index, "d", 0))
-            actual_count = int(getattr(vectorstore.index, "ntotal", 0))
+            actual_dim = vectorstore.dimension
+            actual_count = len(vectorstore.documents)
             if actual_dim <= 0 or actual_count != len(chunks):
                 raise RuntimeError(
-                    f"FAISS verification failed: dim={actual_dim}, ntotal={actual_count}, expected={len(chunks)}"
+                    f"Vector index verification failed: dim={actual_dim}, count={actual_count}, expected={len(chunks)}"
                 )
 
             emb_meta = self._embedding_metadata()
             configured_dim = emb_meta.get("dimension")
             if configured_dim is not None and actual_dim != int(configured_dim):
                 raise RuntimeError(
-                    f"FAISS dimension mismatch: index={actual_dim}, provider={configured_dim}"
+                    f"Vector index dimension mismatch: index={actual_dim}, provider={configured_dim}"
                 )
 
             meta_payload = {
@@ -919,18 +905,15 @@ class RAGService:
             }
             self._atomic_write_json(staging_dir / "meta.json", meta_payload)
 
-            # Verify staging index can be loaded cleanly and answers a probe query before switching.
-            verified_vs = FAISS.load_local(
-                str(staging_dir),
-                embeddings,
-                allow_dangerous_deserialization=True,
-            )
-            probe_results = verified_vs.similarity_search_with_score_by_vector([0.0] * actual_dim, k=1)
+            # Verify staging index can be loaded cleanly and answers a non-zero probe query before switching.
+            verified_vs = _SimpleVectorStore.load(staging_index_path)
+            probe_vec = [1.0] + [0.0] * (actual_dim - 1)
+            probe_results = verified_vs.similarity_search_with_score(probe_vec, k=1)
             if not probe_results:
-                raise RuntimeError("FAISS verification probe query returned no results.")
+                raise RuntimeError("Vector index verification probe query returned no results.")
 
             os.replace(str(staging_dir), str(target_dir))
-            had_unversioned_legacy = (team_dir / "index.faiss").exists() and not current_path.exists()
+            had_unversioned_legacy = (team_dir / VECTOR_INDEX_FILENAME).exists() and not current_path.exists()
             self._atomic_write_json(
                 current_path,
                 {
@@ -941,18 +924,7 @@ class RAGService:
                 },
             )
             if not had_unversioned_legacy:
-                # Keep root index.faiss/index.pkl mirrored atomically for backward-compatible readers
-                # only when we are not overwriting a pre-existing unversioned legacy index.
-                for fname in ("index.faiss", "index.pkl"):
-                    src_f = target_dir / fname
-                    dst_f = team_dir / fname
-                    tmp_f = team_dir / f"{fname}.{uuid.uuid4().hex[:8]}.tmp"
-                    if src_f.exists():
-                        try:
-                            shutil.copy2(src_f, tmp_f)
-                            os.replace(str(tmp_f), str(dst_f))
-                        except PermissionError:
-                            tmp_f.unlink(missing_ok=True)
+                self._mirror_root_index(team_dir, target_dir)
 
             self._indexes[team_id] = verified_vs
             self._loaded_index_meta[team_id] = meta_payload
@@ -968,7 +940,7 @@ class RAGService:
             raise
 
     def rollback_team_index(self, team_id: str) -> int | None:
-        """Roll back ``team_id``'s active FAISS index to ``previous_version`` if available."""
+        """Roll back ``team_id``'s active vector index to ``previous_version`` if available."""
         lock = self._get_team_lock(team_id)
         with lock:
             team_dir = self._team_index_dir(team_id)
@@ -981,15 +953,12 @@ class RAGService:
                 return None
 
             prev_dir = team_dir / f"index_v{prev_ver}"
-            if not (prev_dir / "index.faiss").exists():
+            prev_index_path = prev_dir / VECTOR_INDEX_FILENAME
+            if not prev_index_path.exists():
                 return None
 
             meta = self._read_json(prev_dir / "meta.json") or {}
-            verified_vs = FAISS.load_local(
-                str(prev_dir),
-                self._get_embeddings(),
-                allow_dangerous_deserialization=True,
-            )
+            verified_vs = _SimpleVectorStore.load(prev_index_path)
             self._atomic_write_json(
                 current_path,
                 {
@@ -999,6 +968,7 @@ class RAGService:
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
+            self._mirror_root_index(team_dir, prev_dir)
             self._indexes[team_id] = verified_vs
             self._loaded_index_meta[team_id] = meta
             self.db.set_active_index_version(team_id, prev_ver)
@@ -1047,7 +1017,7 @@ class RAGService:
                         loaded_meta = self._loaded_index_meta.get(team_id, {})
                     except Exception as exc:
                         logger.warning(
-                            "Lazy FAISS index rebuild failed for team '%s' (%s); falling back to BM25 for this search.",
+                            "Lazy vector index rebuild failed for team '%s' (%s); falling back to BM25 for this search.",
                             team_id,
                             exc,
                         )
@@ -1066,7 +1036,7 @@ class RAGService:
                     loaded_meta = self._loaded_index_meta.get(team_id, {})
                 except Exception as exc:
                     logger.warning(
-                        "Stale FAISS index rebuild failed for team '%s' (%s); keeping active index / BM25 fallback.",
+                        "Stale vector index rebuild failed for team '%s' (%s); keeping active index / BM25 fallback.",
                         team_id,
                         exc,
                     )
@@ -1130,8 +1100,9 @@ class RAGService:
                 if vectorstore is None or embeddings is None or vector_failed:
                     return []
                 try:
+                    query_vector = embeddings.embed_query(search_text)
                     scored_docs = vectorstore.similarity_search_with_score(
-                        search_text,
+                        query_vector,
                         k=candidate_k,
                     )
                 except Exception as exc:
@@ -1144,12 +1115,14 @@ class RAGService:
                     return []
                 if not scored_docs:
                     return []
-                min_dist = min(float(score) for _, score in scored_docs)
-                cutoff = max(min_dist * 1.5, 1.5)
+                max_sim = max(float(score) for _, score in scored_docs)
+                if max_sim <= 0.0:
+                    return []
+                cutoff = max(max_sim * 0.65, 0.05)
                 return [
                     doc
                     for doc, score in scored_docs
-                    if float(score) <= cutoff
+                    if float(score) > 0.0 and float(score) >= cutoff
                 ]
 
             bm25_docs = self._bm25_search(

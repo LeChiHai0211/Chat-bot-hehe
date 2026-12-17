@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.services.rag_service import VECTOR_INDEX_FILENAME
 
 
 TEAM_A_BEARER = {"Authorization": "Bearer key-dtfood"}
@@ -248,9 +249,9 @@ def test_rag_search_lazily_rebuilds_missing_vector_index(client: TestClient) -> 
     team_id = "team_lazy_rebuild"
     team_dir = rag._team_index_dir(team_id)
     current_file = team_dir / "current.json"
-    faiss_file = team_dir / "index.faiss"
+    index_file = team_dir / VECTOR_INDEX_FILENAME
     assert not current_file.exists()
-    assert not faiss_file.exists()
+    assert not index_file.exists()
 
     created = db.create_knowledge_item(
         team_id=team_id,
@@ -265,5 +266,5 @@ def test_rag_search_lazily_rebuilds_missing_vector_index(client: TestClient) -> 
     assert docs[0].metadata["id"] == created["id"]
     assert "lazy_rebuild_token" in docs[0].page_content
     assert current_file.exists()
-    assert faiss_file.exists()
-    assert (team_dir / "index_v1" / "index.faiss").exists()
+    assert index_file.exists()
+    assert (team_dir / "index_v1" / VECTOR_INDEX_FILENAME).exists()

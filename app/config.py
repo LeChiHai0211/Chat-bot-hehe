@@ -49,8 +49,8 @@ class Settings(BaseSettings):
     llm_circuit_breaker_enabled: bool = True
     llm_single_pass_info_rag: bool = False
 
-    embedding_provider: str = "huggingface"
-    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    embedding_provider: str = "none"
+    embedding_model: str = ""
     embedding_api_key: str = ""
     embedding_base_url: str = ""
     embedding_timeout_seconds: float = 20.0
@@ -132,12 +132,15 @@ class Settings(BaseSettings):
         aliases = {
             "openai": "openai_compatible",
             "hf": "huggingface",
+            "local": "huggingface_local",
+            "local_hf": "huggingface_local",
+            "sentence_transformers": "huggingface_local",
             "disabled": "none",
             "off": "none",
             "bm25": "none",
         }
         normalized = aliases.get(normalized, normalized)
-        return normalized or "huggingface"
+        return normalized or "none"
 
     def resolved_embedding_api_key(self) -> str:
         """Return the effective API key for the configured embedding provider."""
@@ -156,14 +159,13 @@ class Settings(BaseSettings):
             "gemini": "gemini-embedding-001",
             "openai_compatible": "text-embedding-3-small",
             "huggingface": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            "huggingface_local": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            "none": "",
         }
         explicit = self.embedding_model.strip()
         if "embedding_model" in self.model_fields_set and explicit:
             return explicit
-        return provider_defaults.get(
-            self.embedding_provider,
-            explicit or "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-        )
+        return provider_defaults.get(self.embedding_provider, explicit)
 
     @staticmethod
     def _parse_sqlite_database_url(database_url: str) -> str:
