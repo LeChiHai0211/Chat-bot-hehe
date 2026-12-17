@@ -138,6 +138,77 @@ class _JourneySmartMockLLM(FakeToolCallingChatModel):
         )
 
 
+def _seed_fallback_journey_data(app: Any) -> None:
+    """Seed isolated catalog and policy records when repo storage/chatbot.db is absent."""
+    db = app.state.db
+    cat: KnowledgeCatalogService = app.state.knowledge_catalog
+    rag = app.state.rag_service
+
+    p1 = cat.upsert_product(
+        team_id="dtfood",
+        sku="DT-YT800",
+        name="DTNest - Yến tươi thố 800g",
+        product_line="DTNest",
+        product_kind="finished_product",
+        spec_unit="thố",
+        description="Yến tươi thố 800g (20% yến tươi).",
+        source_ref="fallback_journey_seed",
+        verification_status="verified",
+        attributes={"package_form": "thố", "weight_g": "800g"},
+        aliases=["yến tươi thố 800g", "thố yến", "yến tươi"],
+    )
+    cat.upsert_price_rule(
+        team_id="dtfood",
+        product_id=p1,
+        price_type="retail_vat",
+        spec_unit="thố",
+        amount_vnd=1_200_000,
+        valid_from="2025-01-01",
+        valid_to="2099-12-31",
+        source_ref="fallback_journey_seed",
+        verification_status="verified",
+    )
+    cat.upsert_promotion(
+        team_id="dtfood",
+        title="CTKM - DT-YT800",
+        description="Mua 3 tặng 1 cùng mã",
+        product_id=p1,
+        conditions="Mua 3 tặng 1 cùng mã",
+        valid_from="2025-01-01",
+        valid_to="2099-12-31",
+        source_ref="fallback_journey_seed",
+        verification_status="verified",
+    )
+    cat.upsert_product(
+        team_id="dtfood",
+        sku="DT-YKD70",
+        name="DTNest Không đường 70ml",
+        product_line="DTNest",
+        product_kind="finished_product",
+        spec_unit="hũ",
+        description="Yến chưng không đường dùng đường ăn kiêng Isomalt, phù hợp cho người tiểu đường.",
+        source_ref="fallback_journey_seed",
+        verification_status="verified",
+        attributes={"package_form": "hũ", "volume_ml": "70ml"},
+        aliases=["không đường", "yến không đường"],
+    )
+    db.create_knowledge_item(
+        team_id="dtfood",
+        title="Chính sách giao hàng",
+        content="Đơn hàng từ 500.000đ trở lên được miễn phí vận chuyển (Freeship); Yến tươi thố 800g được đóng thùng xốp cách nhiệt kèm đá gel giữ nhiệt 36-48h.",
+        item_type="policy",
+        source="fallback_journey_seed",
+    )
+    db.create_knowledge_item(
+        team_id="dtfood",
+        title="Chính sách đổi trả",
+        content="DT Food hỗ trợ đổi trả trong 48h kể từ khi nhận hàng nếu có Video Unboxing chứng minh sản phẩm lỗi/hư hỏng.",
+        item_type="policy",
+        source="fallback_journey_seed",
+    )
+    rag.rebuild_team_index("dtfood")
+
+
 def _setup_real_copy_app(
     tmp_path: Path,
     make_settings: Any,
@@ -146,7 +217,9 @@ def _setup_real_copy_app(
 ):
     repo_db = Path("storage/chatbot.db")
     db_copy = tmp_path / "chatbot_journey.db"
-    shutil.copy2(repo_db, db_copy)
+    has_repo_db = repo_db.exists()
+    if has_repo_db:
+        shutil.copy2(repo_db, db_copy)
 
     donhang_ws = FakeWorksheet(
         title="DonHang",
@@ -178,17 +251,21 @@ def _setup_real_copy_app(
         order_sync_dispatch_in_test=True,
     )
     app = create_app(settings=settings, embeddings=fake_embeddings, llm=llm)
-    return app, donhang_ws, support_ws
+    return app, donhang_ws, support_ws, has_repo_db
 
 
 def test_journey_product_delivery_return_and_complaint_scenarios(
     tmp_path: Path, make_settings: Any, fake_embeddings: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, _donhang_ws, support_ws = _setup_real_copy_app(tmp_path, make_settings, fake_embeddings, monkeypatch)
+    app, _donhang_ws, support_ws, has_repo_db = _setup_real_copy_app(
+        tmp_path, make_settings, fake_embeddings, monkeypatch
+    )
     with TestClient(app) as client:
         # Ensure real catalog is imported cleanly from copied real knowledge_items
         cat: KnowledgeCatalogService = app.state.knowledge_catalog
-        if not cat.search_products("dtfood", limit=1):
+        if not has_repo_db:
+            _seed_fallback_journey_data(app)
+        elif not cat.search_products("dtfood", limit=1):
             cat.import_from_knowledge_items("dtfood")
 
         # 1. Product availability (fresh nest) -> answers DTNest - Yến tươi thố 800g FIRST, notes no raw nest
@@ -228,10 +305,14 @@ def test_journey_product_delivery_return_and_complaint_scenarios(
 def test_journey_full_order_confirm_to_mock_sheet_and_invalid_cancel_flows(
     tmp_path: Path, make_settings: Any, fake_embeddings: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, donhang_ws, _support_ws = _setup_real_copy_app(tmp_path, make_settings, fake_embeddings, monkeypatch)
+    app, donhang_ws, _support_ws, has_repo_db = _setup_real_copy_app(
+        tmp_path, make_settings, fake_embeddings, monkeypatch
+    )
     with TestClient(app) as client:
         cat: KnowledgeCatalogService = app.state.knowledge_catalog
-        if not cat.search_products("dtfood", limit=1):
+        if not has_repo_db:
+            _seed_fallback_journey_data(app)
+        elif not cat.search_products("dtfood", limit=1):
             cat.import_from_knowledge_items("dtfood")
 
         # Turn 1: Order 7 thố yến

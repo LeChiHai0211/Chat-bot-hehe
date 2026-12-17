@@ -298,6 +298,12 @@ def build_embeddings(settings: Settings) -> Embeddings | None:
     if provider == "none":
         logger.info("Embeddings disabled (EMBEDDING_PROVIDER=none); using BM25-only retrieval.")
         return None
+    if provider == "huggingface_local":
+        logger.info(
+            "EMBEDDING_PROVIDER=huggingface_local is handled by HuggingFaceEmbeddingProvider; "
+            "returning None from build_embeddings()."
+        )
+        return None
 
     api_key = settings.resolved_embedding_api_key()
     model = settings.resolved_embedding_model()

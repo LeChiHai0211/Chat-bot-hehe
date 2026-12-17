@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import threading
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -34,7 +35,6 @@ from app.services.metrics_service import MetricsService
 from app.services.orders.order_draft import OrderDraftService
 from app.services.orders.order_outbox import OrderOutboxWorker
 from app.services.orders.order_service import OrderService
-from app.services.providers.embedding import HuggingFaceEmbeddingProvider
 from app.services.queue import MessengerDispatcher, MessengerQueueStore, MessengerQueueWorker
 from app.services.rag_service import RAGService
 
@@ -120,13 +120,13 @@ def create_app(
     async def lifespan(fastapi_app: FastAPI):
         db = Database(resolved_settings.db_path)
         resolved_model_name = resolved_settings.resolved_embedding_model()
-        embedding_provider = (
-            HuggingFaceEmbeddingProvider(
+        embedding_provider = None
+        if embeddings is None and resolved_settings.embedding_provider == "huggingface_local":
+            from app.services.providers.embedding import HuggingFaceEmbeddingProvider
+
+            embedding_provider = HuggingFaceEmbeddingProvider(
                 model_name=resolved_model_name,
             )
-            if embeddings is None and resolved_settings.embedding_provider == "huggingface"
-            else None
-        )
         embeddings_factory = (
             None
             if embeddings is not None or embedding_provider is not None
@@ -148,17 +148,6 @@ def create_app(
             data_dir=resolved_settings.data_dir,
             default_team_id=resolved_settings.default_team_id,
         )
-        if resolved_settings.seed_on_startup:
-            try:
-                knowledge_service.seed_default_data()
-            except Exception as exc:
-                logger.warning("Startup default data seeding failed: %s", exc)
-
-        if resolved_settings.warmup_on_startup:
-            try:
-                rag_service.warmup(team_id=resolved_settings.default_team_id)
-            except Exception as exc:
-                logger.warning("Startup RAG warm-up failed: %s", exc)
 
         order_sinks: dict[str, Any] = {}
         if resolved_settings.enable_google_sheet and resolved_settings.google_sheet_id:
@@ -188,8 +177,14 @@ def create_app(
             rag_service=rag_service,
             backups_dir=f"{resolved_settings.storage_dir}/backups",
         )
+        def _semantic_cache_embed(query: str) -> list[float]:
+            embedder = rag_service._get_embeddings()
+            if embedder is None:
+                raise RuntimeError("Embeddings are unavailable in BM25-only mode")
+            return embedder.embed_query(query)
+
         semantic_cache = SemanticAnswerCache(
-            embed_fn=lambda q: rag_service._get_embeddings().embed_query(q),
+            embed_fn=_semantic_cache_embed,
             enabled=resolved_settings.semantic_cache_enabled,
             similarity_threshold=resolved_settings.semantic_cache_threshold,
             ttl_seconds=resolved_settings.semantic_cache_ttl,
@@ -200,15 +195,6 @@ def create_app(
             rag_service=rag_service,
             semantic_cache=semantic_cache,
         )
-        if not knowledge_catalog.search_products(resolved_settings.default_team_id, limit=1) and (
-            resolved_settings.seed_on_startup
-            or resolved_settings.app_env.strip().lower() != "test"
-        ):
-            try:
-                if db.get_active_indexable_items(resolved_settings.default_team_id):
-                    knowledge_catalog.import_from_knowledge_items(resolved_settings.default_team_id)
-            except Exception as exc:
-                logger.warning("Startup knowledge catalog import failed: %s", exc)
         product_understanding = ProductUnderstandingService(db=db, catalog=knowledge_catalog)
         context_manager = ConversationContextManager(
             db=db, default_ttl_hours=resolved_settings.chat_history_ttl_hours
@@ -250,6 +236,9 @@ def create_app(
             max_concurrency=resolved_settings.messenger_max_concurrency,
         )
 
+        startup_warmup: dict[str, Any] = {"status": "pending", "error": None}
+        startup_warmup_done = threading.Event()
+
         fastapi_app.state.settings = resolved_settings
         fastapi_app.state.db = db
         fastapi_app.state.rag_service = rag_service
@@ -269,17 +258,67 @@ def create_app(
         fastapi_app.state.chat_service = chat_service
         fastapi_app.state.messenger_queue_store = messenger_queue_store
         fastapi_app.state.messenger_queue_worker = messenger_queue_worker
+        fastapi_app.state.startup_warmup = startup_warmup
+        fastapi_app.state.startup_warmup_done = startup_warmup_done
+
+        app_env = resolved_settings.app_env.strip().lower()
+        default_team_id = resolved_settings.default_team_id
+
+        def _run_startup_tasks() -> None:
+            startup_warmup["status"] = "running"
+            try:
+                if resolved_settings.seed_on_startup:
+                    try:
+                        knowledge_service.seed_default_data()
+                    except Exception as exc:
+                        logger.warning("Startup default data seeding failed: %s", exc)
+
+                try:
+                    if not knowledge_catalog.search_products(default_team_id, limit=1) and (
+                        resolved_settings.seed_on_startup or app_env != "test"
+                    ):
+                        if db.get_active_indexable_items(default_team_id):
+                            knowledge_catalog.import_from_knowledge_items(default_team_id)
+                except Exception as exc:
+                    logger.warning("Startup knowledge catalog import failed: %s", exc)
+
+                if resolved_settings.warmup_on_startup:
+                    try:
+                        rag_service.warmup(team_id=default_team_id)
+                    except Exception as exc:
+                        logger.warning("Startup RAG warm-up failed: %s", exc)
+
+                startup_warmup["status"] = "ready"
+            except Exception as exc:
+                logger.exception("Unexpected startup warmup failure: %s", exc)
+                startup_warmup["status"] = "failed"
+                startup_warmup["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                startup_warmup_done.set()
 
         if resolved_settings.order_sync_enabled and order_sinks and not resolved_settings.order_sync_dispatch_in_test:
             outbox_worker.start()
         if resolved_settings.enable_messenger and not resolved_settings.messenger_sync_drain_in_test:
             messenger_queue_worker.start()
 
+        startup_thread: threading.Thread | None = None
+        if app_env == "test":
+            _run_startup_tasks()
+        else:
+            startup_thread = threading.Thread(
+                target=_run_startup_tasks,
+                name="startup-warmup",
+                daemon=True,
+            )
+            startup_thread.start()
+
         try:
             yield
         finally:
             messenger_queue_worker.stop()
             outbox_worker.stop()
+            if startup_thread is not None and startup_thread.is_alive():
+                startup_thread.join(timeout=2.0)
             db.close()
 
     fastapi_app = FastAPI(

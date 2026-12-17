@@ -66,6 +66,17 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
         "messenger_running": bool(msg_worker and msg_worker.is_running()),
     }
 
+    startup_warmup = getattr(request.app.state, "startup_warmup", None)
+    if startup_warmup is not None:
+        warmup_status = startup_warmup.get("status")
+        warmup_ready = warmup_status == "ready"
+        checks["startup_warmup"] = {
+            "ready": warmup_ready,
+            "status": warmup_status,
+        }
+        if not warmup_ready:
+            ready = False
+
     if not ready:
         response.status_code = 503
     return {"status": "ready" if ready else "not_ready", "checks": checks}
@@ -101,7 +112,13 @@ def providers_health(request: Request) -> dict[str, Any]:
             },
             "embedding": {
                 "provider": settings.embedding_provider,
-                "model": settings.embedding_model,
+                "model": settings.resolved_embedding_model(),
+                "configured": (
+                    settings.embedding_provider == "none"
+                    or bool(settings.resolved_embedding_api_key())
+                    or bool(settings.embedding_base_url.strip())
+                    or settings.embedding_provider == "huggingface_local"
+                ),
                 "is_paid": False,
             },
             "address": {

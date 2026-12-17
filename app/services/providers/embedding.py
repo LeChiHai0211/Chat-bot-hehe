@@ -13,6 +13,7 @@ from app.services.providers.base import ProviderCapabilities
 class EmbeddingCapabilities(ProviderCapabilities):
     """Capabilities & vector metadata contract for an embedding provider."""
 
+    provider_name: str = "huggingface_local"
     model_name: str = ""
     dimension: int | None = None
     normalize_embeddings: bool = True
@@ -59,7 +60,7 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         ):
             inferred_dim = 384
         self._caps = EmbeddingCapabilities(
-            provider_name="huggingface",
+            provider_name="huggingface_local",
             model_name=model_name,
             dimension=inferred_dim,
             normalize_embeddings=normalize_embeddings,
@@ -77,8 +78,16 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
 
     def as_langchain_embeddings(self) -> Any:
         if self._embeddings is None:
-            from langchain_huggingface import HuggingFaceEmbeddings
-            from app.services.rag_service import _E5PrefixEmbeddings
+            from app.services.embeddings import _E5PrefixEmbeddings
+
+            try:
+                from langchain_huggingface import HuggingFaceEmbeddings
+            except ImportError as exc:
+                raise ImportError(
+                    "Local HuggingFace embeddings require the optional 'local' extra "
+                    '(uv pip install ".[local]"). Alternatively, set EMBEDDING_PROVIDER '
+                    "to 'gemini', 'openai_compatible', 'huggingface', or 'none'."
+                ) from exc
 
             base = HuggingFaceEmbeddings(
                 model_name=self._caps.model_name,

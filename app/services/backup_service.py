@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any
 
 from app.db import Database
-from app.services.rag_service import RAGService
+from app.services.rag_service import RAGService, VECTOR_INDEX_FILENAME
 
 logger = logging.getLogger(__name__)
 
@@ -91,16 +91,16 @@ class BackupService:
             if current_ptr and isinstance(current_ptr.get("active_version"), int):
                 active_ver = current_ptr["active_version"]
                 ver_dir = src_team_dir / f"index_v{active_ver}"
-                if (ver_dir / "index.faiss").exists():
+                if (ver_dir / VECTOR_INDEX_FILENAME).exists() or (ver_dir / "index.faiss").exists():
                     dst_ver_dir = dst_team_dir / f"index_v{active_ver}"
                     dst_ver_dir.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(ver_dir, dst_ver_dir)
                     shutil.copy2(src_team_dir / "current.json", dst_team_dir / "current.json")
                     info["active_index_version"] = active_ver
                     info["faiss_copied"] = True
-            elif (src_team_dir / "index.faiss").exists():
+            elif (src_team_dir / VECTOR_INDEX_FILENAME).exists() or (src_team_dir / "index.faiss").exists():
                 dst_team_dir.mkdir(parents=True, exist_ok=True)
-                for fname in ("index.faiss", "index.pkl"):
+                for fname in (VECTOR_INDEX_FILENAME, "index.faiss", "index.pkl"):
                     f = src_team_dir / fname
                     if f.exists():
                         shutil.copy2(f, dst_team_dir / fname)
@@ -138,7 +138,7 @@ class BackupService:
         *,
         target_db_path: Path,
         target_faiss_dir: Path,
-        embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        embedding_model: str = "",
         embeddings: Any = None,
     ) -> dict[str, Any]:
         """Restore DB + FAISS into target paths, verify PRAGMA integrity_check, and rebuild mismatched FAISS."""

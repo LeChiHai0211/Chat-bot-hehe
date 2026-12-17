@@ -6,14 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_community.vectorstores import FAISS
 from langchain_core.embeddings import Embeddings
 
 from app.db import Database
 from app.schemas import KnowledgeCreate
 from app.services.knowledge_service import KnowledgeService
 from app.services.providers.embedding import HuggingFaceEmbeddingProvider
-from app.services.rag_service import RAGService, _E5PrefixEmbeddings
+from app.services.rag_service import VECTOR_INDEX_FILENAME, RAGService, _E5PrefixEmbeddings, _SimpleVectorStore
 from tests.conftest import FakeDeterministicEmbeddings
 
 
@@ -56,8 +55,8 @@ def test_versioned_index_build_meta_and_rollback(tmp_path: Path) -> None:
         pointer2 = json.loads((team_dir / "current.json").read_text(encoding="utf-8"))
         assert pointer2["active_version"] == 2
         assert pointer2["previous_version"] == 1
-        assert (team_dir / "index_v1" / "index.faiss").exists()
-        assert (team_dir / "index_v2" / "index.faiss").exists()
+        assert (team_dir / "index_v1" / VECTOR_INDEX_FILENAME).exists()
+        assert (team_dir / "index_v2" / VECTOR_INDEX_FILENAME).exists()
 
         # Rollback back to v1
         rolled = rag.rollback_team_index("dtfood")
@@ -145,20 +144,20 @@ def test_legacy_unversioned_index_read_compatibility(tmp_path: Path) -> None:
         emb = FakeDeterministicEmbeddings(dimension=128)
         db.create_knowledge_item(team_id="dtfood", title="Legacy", content="Sản phẩm cũ từ index legacy", item_type="document")
 
-        # Write a legacy unversioned index directly at storage/faiss/dtfood/index.faiss
+        # Write a legacy unversioned index directly at storage/faiss/dtfood/index.json
         team_dir = tmp_path / "faiss" / "dtfood"
         team_dir.mkdir(parents=True, exist_ok=True)
         rag = RAGService(db=db, faiss_dir=str(tmp_path / "faiss"), embedding_model="mini", embeddings=emb)
         chunks = rag._get_team_chunks("dtfood")
-        vs = FAISS.from_documents(chunks, emb)
-        vs.save_local(str(team_dir))
+        vs = _SimpleVectorStore.from_documents(chunks, emb, embedding_model="mini")
+        vs.save(team_dir / VECTOR_INDEX_FILENAME)
         assert not (team_dir / "current.json").exists()
 
         # Warmup and search must load legacy index without deleting it.
         rag.warmup("dtfood")
         docs = rag.search("dtfood", "index legacy")
         assert any("index legacy" in d.page_content for d in docs)
-        assert (team_dir / "index.faiss").exists()
+        assert (team_dir / VECTOR_INDEX_FILENAME).exists()
     finally:
         db.close()
 

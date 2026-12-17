@@ -23,7 +23,7 @@ from app.services.knowledge_service import (
     extract_docx_text,
     load_excel_records,
 )
-from app.services.rag_service import RAGService
+from app.services.rag_service import VECTOR_INDEX_FILENAME, RAGService
 from tests.conftest import FakeDeterministicEmbeddings, FakeToolCallingChatModel
 
 
@@ -299,16 +299,16 @@ def test_docx_table_extraction_and_excel_per_row_ingestion(
     # Before reindex, team_b vector index is not built yet
     team_b_dir = client.app.state.rag_service._team_index_dir("team_b")
     team_b_current = team_b_dir / "current.json"
-    team_b_faiss = team_b_dir / "index.faiss"
+    team_b_index = team_b_dir / VECTOR_INDEX_FILENAME
     assert not team_b_current.exists()
-    assert not team_b_faiss.exists()
+    assert not team_b_index.exists()
 
     reindex_res = client.post("/v1/knowledge/reindex", headers=TEAM_B_BEARER)
     assert reindex_res.status_code == 200
     assert reindex_res.json()["chunks"] == 2
     assert team_b_current.exists()
-    assert team_b_faiss.exists()
-    assert (team_b_dir / "index_v1" / "index.faiss").exists()
+    assert team_b_index.exists()
+    assert (team_b_dir / "index_v1" / VECTOR_INDEX_FILENAME).exists()
     assert len(client.app.state.rag_service.search("team_b", "freeship", k=3)) >= 1
 
 
@@ -1342,7 +1342,7 @@ def test_rag_bm25_only_mode_and_exception_fallback(make_settings) -> None:
         )
         assert rag_fail_query.rebuild_team_index("team_bm25") == 1
         assert (rag_fail_query._team_index_dir("team_bm25") / "current.json").exists()
-        assert (rag_fail_query._team_index_dir("team_bm25") / "index.faiss").exists()
+        assert (rag_fail_query._team_index_dir("team_bm25") / VECTOR_INDEX_FILENAME).exists()
         query_fallback_docs = rag_fail_query.search("team_bm25", "yến chưng", k=3)
         assert any(d.metadata["id"] == item["id"] for d in query_fallback_docs)
     finally:
@@ -1397,21 +1397,19 @@ def test_pure_python_vector_store_persistence_reload_and_semantic_bridge(
             item_type="document",
         )
 
-        # Place stale unversioned index files to verify atomic replacement on rebuild
+        # Place stale unversioned index files to verify legacy preservation when current.json did not exist beforehand
         team_dir = rag1._team_index_dir("team_persist")
         team_dir.mkdir(parents=True, exist_ok=True)
-        stale_faiss = team_dir / "index.faiss"
-        stale_pkl = team_dir / "index.pkl"
-        stale_faiss.write_bytes(b"stale")
-        stale_pkl.write_bytes(b"stale")
+        stale_index = team_dir / VECTOR_INDEX_FILENAME
+        stale_index.write_bytes(b"stale")
 
         assert rag1.rebuild_team_index("team_persist") == 4
         assert emb1.doc_calls == 1
         assert (team_dir / "current.json").exists()
-        assert (team_dir / "index_v1" / "index.faiss").exists()
+        assert (team_dir / "index_v1" / VECTOR_INDEX_FILENAME).exists()
         assert (team_dir / "index_v1" / "meta.json").exists()
         # Unversioned legacy files preserved when current.json did not exist beforehand, while versioned index is active
-        assert stale_faiss.read_bytes() == b"stale"
+        assert stale_index.read_bytes() == b"stale"
 
         # Reload in a fresh RAGService instance: warmup & search must NOT re-embed documents
         emb2 = CountingSemanticBridgeEmbeddings()
