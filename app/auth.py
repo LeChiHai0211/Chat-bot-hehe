@@ -9,6 +9,7 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
+from app.core.security import TeamAPIKeyService
 
 bearer_scheme = HTTPBearer(
     scheme_name="BearerAuth",
@@ -64,6 +65,21 @@ def _lookup_team(token: str, api_keys: dict[str, str]) -> str | None:
     return matched_team
 
 
+def _lookup_team_with_db(request: Request, token: str, settings: Settings) -> str | None:
+    api_keys = settings.parse_api_keys()
+    if api_keys:
+        matched = _lookup_team(token, api_keys)
+        if matched is not None:
+            return matched
+
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    db = getattr(state, "db", None)
+    if db is not None:
+        return TeamAPIKeyService(db).verify_key(token)
+    return None
+
+
 def require_team_auth(
     request: Request,
     _bearer: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
@@ -79,14 +95,13 @@ def require_team_auth(
         )
 
     settings = _get_request_settings(request)
-    api_keys = settings.parse_api_keys()
-    if not token or not api_keys:
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or unconfigured API key",
         )
 
-    team_id = _lookup_team(token, api_keys)
+    team_id = _lookup_team_with_db(request, token, settings)
     if team_id is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -106,13 +121,12 @@ def optional_team_auth(
     token, header_present = _extract_token(request)
 
     if header_present:
-        api_keys = settings.parse_api_keys()
-        if not token or not api_keys:
+        if not token:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid or unconfigured API key",
             )
-        team_id = _lookup_team(token, api_keys)
+        team_id = _lookup_team_with_db(request, token, settings)
         if team_id is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

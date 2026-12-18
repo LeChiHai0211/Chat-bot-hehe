@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from app.db_migrations import run_migrations
 
 
 def utc_now_iso() -> str:
@@ -46,6 +49,7 @@ class Database:
                 conn = sqlite3.connect(":memory:", check_same_thread=False)
                 conn.row_factory = sqlite3.Row
                 conn.create_function("PY_LOWER", 1, _py_lower)
+                conn.execute("PRAGMA foreign_keys = ON;")
                 self._memory_conn = conn
             return self._memory_conn
 
@@ -53,6 +57,7 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.create_function("PY_LOWER", 1, _py_lower)
         conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     def _close_conn(self, conn: sqlite3.Connection) -> None:
@@ -64,7 +69,17 @@ class Database:
             conn = self._connect()
             try:
                 if not self._is_memory:
-                    conn.execute("PRAGMA journal_mode = WAL;")
+                    for attempt in range(8):
+                        try:
+                            cur_mode = conn.execute("PRAGMA journal_mode;").fetchone()
+                            if cur_mode and str(cur_mode[0]).lower() == "wal":
+                                break
+                            conn.execute("PRAGMA journal_mode = WAL;")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if "locked" not in str(exc).lower() or attempt == 7:
+                                raise
+                            time.sleep(0.05 * (attempt + 1))
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.executescript(
                     """
@@ -97,9 +112,28 @@ class Database:
 
                     CREATE INDEX IF NOT EXISTS idx_chat_messages_team_user_conv_id
                         ON chat_messages (team_id, user_id, conversation_id, id);
+
+                    CREATE TABLE IF NOT EXISTS support_escalations (
+                        id TEXT PRIMARY KEY,
+                        team_id TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        conversation_id TEXT NOT NULL,
+                        channel TEXT NOT NULL DEFAULT 'API',
+                        reason TEXT NOT NULL,
+                        customer_message TEXT NOT NULL,
+                        summary TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'Chờ xử lý',
+                        sheet_synced INTEGER NOT NULL DEFAULT 0,
+                        sheet_error TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_support_escalations_lookup
+                        ON support_escalations (team_id, user_id, conversation_id, created_at DESC);
                     """
                 )
                 conn.commit()
+                run_migrations(conn, self.db_path)
             finally:
                 self._close_conn(conn)
 
@@ -143,6 +177,23 @@ class Database:
             "conversation_id": row["conversation_id"],
             "role": row["role"],
             "content": row["content"],
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _row_to_escalation(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "team_id": row["team_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "channel": row["channel"],
+            "reason": row["reason"],
+            "customer_message": row["customer_message"],
+            "summary": row["summary"],
+            "status": row["status"],
+            "sheet_synced": bool(row["sheet_synced"]),
+            "sheet_error": row["sheet_error"],
             "created_at": row["created_at"],
         }
 
@@ -432,27 +483,63 @@ class Database:
         user_id: str,
         conversation_id: str,
         limit: int = 20,
+        *,
+        max_age_hours: float | None = None,
     ) -> list[dict[str, Any]]:
         """Return up to ``limit`` most recent messages in chronological order."""
         if limit <= 0:
             return []
 
+        clauses = ["team_id = ?", "user_id = ?", "conversation_id = ?"]
+        params: list[Any] = [team_id, user_id, conversation_id]
+        if max_age_hours is not None and max_age_hours > 0:
+            cutoff_iso = (
+                datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+            ).isoformat()
+            clauses.append("created_at >= ?")
+            params.append(cutoff_iso)
+
+        where_sql = " AND ".join(clauses)
+        params.append(limit)
+
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM (
                         SELECT * FROM chat_messages
-                        WHERE team_id = ? AND user_id = ? AND conversation_id = ?
+                        WHERE {where_sql}
                         ORDER BY id DESC
                         LIMIT ?
                     )
                     ORDER BY id ASC
                     """,
-                    (team_id, user_id, conversation_id, limit),
+                    params,
                 ).fetchall()
                 return [self._row_to_message(r) for r in rows]
+            finally:
+                self._close_conn(conn)
+
+    def has_any_messages(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+    ) -> bool:
+        """Return True if any message exists for the conversation (ignoring TTL)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM chat_messages
+                    WHERE team_id = ? AND user_id = ? AND conversation_id = ?
+                    LIMIT 1
+                    """,
+                    (team_id, user_id, conversation_id),
+                ).fetchone()
+                return row is not None
             finally:
                 self._close_conn(conn)
 
@@ -475,5 +562,361 @@ class Database:
                 )
                 conn.commit()
                 return cur.rowcount
+            finally:
+                self._close_conn(conn)
+
+    def get_team_state(self, team_id: str) -> dict[str, Any]:
+        """Return or initialize versioned state (knowledge_version, active_index_version) for a team."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 1, 0, ?)
+                    """,
+                    (team_id, now),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM team_state WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()
+                return {
+                    "team_id": row["team_id"],
+                    "knowledge_version": int(row["knowledge_version"]),
+                    "active_index_version": int(row["active_index_version"]),
+                    "updated_at": row["updated_at"],
+                }
+            finally:
+                self._close_conn(conn)
+
+    def bump_knowledge_version(self, team_id: str) -> int:
+        """Atomically increment knowledge_version for a team and return the new version."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 2, 0, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        knowledge_version = team_state.knowledge_version + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (team_id, now),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT knowledge_version FROM team_state WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()
+                return int(row["knowledge_version"]) if row is not None else 1
+            finally:
+                self._close_conn(conn)
+
+    def set_active_index_version(self, team_id: str, index_version: int) -> None:
+        """Persist the active FAISS index version for a team."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO team_state (
+                        team_id, knowledge_version, active_index_version, updated_at
+                    ) VALUES (?, 1, ?, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        active_index_version = excluded.active_index_version,
+                        updated_at = excluded.updated_at
+                    """,
+                    (team_id, int(index_version), now),
+                )
+                conn.commit()
+            finally:
+                self._close_conn(conn)
+
+    def get_tool_execution(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted tool execution record by idempotency key."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                self._close_conn(conn)
+
+    def claim_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        team_id: str,
+        conversation_id: str,
+        tool_name: str,
+        lease_owner: str | None = None,
+        lease_seconds: float = 60.0,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically claim a tool execution slot with unique owner token & lease expiry recovery.
+
+        Returns ``(True, current_row)`` if this caller won the claim (including retrying
+        a prior ``'failed'`` attempt or recovering an expired ``'running'`` lease),
+        or ``(False, existing_row)`` when already ``'completed'`` or actively ``'running'``
+        under a valid lease.
+        """
+        owner_token = (lease_owner or "").strip() or uuid.uuid4().hex
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tool_executions (
+                        idempotency_key, team_id, conversation_id, tool_name,
+                        status, result_json, error_text, lease_owner, lease_expires_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)
+                    """,
+                    (idempotency_key, team_id, conversation_id, tool_name, owner_token, lease_exp, now, now),
+                )
+                if cur.rowcount == 1:
+                    new_row = conn.execute(
+                        "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    conn.commit()
+                    return True, dict(new_row) if new_row is not None else {"lease_owner": owner_token}
+
+                row = conn.execute(
+                    "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if row is not None and row["status"] == "failed":
+                    conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = 'running', error_text = NULL, lease_owner = ?, lease_expires_at = ?, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'failed'
+                        """,
+                        (owner_token, lease_exp, now, idempotency_key),
+                    )
+                    updated_row = conn.execute(
+                        "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    conn.commit()
+                    return True, dict(updated_row) if updated_row is not None else {"lease_owner": owner_token}
+
+                if row is not None and row["status"] == "running":
+                    existing_exp = row["lease_expires_at"]
+                    if not existing_exp or str(existing_exp) <= now:
+                        reclaimed = conn.execute(
+                            """
+                            UPDATE tool_executions
+                            SET lease_owner = ?, lease_expires_at = ?, updated_at = ?
+                            WHERE idempotency_key = ? AND status = 'running'
+                              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                            """,
+                            (owner_token, lease_exp, now, idempotency_key, now),
+                        )
+                        if reclaimed.rowcount == 1:
+                            reclaimed_row = conn.execute(
+                                "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+                                (idempotency_key,),
+                            ).fetchone()
+                            conn.commit()
+                            return True, dict(reclaimed_row) if reclaimed_row is not None else {"lease_owner": owner_token}
+
+                conn.commit()
+                return False, dict(row) if row is not None else None
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._close_conn(conn)
+
+    def heartbeat_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        lease_owner: str,
+        lease_seconds: float = 60.0,
+    ) -> bool:
+        """Extend lease expiry ONLY if the caller still owns the active 'running' lease."""
+        if not lease_owner:
+            return False
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET lease_expires_at = ?, updated_at = ?
+                    WHERE idempotency_key = ? AND status = 'running' AND lease_owner = ?
+                    """,
+                    (lease_exp, now, idempotency_key, lease_owner),
+                )
+                conn.commit()
+                return cur.rowcount == 1
+            finally:
+                self._close_conn(conn)
+
+    def complete_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        status: str,
+        result_json: str | None = None,
+        error_text: str | None = None,
+        lease_owner: str | None = None,
+    ) -> bool:
+        """Persist final status/output with owner fencing when lease_owner is provided."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                if lease_owner is not None:
+                    cur = conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = ?, result_json = ?, error_text = ?,
+                            lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'running' AND lease_owner = ?
+                        """,
+                        (status, result_json, error_text, now, idempotency_key, lease_owner),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE tool_executions
+                        SET status = ?, result_json = ?, error_text = ?,
+                            lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE idempotency_key = ? AND status = 'running'
+                        """,
+                        (status, result_json, error_text, now, idempotency_key),
+                    )
+                conn.commit()
+                return cur.rowcount == 1
+            finally:
+                self._close_conn(conn)
+
+    def create_support_escalation(
+        self,
+        *,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        channel: str,
+        reason: str,
+        customer_message: str,
+        summary: str = "",
+        status: str = "Chờ xử lý",
+        sheet_synced: bool = False,
+        sheet_error: str = "",
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a support escalation record and return the normalized row."""
+        record_id = str(uuid.uuid4())
+        ts = created_at or utc_now_iso()
+        synced_int = 1 if sheet_synced else 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO support_escalations (
+                        id, team_id, user_id, conversation_id, channel, reason,
+                        customer_message, summary, status, sheet_synced, sheet_error, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record_id,
+                        team_id,
+                        user_id,
+                        conversation_id,
+                        channel,
+                        reason,
+                        customer_message,
+                        summary,
+                        status,
+                        synced_int,
+                        sheet_error,
+                        ts,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM support_escalations WHERE id = ?",
+                    (record_id,),
+                ).fetchone()
+                return self._row_to_escalation(row)
+            finally:
+                self._close_conn(conn)
+
+    def has_recent_escalation(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        *,
+        since_iso: str,
+        only_sheet_synced: bool = False,
+    ) -> bool:
+        """Return True if an escalation exists for the conversation since ``since_iso``."""
+        clauses = [
+            "team_id = ?",
+            "user_id = ?",
+            "conversation_id = ?",
+            "created_at >= ?",
+        ]
+        if only_sheet_synced:
+            clauses.append("sheet_synced = 1")
+
+        where_sql = " AND ".join(clauses)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    f"SELECT 1 FROM support_escalations WHERE {where_sql} LIMIT 1",
+                    (team_id, user_id, conversation_id, since_iso),
+                ).fetchone()
+                return row is not None
+            finally:
+                self._close_conn(conn)
+
+    def list_support_escalations(
+        self,
+        team_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List support escalations for a team ordered newest first."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM support_escalations
+                    WHERE team_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (team_id, limit, offset),
+                ).fetchall()
+                return [self._row_to_escalation(r) for r in rows]
             finally:
                 self._close_conn(conn)

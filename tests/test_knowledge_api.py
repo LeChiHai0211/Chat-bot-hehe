@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.services.rag_service import VECTOR_INDEX_FILENAME
 
 
 TEAM_A_BEARER = {"Authorization": "Bearer key-dtfood"}
@@ -241,12 +242,15 @@ def test_openapi_exposes_swagger_auth_schemes(client: TestClient) -> None:
     assert {"ApiKeyAuth": []} in post_security
 
 
-def test_rag_search_lazily_rebuilds_missing_faiss_index(client: TestClient) -> None:
+def test_rag_search_lazily_rebuilds_missing_vector_index(client: TestClient) -> None:
     db = client.app.state.db
     rag = client.app.state.rag_service
 
     team_id = "team_lazy_rebuild"
-    index_file = rag._team_index_dir(team_id) / "index.faiss"
+    team_dir = rag._team_index_dir(team_id)
+    current_file = team_dir / "current.json"
+    index_file = team_dir / VECTOR_INDEX_FILENAME
+    assert not current_file.exists()
     assert not index_file.exists()
 
     created = db.create_knowledge_item(
@@ -261,4 +265,6 @@ def test_rag_search_lazily_rebuilds_missing_faiss_index(client: TestClient) -> N
     assert len(docs) == 1
     assert docs[0].metadata["id"] == created["id"]
     assert "lazy_rebuild_token" in docs[0].page_content
+    assert current_file.exists()
     assert index_file.exists()
+    assert (team_dir / "index_v1" / VECTOR_INDEX_FILENAME).exists()

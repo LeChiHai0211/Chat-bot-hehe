@@ -16,7 +16,7 @@ router = APIRouter(prefix="/v1", tags=["Chat"])
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat_endpoint(
+def chat_endpoint(
     payload: ChatRequest,
     request: Request,
     team: TeamContext = Depends(optional_team_auth),
@@ -31,7 +31,7 @@ async def chat_endpoint(
 
 
 @router.get("/conversations/{conversation_id}", response_model=ConversationHistoryResponse)
-async def get_conversation_history(
+def get_conversation_history(
     conversation_id: str,
     request: Request,
     user_id: str = "anonymous",

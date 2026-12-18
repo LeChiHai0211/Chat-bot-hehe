@@ -11,7 +11,6 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-import faiss  # noqa: F401  # Import on main thread before TestClient spawns anyio worker threads
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -28,7 +27,7 @@ from app.main import create_app
 
 
 class FakeDeterministicEmbeddings(Embeddings):
-    """Offline deterministic word-hash embeddings for FAISS semantic search."""
+    """Offline deterministic word-hash embeddings for semantic search tests."""
 
     def __init__(self, dimension: int = 128) -> None:
         self.dimension = dimension
@@ -146,6 +145,11 @@ def make_settings(tmp_path: Path, sample_data_dir: Path):
             "default_team_id": "dtfood",
             "require_auth_for_chat": False,
             "groq_api_key": "fake-groq-key",
+            "embedding_provider": "none",
+            "embedding_api_key": "",
+            "embedding_base_url": "",
+            "gemini_api_key": "",
+            "hf_token": "",
             "storage_dir": str(storage_dir),
             "db_path": str(storage_dir / "chatbot.db"),
             "faiss_dir": str(storage_dir / "faiss"),
@@ -153,7 +157,10 @@ def make_settings(tmp_path: Path, sample_data_dir: Path):
             "seed_on_startup": True,
             "enable_messenger": False,
             "verify_token": "test-verify-token",
+            "messenger_sync_drain_in_test": True,
             "enable_google_sheet": False,
+            "order_sync_dispatch_in_test": True,
+            "google_credentials_json": "",
         }
         defaults.update(overrides)
         return Settings(**defaults)
