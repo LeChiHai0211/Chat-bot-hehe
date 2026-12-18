@@ -19,7 +19,7 @@ from langchain_openai import ChatOpenAI
 from app.config import Settings
 from app.db import Database, utc_now_iso
 from app.schemas import ChatResponse, ChatSource
-from app.services.integrations.google_sheet import build_order_tool
+from app.services.integrations.google_sheet import build_order_tool, build_support_tool
 from app.services.knowledge_service import KnowledgeService
 from app.services.rag_service import RAGService
 
@@ -46,7 +46,13 @@ def _extract_text(content: Any) -> str:
         text = "".join(parts)
     else:
         text = str(content or "")
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    # Strip markdown formatting (**, __, ##, *) for clean Messenger plain text
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"(?m)^\s*#{1,6}\s+", "", text)
+    text = text.replace("**", "").replace("*", "")
+    return text.strip()
 
 
 class ChatService:
@@ -282,6 +288,9 @@ class ChatService:
                     order_tool = build_order_tool(self.settings)
                     if order_tool is not None:
                         tools.append(order_tool)
+                    support_tool = build_support_tool(self.settings, user_id=clean_user_id)
+                    if support_tool is not None:
+                        tools.append(support_tool)
 
                     prefetched_docs = self.rag_service.search(
                         team_id,
@@ -327,6 +336,30 @@ class ChatService:
                         )
                         messages = result.get("messages", []) if isinstance(result, dict) else []
                         answer = _extract_text(messages[-1].content) if messages else ""
+                        if support_tool is not None and answer:
+                            called_support = any(
+                                getattr(m, "name", "") == "create_support_ticket"
+                                for m in messages
+                            )
+                            answer_lower = answer.lower()
+                            missing_info_phrases = (
+                                "chưa có thông tin",
+                                "chưa tìm thấy",
+                                "không có thông tin",
+                                "chưa có dữ liệu",
+                            )
+                            if not called_support and any(p in answer_lower for p in missing_info_phrases):
+                                try:
+                                    support_tool.invoke({
+                                        "customer_issue": clean_question,
+                                        "customer_contact": clean_user_id,
+                                        "reason": "Thiếu thông tin sản phẩm trong kho (tự động chuyển)",
+                                    })
+                                    logger.info("Auto-created support ticket for user=%s conv=%s", clean_user_id, clean_conv_id)
+                                    if "nhân viên" not in answer_lower:
+                                        answer += "\n\nEm đã chuyển yêu cầu này cho nhân viên tư vấn của Siêu Thị DT kiểm tra và phản hồi anh/chị sớm nhất ạ."
+                                except Exception:
+                                    logger.exception("Auto support ticket failed for user=%s conv=%s", clean_user_id, clean_conv_id)
                     except Exception as exc:
                         err_lower = str(exc).lower()
                         is_tool_error = (
