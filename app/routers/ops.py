@@ -17,6 +17,20 @@ class CreateKeyRequest(BaseModel):
     label: str = ""
 
 
+class AcceptHandoffRequest(BaseModel):
+    staff_id: str = "staff"
+
+
+class CloseHandoffRequest(BaseModel):
+    closed_by: str = "staff"
+    reason: str = ""
+
+
+class StaffMessageRequest(BaseModel):
+    staff_id: str = "staff"
+    content: str
+
+
 @router.get("/queue/status")
 def get_queue_status(
     request: Request,
@@ -137,3 +151,114 @@ def rotate_api_key(
     if rotated is None:
         raise HTTPException(status_code=404, detail="Active API key not found for this team")
     return rotated
+
+
+@router.get("/handoffs")
+def list_team_handoffs(
+    request: Request,
+    handoff_status: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    team: TeamContext = Depends(require_team_auth),
+) -> dict[str, Any]:
+    handoff_service = getattr(request.app.state, "handoff_service", None)
+    if handoff_service is None:
+        raise HTTPException(status_code=503, detail="Handoff service not initialized")
+    try:
+        items = handoff_service.list_handoffs(team.team_id, status=handoff_status, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"team_id": team.team_id, "handoffs": items}
+
+
+@router.get("/handoffs/{handoff_id}")
+def get_team_handoff_detail(
+    handoff_id: str,
+    request: Request,
+    team: TeamContext = Depends(require_team_auth),
+) -> dict[str, Any]:
+    handoff_service = getattr(request.app.state, "handoff_service", None)
+    if handoff_service is None:
+        raise HTTPException(status_code=503, detail="Handoff service not initialized")
+    ho = handoff_service.get_handoff(team.team_id, handoff_id)
+    if ho is None:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    events = handoff_service.list_events(team.team_id, handoff_id)
+    messages = request.app.state.db.get_recent_messages(
+        team.team_id,
+        ho["user_id"],
+        ho["conversation_id"],
+        limit=50,
+    )
+    return {**ho, "events": events, "messages": messages}
+
+
+@router.post("/handoffs/{handoff_id}/accept")
+def accept_team_handoff(
+    handoff_id: str,
+    payload: AcceptHandoffRequest,
+    request: Request,
+    team: TeamContext = Depends(require_team_auth),
+) -> dict[str, Any]:
+    handoff_service = getattr(request.app.state, "handoff_service", None)
+    if handoff_service is None:
+        raise HTTPException(status_code=503, detail="Handoff service not initialized")
+    ho, err = handoff_service.accept_handoff(
+        team.team_id,
+        handoff_id,
+        staff_id=payload.staff_id,
+    )
+    if err == "not_found":
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    if err == "conflict":
+        raise HTTPException(status_code=409, detail="Handoff already accepted or closed")
+    return ho
+
+
+@router.post("/handoffs/{handoff_id}/close")
+def close_team_handoff(
+    handoff_id: str,
+    payload: CloseHandoffRequest,
+    request: Request,
+    team: TeamContext = Depends(require_team_auth),
+) -> dict[str, Any]:
+    handoff_service = getattr(request.app.state, "handoff_service", None)
+    if handoff_service is None:
+        raise HTTPException(status_code=503, detail="Handoff service not initialized")
+    ho, err = handoff_service.close_handoff(
+        team.team_id,
+        handoff_id,
+        closed_by=payload.closed_by,
+        reason=payload.reason,
+        actor_role="staff",
+    )
+    if err == "not_found":
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    if err == "already_closed":
+        raise HTTPException(status_code=409, detail="Handoff already closed")
+    return ho
+
+
+@router.post("/handoffs/{handoff_id}/messages", status_code=status.HTTP_201_CREATED)
+def post_staff_handoff_message(
+    handoff_id: str,
+    payload: StaffMessageRequest,
+    request: Request,
+    team: TeamContext = Depends(require_team_auth),
+) -> dict[str, Any]:
+    handoff_service = getattr(request.app.state, "handoff_service", None)
+    if handoff_service is None:
+        raise HTTPException(status_code=503, detail="Handoff service not initialized")
+    try:
+        saved = handoff_service.record_staff_message(
+            team.team_id,
+            handoff_id,
+            staff_id=payload.staff_id,
+            content=payload.content,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"handoff_id": handoff_id, "message": saved}

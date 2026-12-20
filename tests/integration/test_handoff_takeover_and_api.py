@@ -122,3 +122,72 @@ def test_concurrent_staff_accept_only_one_wins(make_settings: Any, fake_embeddin
         errors = [r1[1], r2[1]]
         assert errors.count(None) == 1
         assert errors.count("conflict") == 1
+
+
+def test_handoff_management_rest_api_auth_isolation_and_staff_messages(
+    make_settings: Any,
+    fake_embeddings: Any,
+) -> None:
+    app = create_app(
+        settings=make_settings(
+            llm_use_tool_calling=False,
+            app_api_keys="dtfood:key-dt,other:key-other",
+        ),
+        embeddings=fake_embeddings,
+        llm=FakeToolCallingChatModel(),
+    )
+    dt_headers = {"X-API-Key": "key-dt"}
+    other_headers = {"X-API-Key": "key-other"}
+    with TestClient(app) as client:
+        # Unauthenticated requests rejected
+        assert client.get("/v1/handoffs").status_code == 401
+
+        r = client.post("/v1/chat", json={"user_id": "u_api", "conversation_id": "fb:u_api", "question": "Tôi muốn gặp nhân viên"})
+        assert r.status_code == 200
+        ho_id = r.json()["handoff_id"]
+
+        # List & cross-team isolation
+        lst_dt = client.get("/v1/handoffs?status=pending_agent", headers=dt_headers)
+        assert lst_dt.status_code == 200
+        assert any(h["id"] == ho_id for h in lst_dt.json()["handoffs"])
+        assert client.get(f"/v1/handoffs/{ho_id}", headers=other_headers).status_code == 404
+        assert client.post(f"/v1/handoffs/{ho_id}/accept", json={"staff_id": "x"}, headers=other_headers).status_code == 404
+
+        # Cannot send staff message before accepting
+        assert client.post(
+            f"/v1/handoffs/{ho_id}/messages",
+            json={"staff_id": "nv1", "content": "Chào anh"},
+            headers=dt_headers,
+        ).status_code == 409
+
+        # Accept -> duplicate accept returns 409
+        acc = client.post(f"/v1/handoffs/{ho_id}/accept", json={"staff_id": "nv1"}, headers=dt_headers)
+        assert acc.status_code == 200 and acc.json()["status"] == "accepted"
+        assert client.post(f"/v1/handoffs/{ho_id}/accept", json={"staff_id": "nv2"}, headers=dt_headers).status_code == 409
+
+        # Staff reply persisted with role='staff'
+        msg_resp = client.post(
+            f"/v1/handoffs/{ho_id}/messages",
+            json={"staff_id": "nv1", "content": "Dạ em là nhân viên DT Food hỗ trợ anh ạ!"},
+            headers=dt_headers,
+        )
+        assert msg_resp.status_code == 201
+        assert msg_resp.json()["message"]["role"] == "staff"
+
+        detail = client.get(f"/v1/handoffs/{ho_id}", headers=dt_headers)
+        assert detail.status_code == 200
+        assert any(m["role"] == "staff" for m in detail.json()["messages"])
+        assert any(e["event_type"] == "staff_message" for e in detail.json()["events"])
+
+        # Close -> second close returns 409
+        cl = client.post(
+            f"/v1/handoffs/{ho_id}/close",
+            json={"closed_by": "nv1", "reason": "Đã xử lý xong"},
+            headers=dt_headers,
+        )
+        assert cl.status_code == 200 and cl.json()["status"] == "closed"
+        assert client.post(
+            f"/v1/handoffs/{ho_id}/close",
+            json={"closed_by": "nv1", "reason": "Đóng lại"},
+            headers=dt_headers,
+        ).status_code == 409
