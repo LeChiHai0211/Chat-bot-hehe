@@ -255,6 +255,37 @@ class ResponseGuardrail:
         return None
 
     @classmethod
+    def _check_medical_claims(cls, reply: str) -> tuple[str, str] | None:
+        normalized = " ".join(strip_vietnamese_accents(reply or "").lower().split())
+        if not normalized:
+            return None
+        claim_re = re.compile(
+            r"\b(?:chua\s+khoi|chua\s+benh|chua\s+tri|dieu\s+tri|dac\s+tri|"
+            r"thay\s+the\s+thuoc|tri\s+dut\s+diem|khoi\s+benh|"
+            r"chua\s+ung\s+thu|chua\s+tieu\s+duong|chua\s+da\s+day)\b"
+        )
+        negation_re = re.compile(
+            r"\b(?:khong(?:\s+co\s+tac\s+dung|\s+phai|\s+the|\s+duoc|\s+giup)?|"
+            r"chua(?:\s+co)?|tranh|dung\s+co|khong\s+nham)\b"
+        )
+        for m in claim_re.finditer(normalized):
+            # Inspect the immediately preceding segment within the same clause for negation.
+            clause_start = max(
+                normalized.rfind(".", 0, m.start()),
+                normalized.rfind(",", 0, m.start()),
+                normalized.rfind(";", 0, m.start()),
+                normalized.rfind(":", 0, m.start()),
+                0,
+            )
+            prefix = normalized[max(clause_start, m.start() - 45) : m.start()]
+            if not negation_re.search(prefix):
+                return (
+                    "MEDICAL_CLAIM_FORBIDDEN",
+                    "Không được khẳng định công dụng chữa bệnh, điều trị hoặc thay thế thuốc.",
+                )
+        return None
+
+    @classmethod
     def _check_language(cls, reply: str, query: str) -> tuple[str, str] | None:
         q_ascii = strip_vietnamese_accents(query or "").lower()
         r_ascii = strip_vietnamese_accents(reply or "").lower()
@@ -323,6 +354,7 @@ class ResponseGuardrail:
             cls._check_promotions(text, decision),
             cls._check_conflicts(text, decision),
             cls._check_verified_facts(text, decision, query),
+            cls._check_medical_claims(text),
             cls._check_language(text, query),
         ):
             if check_res is not None:
@@ -335,9 +367,16 @@ class ResponseGuardrail:
                 decision.decision,
                 ",".join(violations),
             )
+            fallback_text = (
+                f"Dạ các sản phẩm của {BRAND_DISPLAY_NAME} là thực phẩm dinh dưỡng, "
+                "không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị. "
+                "Với các vấn đề sức khỏe hoặc bệnh lý, anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế ạ."
+                if "MEDICAL_CLAIM_FORBIDDEN" in violations
+                else cls._build_safe_fallback(decision)
+            )
             return GuardrailResult(
                 is_safe=False,
-                final_reply=cls._build_safe_fallback(decision),
+                final_reply=fallback_text,
                 violation_codes=tuple(violations),
                 reasons=tuple(reasons),
                 fallback_used=True,
