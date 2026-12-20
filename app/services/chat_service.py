@@ -2742,13 +2742,37 @@ class ChatService:
                     clean_conv_id,
                 )
                 _record_metric(error_type=classify_llm_error(exc).category)
+                busy_answer = "Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!"
+                created_at = utc_now_iso()
+                try:
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_fallback = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=busy_answer,
+                    )
+                    created_at = saved_fallback["created_at"]
+                except Exception:
+                    logger.exception(
+                        "Failed persisting fallback chat history after LLM error team=%s conv=%s",
+                        team_id,
+                        clean_conv_id,
+                    )
                 return ChatResponse(
                     user_id=clean_user_id,
                     conversation_id=clean_conv_id,
                     team_id=team_id,
-                    answer="Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!",
+                    answer=busy_answer,
                     sources=sources,
-                    created_at=utc_now_iso(),
+                    created_at=created_at,
                 )
 
             if (
