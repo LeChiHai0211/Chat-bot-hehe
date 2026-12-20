@@ -593,8 +593,15 @@ class ChatService:
             "so dien thoai", "sdt", "thanh toan", "cod", "chuyen khoan", "tien mat",
             "phuong ", "xa ", "quan ", "huyen ", "tinh ", "thanh pho",
             "duong ", "thon ", "xom ", "ap ", "so nha",
+            "toi muon mua", "minh muon mua", "ten toi la", "ten em la", "ten anh la", "ten chi la",
+            "minh dat", "lay giup", "them cho toi", "them cho em", "them cho anh", "them cho chi",
         )
         if any(m in ascii_lower for m in order_markers):
+            return True
+        if re.search(
+            r"\b(?:cho\s+(?:toi|em|anh|chi|minh)|(?:toi|minh|em|anh|chi)\s+(?:lay|dat))\s+\d+\b",
+            ascii_lower,
+        ):
             return True
         if re.search(r"\b(?:0\d{8,10}|(?:dt|ql|tl)\s*\d+)\b", ascii_lower):
             return True
@@ -844,35 +851,75 @@ class ChatService:
             patch["payment_method"] = "COD"
 
         # 4. Extract customer name and optional pre-phone address when paired with phone/sdt
+        _bad_name_labels = {
+            "so dien thoai", "dien thoai", "sdt", "dt", "so", "sđt", "lien he",
+            "goi", "dia chi", "dia chi giao hang", "nguoi nhan", "ho ten", "ten",
+            "toi", "em", "anh", "chi", "minh", "gui", "ship", "giao", "cho",
+        }
         pre_phone_addr: str | None = None
         pre_phone_addr_res: Any = None
         if phone_m:
-            lead = re.split(r"\b(?:sdt|sđt|dt)\b", clean_question[: phone_m.start()], flags=re.IGNORECASE)[0]
-            lead_clean = re.sub(r"^(?:anh|chị|em|tên|mình|tôi)\s+", "", lead.strip(" ,:-"), flags=re.IGNORECASE).strip()
-            split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
-                lead_clean,
-                need_name=True,
+            lead = re.split(
+                r"\b(?:so\s+dien\s+thoai|số\s+điện\s+thoại|dien\s+thoai|điện\s+thoại|sdt|sđt|dt)\b",
+                clean_question[: phone_m.start()],
+                flags=re.IGNORECASE,
+            )[0]
+            lead_clean = re.sub(
+                r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?|anh|chị|em|tên|mình|tôi)\s*[:,-]?\s*",
+                "",
+                lead.strip(" ,:-."),
+                flags=re.IGNORECASE,
+            ).strip(" ,:-.")
+            lead_ascii = strip_vietnamese_accents(lead_clean).lower().strip()
+            if lead_clean and lead_ascii not in _bad_name_labels:
+                split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
+                    lead_clean,
+                    need_name=True,
+                )
+                if split_addr_res is not None and split_addr_res.is_valid:
+                    if split_name and strip_vietnamese_accents(split_name).lower().strip() not in _bad_name_labels:
+                        patch["customer_name"] = split_name
+                    pre_phone_addr = split_addr
+                    pre_phone_addr_res = split_addr_res
+                elif 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
+                    patch["customer_name"] = lead_clean
+        else:
+            name_m = re.match(
+                r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?)\s*[:,-]?\s*(.+)$",
+                clean_question.strip(),
+                flags=re.IGNORECASE,
             )
-            if split_addr_res is not None and split_addr_res.is_valid:
-                if split_name:
-                    patch["customer_name"] = split_name
-                pre_phone_addr = split_addr
-                pre_phone_addr_res = split_addr_res
-            elif 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
-                patch["customer_name"] = lead_clean
+            if name_m:
+                cand_name = name_m.group(1).strip(" ,:-.")
+                cand_name_ascii = strip_vietnamese_accents(cand_name).lower().strip()
+                if (
+                    2 <= len(cand_name) <= 50
+                    and not re.search(r"\d", cand_name)
+                    and cand_name_ascii not in _bad_name_labels
+                ):
+                    patch["customer_name"] = cand_name
 
         # 5. Extract road hint / address and validate deterministically
         existing_addr = str(prev_payload.get("address", "") or "").strip()
         existing_comp = dict(prev_payload.get("address_components") or {})
+        addr_label_re = re.compile(
+            r"^(?:địa\s+chỉ\s+giao\s+hàng(?:\s+là)?|dia\s+chi\s+giao\s+hang(?:\s+la)?|"
+            r"địa\s+chỉ\s+nhận\s+hàng(?:\s+là)?|dia\s+chi\s+nhan\s+hang(?:\s+la)?|"
+            r"địa\s+chỉ(?:\s+là)?|dia\s+chi(?:\s+la)?|"
+            r"giao\s+(?:về|đến|tới|tại|hàng\s+tại|hàng\s+ở|hàng\s+về)|"
+            r"nhận\s+(?:ở|tại))\s*[:,-]?\s*",
+            flags=re.IGNORECASE,
+        )
 
         if phone_m:
-            tail = clean_question[phone_m.end() :].strip(" ,:-")
+            tail = clean_question[phone_m.end() :].strip(" ,:-.")
             tail = re.sub(
                 r"\b(?:chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod)\b.*$",
                 "",
                 tail,
                 flags=re.IGNORECASE,
-            ).strip(" ,:-")
+            ).strip(" ,:-.")
+            tail = addr_label_re.sub("", tail).strip(" ,:-.")
             if tail:
                 addr_res = validate_address(tail)
                 if addr_res.is_valid:
@@ -885,13 +932,14 @@ class ChatService:
                 elif addr_res.error:
                     validation_notes.append(f"ĐỊA CHỈ CẦN BỔ SUNG: {addr_res.error}")
             elif pre_phone_addr and pre_phone_addr_res is not None and pre_phone_addr_res.is_valid:
-                patch["address"] = pre_phone_addr
+                clean_pre_addr = addr_label_re.sub("", pre_phone_addr).strip(" ,:-.")
+                patch["address"] = clean_pre_addr
                 merged_c = OrderDraftService.merge_address_components(
                     existing_comp, pre_phone_addr_res.address_components
                 )
                 patch["address_components"] = merged_c
                 validation_notes.append(
-                    f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {pre_phone_addr}"
+                    f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {clean_pre_addr}"
                 )
         elif has_order_intent or active_draft is not None:
             # Handle bare rural addresses (no Thôn/Xã/commas), leading name + address, or road hints
@@ -904,7 +952,8 @@ class ChatService:
                 "",
                 clean_question,
                 flags=re.IGNORECASE,
-            ).strip(" ,:-")
+            ).strip(" ,:-.")
+            cand_no_pay = addr_label_re.sub("", cand_no_pay).strip(" ,:-.")
             extracted_name, extracted_addr, extracted_addr_res = self._split_leading_name_and_address(
                 cand_no_pay,
                 need_name=not bool(prev_payload.get("customer_name")),
