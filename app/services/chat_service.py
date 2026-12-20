@@ -42,7 +42,10 @@ from app.services.escalation_service import (
     REASON_COMPLAINT,
     REASON_HUMAN_REQUEST,
     EscalationService,
+    detect_ambiguous_handoff_cancel,
     detect_direct_human_request,
+    detect_handoff_cancel_request,
+    detect_handoff_keep_waiting,
     ensure_escalation_notice,
     parse_escalation_marker,
 )
@@ -1772,6 +1775,61 @@ class ChatService:
                 max_age_hours=self.settings.chat_history_ttl_hours,
             )
 
+            if active_ho is not None and active_ho.get("status") == "pending_agent":
+                pending_ho_id = str(active_ho["id"])
+                pending_reply: str | None = None
+                pending_status_out: str = "pending_agent"
+                if detect_handoff_cancel_request(clean_question):
+                    self.handoff_service.close_handoff(
+                        team_id,
+                        pending_ho_id,
+                        closed_by=clean_user_id,
+                        reason="Khách hủy yêu cầu chờ nhân viên",
+                        actor_role="user",
+                    )
+                    pending_status_out = "closed"
+                    pending_reply = (
+                        f"Dạ em đã hủy yêu cầu chờ nhân viên hỗ trợ (Mã: {pending_ho_id}) theo ý anh/chị rồi ạ. "
+                        "Các thông tin đơn nháp (nếu có) vẫn được giữ nguyên. Anh/chị cần em tư vấn gì tiếp theo ạ?"
+                    )
+                elif detect_handoff_keep_waiting(clean_question):
+                    pending_reply = (
+                        f"Dạ em vẫn giữ nguyên yêu cầu chờ nhân viên hỗ trợ (Mã: {pending_ho_id}) cho anh/chị ạ. "
+                        "Hiện chưa có nhân viên tiếp nhận, trong lúc chờ em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé."
+                    )
+                elif detect_ambiguous_handoff_cancel(clean_question):
+                    pending_reply = (
+                        f"Dạ anh/chị cho em xác nhận lại: anh/chị muốn hủy yêu cầu chờ nhân viên hỗ trợ (Mã: {pending_ho_id}) "
+                        "hay muốn hủy đơn hàng nháp ạ?"
+                    )
+                if pending_reply is not None:
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_pending = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=pending_reply,
+                    )
+                    _record_metric(provider="none", model_name="handoff_pending_control")
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        answer=pending_reply,
+                        sources=[],
+                        escalated=(pending_status_out == "pending_agent"),
+                        handoff_id=pending_ho_id,
+                        handoff_status=pending_status_out,
+                        created_at=saved_pending["created_at"],
+                    )
+
             if detect_direct_human_request(clean_question):
                 escalation_reason = REASON_HUMAN_REQUEST
                 ho_error: str | None = None
@@ -1789,9 +1847,16 @@ class ChatService:
                         open_questions=[],
                         idempotency_key=event_id,
                         event_ids=event_ids,
+                        reuse_open_pending=True,
                     )
                     handoff_id = str(ho["id"])
-                    answer = f"{DIRECT_HUMAN_HANDOFF_REPLY} (Mã yêu cầu: {handoff_id})."
+                    if ho.get("duplicate"):
+                        answer = (
+                            f"Dạ yêu cầu hỗ trợ của anh/chị (Mã yêu cầu: {handoff_id}) vẫn đang ở trạng thái chờ nhân viên tiếp nhận ạ. "
+                            "Trong lúc chờ, em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé!"
+                        )
+                    else:
+                        answer = f"{DIRECT_HUMAN_HANDOFF_REPLY} (Mã yêu cầu: {handoff_id})."
                 except Exception:
                     ho_error = "handoff_db_error"
                     logger.exception(
@@ -1871,6 +1936,20 @@ class ChatService:
                 clean_question=clean_question,
                 history_messages=history_messages,
             )
+            if active_ho is not None and active_ho.get("status") == "pending_agent":
+                composed_prompt = (
+                    f"{composed_prompt}\n\n"
+                    "# TRẠNG THÁI CHỜ NHÂN VIÊN\n\n"
+                    f"Mã yêu cầu: {active_ho['id']}\n"
+                    "Trạng thái: pending_agent\n"
+                    "Nhân viên: Chưa có nhân viên tiếp nhận.\n\n"
+                    "Quy tắc:\n"
+                    "- Không được nói rằng nhân viên đã kết nối hoặc đã tiếp nhận.\n"
+                    "- Được tiếp tục tư vấn sản phẩm và chính sách.\n"
+                    "- Được hỗ trợ khách tạo đơn trong phạm vi cho phép.\n"
+                    "- Không được tự đóng yêu cầu hỗ trợ.\n"
+                    "- Khi khách hỏi trạng thái, phải thông báo đúng trạng thái thực tế và mã yêu cầu trên."
+                )
 
             small_talk_kind = self._classify_small_talk(clean_question)
             is_phone_only = self._is_phone_only_message(clean_question)
@@ -2415,6 +2494,7 @@ class ChatService:
                             open_questions=decision_res.missing_information,
                             idempotency_key=event_id,
                             event_ids=event_ids,
+                            reuse_open_pending=True,
                         )
                         handoff_id = str(ho["id"])
                         handoff_answer = (

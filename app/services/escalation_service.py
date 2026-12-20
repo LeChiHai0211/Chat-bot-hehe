@@ -53,6 +53,22 @@ _DIRECT_HUMAN_REQUEST_PHRASES: tuple[str, ...] = (
     "ket noi nhan vien",
     "kết nối với nhân viên",
     "ket noi voi nhan vien",
+    "kết nối tôi với nhân viên",
+    "ket noi toi voi nhan vien",
+    "kết nối em với nhân viên",
+    "ket noi em voi nhan vien",
+    "kết nối anh với nhân viên",
+    "ket noi anh voi nhan vien",
+    "kết nối chị với nhân viên",
+    "ket noi chi voi nhan vien",
+    "kết nối mình với nhân viên",
+    "ket noi minh voi nhan vien",
+    "cần nhân viên hỗ trợ",
+    "can nhan vien ho tro",
+    "cho tôi nói chuyện với người thật",
+    "cho toi noi chuyen voi nguoi that",
+    "cho tôi gặp người thật",
+    "cho toi gap nguoi that",
     "chuyển nhân viên",
     "chuyen nhan vien",
     "chuyển cho nhân viên",
@@ -119,7 +135,74 @@ def detect_direct_human_request(question: str) -> bool:
     normalized = " ".join(question.strip().lower().split())
     if _IDENTITY_EXCLUSION_RE.search(normalized):
         return False
+    if detect_handoff_cancel_request(question):
+        return False
     return any(phrase in normalized for phrase in _DIRECT_HUMAN_REQUEST_PHRASES)
+
+
+def detect_handoff_cancel_request(question: str) -> bool:
+    """Return True when customer explicitly cancels a pending human-support request (not an order)."""
+    if not question or not question.strip():
+        return False
+    from app.services.rag_service import strip_vietnamese_accents
+
+    ascii_norm = " ".join(strip_vietnamese_accents(question).lower().split())
+    if any(k in ascii_norm for k in ("huy don", "bo don", "huy san pham", "bo san pham")):
+        return False
+    cancel_phrases = (
+        "khong can nhan vien nua",
+        "thoi khong can nhan vien",
+        "khong can gap nhan vien",
+        "huy yeu cau ho tro",
+        "huy ho tro",
+        "huy gap nhan vien",
+        "khong can chuyen nhan vien",
+        "huy chuyen nhan vien",
+        "tu tu van voi chatbot",
+        "tu van voi bot duoc roi",
+        "chatbot tu van tiep di",
+        "khong can nguoi that nua",
+    )
+    return any(p in ascii_norm for p in cancel_phrases)
+
+
+def detect_handoff_keep_waiting(question: str) -> bool:
+    """Return True when customer explicitly confirms keeping the pending handoff open."""
+    if not question or not question.strip():
+        return False
+    from app.services.rag_service import strip_vietnamese_accents
+
+    ascii_norm = " ".join(strip_vietnamese_accents(question).lower().split())
+    keep_phrases = (
+        "van muon cho nhan vien",
+        "van muon nhan vien",
+        "van can nhan vien",
+        "tiep tuc cho nhan vien",
+        "cho nhan vien xac nhan",
+        "van cho nhan vien",
+    )
+    return any(p in ascii_norm for p in keep_phrases)
+
+
+def detect_ambiguous_handoff_cancel(question: str) -> bool:
+    """Return True for ambiguous cancel wording ('thôi không cần nữa') while handoff is pending."""
+    if not question or not question.strip():
+        return False
+    if detect_handoff_cancel_request(question):
+        return False
+    from app.services.rag_service import strip_vietnamese_accents
+
+    ascii_norm = " ".join(strip_vietnamese_accents(question).lower().strip(" .!?").split())
+    if any(k in ascii_norm for k in ("don hang", "don nay", "san pham")):
+        return False
+    return ascii_norm in {
+        "thoi khong can nua",
+        "khong can nua",
+        "thoi khoi",
+        "thoi khoi di",
+        "huy di",
+        "thoi huy",
+    }
 
 
 def parse_escalation_marker(text: str) -> tuple[str, EscalationReason | None]:
