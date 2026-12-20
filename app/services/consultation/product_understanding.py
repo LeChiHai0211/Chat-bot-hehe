@@ -352,11 +352,21 @@ class AliasMatcher:
                         reasons.append(f"name_tokens:{','.join(sorted(p_overlap))}")
                         has_direct_match = True
                 elif d_overlap:
-                    d_ratio = len(d_overlap) / max(1, len(corrected_terms))
-                    if not reasons and len(corrected_terms) >= 2 and ((len(d_overlap) < 2 and d_ratio < 0.5) or d_ratio < 0.25):
+                    desc_stopwords = {
+                        "toi", "minh", "anh", "chi", "ban", "cho", "nay", "the", "nao",
+                        "co", "la", "cua", "va", "hay", "duoc", "khong", "gi", "voi",
+                        "them", "lai", "rat", "tot", "nhu", "lam", "xem", "can", "bi",
+                        "hon", "nhieu", "thu", "thich", "dang", "hoc", "choi", "biet",
+                        "nguoi", "dung", "moi", "ngay", "hom", "con", "khi", "tu",
+                    }
+                    meaningful_d = {t for t in d_overlap if len(t) >= 3 and t not in desc_stopwords}
+                    if not meaningful_d:
+                        continue
+                    d_ratio = len(meaningful_d) / max(1, len(corrected_terms))
+                    if not reasons and len(corrected_terms) >= 2 and (len(meaningful_d) < 2 or d_ratio < 0.35):
                         continue
                     score += 0.25 * d_ratio
-                    reasons.append(f"desc_tokens:{','.join(sorted(d_overlap))}")
+                    reasons.append(f"desc_tokens:{','.join(sorted(meaningful_d))}")
 
             if entities.product_line and c.product_line.lower() == entities.product_line.lower():
                 score += 0.25
@@ -552,13 +562,6 @@ class ProductContextResolver:
         conversation_context: dict[str, Any] | None,
     ) -> tuple[list[ProductCandidate], bool, str | None]:
         """Return (resolved_candidates, missing_context, clarification_question)."""
-        if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
-            return [], False, None
-
-        # If user explicitly named a new product line or full spec, treat as topic shift (don't force old product)
-        if entities.product_line or (entities.volume_ml and entities.keywords) or (entities.weight_g and entities.keywords):
-            return [], False, None
-
         ctx = conversation_context or {}
         mentioned_ids = [str(x) for x in ctx.get("mentioned_products", []) if x]
         selected_id = str(ctx.get("selected_product_id") or "")
@@ -572,6 +575,40 @@ class ProductContextResolver:
             if p.product_id not in seen:
                 seen.add(p.product_id)
                 unique_prior.append(p)
+
+        if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
+            if not unique_prior:
+                return [], False, None
+            if entities.product_line or entities.volume_ml or entities.weight_g:
+                return [], False, None
+            other_family_markers = (
+                "rong nho", "thach", "che yen", "nuoc yen", "khanest",
+                "okinawa", "kids", "yem", "saffron", "dong trung", "nhan sam",
+            )
+            if any(m in entities.normalized_ascii for m in other_family_markers):
+                return [], False, None
+            pkg_match = [
+                p for p in unique_prior
+                if entities.package_form and p.attributes.get("package_form") == entities.package_form
+            ]
+            is_qty_price_followup = bool(
+                re.search(
+                    r"\b(?:bao nhieu|may\s+(?:tho|hu|chen|hop|loc)|can\s+(?:du\s+)?\d+|"
+                    r"mua\s+(?:bao nhieu|may)|tang\s+(?:bao nhieu|may)|tong\s+(?:cong|tien|nhan))\b",
+                    entities.normalized_ascii,
+                )
+            )
+            if pkg_match:
+                return pkg_match, False, None
+            if is_qty_price_followup:
+                if selected_id and selected_id in by_id:
+                    return [by_id[selected_id]], False, None
+                return unique_prior, False, None
+            return [], False, None
+
+        # If user explicitly named a new product line or full spec, treat as topic shift (don't force old product)
+        if entities.product_line or (entities.volume_ml and entities.keywords) or (entities.weight_g and entities.keywords):
+            return [], False, None
 
         if "loai con lai" in entities.referential_markers and len(unique_prior) >= 2:
             # Prefer the non-selected mentioned product
@@ -671,6 +708,18 @@ class ProductUnderstandingService:
                 pool = list(all_products)
 
         filtered, matched_attrs, unmatched_attrs = AttributeMatcher.apply(pool, entities)
+
+        if (
+            not filtered
+            and not ctx_candidates
+            and pool
+            and all(
+                c.matched_reasons and all(r.startswith("desc_tokens:") for r in c.matched_reasons)
+                for c in pool
+            )
+            and (entities.package_form or entities.volume_ml or entities.weight_g or entities.target_audience)
+        ):
+            filtered, matched_attrs, unmatched_attrs = AttributeMatcher.apply(list(all_products), entities)
 
         if not filtered:
             notes = ["never_conclude_not_sold"]

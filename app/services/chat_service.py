@@ -2273,10 +2273,24 @@ class ChatService:
                                     or clean_question[:80]
                                 )
                             )
-                            new_selected = (
+                            is_desc_only_match = bool(
+                                pu_res.matched_product is not None
+                                and pu_res.matched_product.matched_reasons
+                                and all(r.startswith("desc_tokens:") for r in pu_res.matched_product.matched_reasons)
+                            )
+                            new_selected: str | None = (
                                 pu_res.matched_product.product_id
-                                if pu_res.status == "matched" and pu_res.matched_product is not None
-                                else ""
+                                if (
+                                    pu_res.status == "matched"
+                                    and pu_res.matched_product is not None
+                                    and not is_desc_only_match
+                                )
+                                else None
+                            )
+                            new_mentioned = (
+                                []
+                                if (pu_res.status == "not_found_in_verified_catalog" or is_desc_only_match)
+                                else [c.product_id for c in pu_res.candidates[:3]]
                             )
                             pending_q_list: list[str] = []
                             if pu_res.clarification_question:
@@ -2288,8 +2302,8 @@ class ChatService:
                                 clean_user_id,
                                 clean_conv_id,
                                 current_intent=new_intent,
-                                current_topic=new_topic,
-                                mentioned_products=[c.product_id for c in pu_res.candidates[:3]],
+                                current_topic=new_topic if new_mentioned else None,
+                                mentioned_products=new_mentioned,
                                 selected_product_id=new_selected,
                                 pending_questions=pending_q_list,
                                 summary=f"{pu_res.status}: {new_topic}",
