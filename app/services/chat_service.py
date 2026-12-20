@@ -1629,6 +1629,56 @@ class ChatService:
 
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
+            active_ho: dict[str, Any] | None = None
+            try:
+                active_ho = self.handoff_service.get_active_handoff(
+                    team_id,
+                    clean_user_id,
+                    clean_conv_id,
+                )
+            except Exception:
+                logger.debug("Could not inspect active handoff state", exc_info=True)
+
+            if active_ho is not None and active_ho.get("status") == "accepted":
+                saved_user = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                try:
+                    with self.db._lock:
+                        conn = self.db._connect()
+                        try:
+                            HandoffService._insert_event(
+                                conn,
+                                team_id=team_id,
+                                handoff_id=str(active_ho["id"]),
+                                event_type="customer_message_while_accepted",
+                                actor_role="user",
+                                actor_id=clean_user_id,
+                                detail=clean_question[:200],
+                            )
+                            conn.commit()
+                        finally:
+                            self.db._close_conn(conn)
+                except Exception:
+                    logger.debug("Could not record handoff customer message event", exc_info=True)
+                _record_metric(provider="none", model_name="handoff_paused")
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer="",
+                    sources=[],
+                    escalated=True,
+                    handoff_id=str(active_ho["id"]),
+                    handoff_status="accepted",
+                    handoff_taken_over=True,
+                    created_at=saved_user["created_at"],
+                )
+
             is_brand_new = not self.db.has_any_messages(
                 team_id,
                 clean_user_id,
@@ -2720,6 +2770,43 @@ class ChatService:
                 )
                 if not is_safe:
                     answer = guarded_answer
+
+            # Fencing re-check: if a staff member accepted takeover while LLM was generating,
+            # persist ONLY the customer message and suppress the AI reply.
+            try:
+                post_ho = self.handoff_service.get_active_handoff(
+                    team_id,
+                    clean_user_id,
+                    clean_conv_id,
+                )
+            except Exception:
+                post_ho = None
+            if post_ho is not None and post_ho.get("status") == "accepted":
+                saved_user = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                _record_metric(
+                    provider=used_provider,
+                    model_name=used_model,
+                    fallback_used=used_fallback,
+                    error_type="handoff_takeover_suppressed",
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer="",
+                    sources=[],
+                    escalated=True,
+                    handoff_id=str(post_ho["id"]),
+                    handoff_status="accepted",
+                    handoff_taken_over=True,
+                    created_at=saved_user["created_at"],
+                )
 
             self.db.append_message(
                 team_id=team_id,

@@ -172,7 +172,8 @@ class MessengerDispatcher:
                     event_id=batch_event_id,
                     event_ids=batch_event_ids or None,
                 )
-                self.send_text(sender_id, reply.answer)
+                if not reply.handoff_taken_over and reply.answer.strip():
+                    self.send_text(sender_id, reply.answer)
                 return
 
             reply = self.chat_service.chat(
@@ -183,4 +184,5 @@ class MessengerDispatcher:
                 event_id=batch_event_id,
                 event_ids=batch_event_ids or None,
             )
-            self.send_text(sender_id, reply.answer)
+            if not reply.handoff_taken_over and reply.answer.strip():
+                self.send_text(sender_id, reply.answer)

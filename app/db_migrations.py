@@ -413,6 +413,44 @@ def _migration_006_orders_draft_order_id(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_007_handoff_takeover_and_events(conn: sqlite3.Connection) -> None:
+    """Add staff takeover metadata columns to handoff_requests and handoff_events audit table."""
+    existing_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(handoff_requests)").fetchall()
+    }
+    for col_name, col_def in (
+        ("accepted_by", "TEXT"),
+        ("accepted_at", "TEXT"),
+        ("closed_by", "TEXT"),
+        ("closed_at", "TEXT"),
+        ("close_reason", "TEXT"),
+    ):
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE handoff_requests ADD COLUMN {col_name} {col_def}")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS handoff_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            handoff_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            actor_id TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_handoff_events_team_ho
+            ON handoff_events (team_id, handoff_id, id)
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
@@ -420,6 +458,7 @@ MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("004", "handoff_requests", _migration_004_handoff_requests),
     ("005", "tool_execution_lease", _migration_005_tool_execution_lease),
     ("006", "orders_draft_order_id", _migration_006_orders_draft_order_id),
+    ("007", "handoff_takeover_and_events", _migration_007_handoff_takeover_and_events),
 ]
 
 
