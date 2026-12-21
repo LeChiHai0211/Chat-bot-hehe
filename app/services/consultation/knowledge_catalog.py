@@ -639,6 +639,120 @@ class KnowledgeCatalogService:
                     value_b="Công ty TNHH DT Food",
                 )
 
+            # Parse multi-line product document (new CTKM T12/2026 format)
+            if "Tên sản phẩm:" in content and "Mã hàng (SKU):" in content:
+                fields_ml: dict[str, str] = {}
+                for raw_line in content.splitlines():
+                    for seg in raw_line.split("|"):
+                        if ":" in seg:
+                            k, v = seg.split(":", 1)
+                            fields_ml[k.strip()] = v.strip()
+
+                prod_name = fields_ml.get("Tên sản phẩm", "")
+                if prod_name:
+                    sku = fields_ml.get("Mã hàng (SKU)") or None
+                    if sku in {"—", "-", ""}:
+                        sku = None
+                    barcode = fields_ml.get("Barcode", "")
+                    if barcode in {"—", "-"}:
+                        barcode = ""
+                    spec = fields_ml.get("Quy cách đóng gói", "") or fields_ml.get("Quy cách", "")
+                    product_line = fields_ml.get("Dòng sản phẩm", "") or _detect_product_line(prod_name)
+                    pkg_form = _detect_package_form(prod_name, spec)
+
+                    attrs = {
+                        k: v
+                        for k, v in {
+                            "spec": spec,
+                            "package_form": pkg_form,
+                            "product_line_detail": fields_ml.get("Dòng sản phẩm", ""),
+                            "ingredients": fields_ml.get("Thành phần chính", ""),
+                            "target_audience": fields_ml.get("Đối tượng phù hợp", ""),
+                            "usage": fields_ml.get("Hướng dẫn sử dụng & Bảo quản", ""),
+                        }.items()
+                        if v
+                    }
+                    pid = self.upsert_product(
+                        team_id=team_id,
+                        name=prod_name,
+                        sku=sku,
+                        barcode=barcode,
+                        category=_detect_product_line(prod_name),
+                        product_kind=_detect_product_kind(prod_name, spec),
+                        product_line=_detect_product_line(prod_name),
+                        spec_unit=spec or pkg_form,
+                        source_ref=source,
+                        attributes=attrs,
+                        aliases=[prod_name, pkg_form] if pkg_form else [prod_name],
+                        bump_version=False,
+                    )
+                    if sku:
+                        sku_to_id[sku] = pid
+                    stats["products_processed"] += 1
+
+                    retail_str = (
+                        fields_ml.get("Giá bán lẻ (đã bao gồm VAT)")
+                        or fields_ml.get("Giá bán lẻ (VNĐ)")
+                        or ""
+                    )
+                    retail_vnd = _parse_vnd(retail_str)
+                    if retail_vnd:
+                        self.upsert_price_rule(
+                            team_id=team_id,
+                            product_id=pid,
+                            price_type="retail_vat",
+                            spec_unit=pkg_form or "đơn vị",
+                            amount_vnd=retail_vnd,
+                            vat_included=True,
+                            valid_from="2026-12-01",
+                            valid_to="2026-12-31",
+                            source_ref=source,
+                        )
+                        stats["prices_processed"] += 1
+
+                    case_str = (
+                        fields_ml.get("Giá thùng (đã bao gồm VAT)")
+                        or fields_ml.get("Giá thùng VAT (VNĐ)")
+                        or ""
+                    )
+                    case_vnd = _parse_vnd(case_str)
+                    if case_vnd and spec:
+                        self.upsert_price_rule(
+                            team_id=team_id,
+                            product_id=pid,
+                            price_type="case_vat",
+                            spec_unit=spec,
+                            amount_vnd=case_vnd,
+                            vat_included=True,
+                            valid_from="2026-12-01",
+                            valid_to="2026-12-31",
+                            source_ref=source,
+                        )
+                        stats["prices_processed"] += 1
+
+                    promo_text = next(
+                        (v for k, v in fields_ml.items() if k.lower().startswith("khuyến mãi")),
+                        "",
+                    )
+                    if (
+                        promo_text
+                        and promo_text not in {"—", "-", "Không", "Không áp dụng"}
+                        and "mã bổ sung" not in promo_text.lower()
+                        and "chưa có trong bảng" not in promo_text.lower()
+                    ):
+                        self.upsert_promotion(
+                            team_id=team_id,
+                            title=f"CTKM T12/2026 - {sku or prod_name}",
+                            description=promo_text,
+                            product_id=pid,
+                            conditions=promo_text,
+                            valid_from="2026-12-01",
+                            valid_to="2026-12-31",
+                            source_ref=source,
+                        )
+                        stats["promotions_processed"] += 1
+                    continue
+
             # Extract MỤC II product lines
             for line in content.splitlines():
                 line_s = line.strip()
@@ -796,16 +910,23 @@ class KnowledgeCatalogService:
                         )
                         stats["promotions_processed"] += 1
 
-            if "DT-YS70" in content and "chưa có trong bảng CTKM T12/2026" in content:
+            if "DT-YS70" in content and any(
+                p in content
+                for p in (
+                    "chưa có trong bảng CTKM T12/2026",
+                    "chưa nằm trong bảng CTKM T12/2026",
+                    "chưa áp dụng CTKM T12/2026",
+                )
+            ):
                 self.record_conflict(
                     team_id=team_id,
                     entity_type="promotion",
                     entity_ref="DT-YS70",
                     conflict_reason="Mã bổ sung chưa có trong bảng CTKM T12/2026 chính thức",
-                    source_a=f"{source}#MUC_II",
+                    source_a=source,
                     value_a="DTNest Đường phèn Nhân sâm 70ml (DT-YS70)",
-                    source_b=f"{source}#MUC_III_note",
-                    value_b="Chưa có trong bảng CTKM T12/2026",
+                    source_b=source,
+                    value_b="Chưa nằm trong bảng CTKM T12/2026",
                 )
 
         stats["conflicts_detected"] = len(self.list_conflicts(team_id, status="pending_verification"))
