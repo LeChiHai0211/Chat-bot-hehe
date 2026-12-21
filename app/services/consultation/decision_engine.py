@@ -331,7 +331,16 @@ class ResponseDecisionEngine:
                     f"Tổng thực nhận {computed_bd.total_delivered_quantity}, "
                     f"Đơn giá {computed_bd.unit_price_vnd:,}đ, Tổng thanh toán {computed_bd.total_payable_vnd:,}đ."
                 )
-                unit_label = mp.attributes.get("package_form") or mp.spec_unit or "sản phẩm"
+                sku_u = (mp.sku or "").upper()
+                name_l = (mp.name or "").lower()
+                if "L6" in sku_u or "L4" in sku_u or "L10" in sku_u or "lốc" in name_l:
+                    unit_label = "lốc"
+                elif sku_u.endswith("HQ") or "hộp quà" in name_l:
+                    unit_label = "hộp"
+                elif "khay" in name_l:
+                    unit_label = "khay"
+                else:
+                    unit_label = mp.attributes.get("package_form") or mp.spec_unit or "sản phẩm"
                 if computed_bd.gift_quantity > 0:
                     promo_desc = ", ".join(computed_bd.applied_promotion_names) or "CTKM hiện hành"
                     calc_fallback_reply = (

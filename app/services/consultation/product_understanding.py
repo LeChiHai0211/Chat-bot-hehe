@@ -552,7 +552,46 @@ class ProductContextResolver:
         conversation_context: dict[str, Any] | None,
     ) -> tuple[list[ProductCandidate], bool, str | None]:
         """Return (resolved_candidates, missing_context, clarification_question)."""
-        if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
+        ctx_early = conversation_context or {}
+        selected_id_early = str(ctx_early.get("selected_product_id") or "")
+        selected_prod_early = next((p for p in all_products if p.product_id == selected_id_early), None)
+        selected_name_ascii = (
+            strip_vietnamese_accents(selected_prod_early.name).lower()
+            if selected_prod_early is not None
+            else ""
+        )
+        msg_ascii = entities.normalized_ascii or ""
+
+        flavor_keywords = (
+            "dong trung", "tre em", "khong duong", "duong phen", "tu vi",
+            "che yen", "rong nho", "thach", "baby joy", "sua yen",
+        )
+        # Chỉ coi là đổi món nếu khách nhắc tới dòng/vị khác với sản phẩm đang chọn
+        switched_flavor = any(
+            kw in msg_ascii and kw not in selected_name_ascii
+            for kw in flavor_keywords
+        )
+        asked_general_menu = any(
+            w in msg_ascii
+            for w in (
+                "menu", "bang gia", "co nhung loai", "loai khac",
+                "dong khac", "san pham khac", "ban gi", "con loai nao",
+            )
+        )
+        is_topic_switch = bool(
+            entities.product_line
+            or entities.target_audience
+            or getattr(entities, "sku", None)
+            or switched_flavor
+            or asked_general_menu
+        )
+        keep_active_product = bool(selected_id_early) and not is_topic_switch
+
+        if (
+            not entities.referential_markers
+            and entities.upgrade_hint != "cao_cap"
+            and not keep_active_product
+        ):
             return [], False, None
 
         # If user explicitly named a new product line or full spec, treat as topic shift (don't force old product)
