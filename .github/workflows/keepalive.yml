@@ -1,0 +1,93 @@
+name: Render Keep-Alive
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      service_url:
+        description: "Optional Render service URL override (e.g. https://dt-chatbot-api.onrender.com)"
+        required: false
+        type: string
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      RENDER_SERVICE_URL: ${{ inputs.service_url || vars.RENDER_SERVICE_URL || secrets.RENDER_SERVICE_URL }}
+      KEEPALIVE_PATH: ${{ vars.KEEPALIVE_PATH || '/health' }}
+    steps:
+      - name: Ping Render health endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          trim() {
+            local value="$1"
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            printf '%s' "${value}"
+          }
+
+          raw_url="$(trim "${RENDER_SERVICE_URL:-}")"
+          if [ -z "${raw_url}" ]; then
+            echo "RENDER_SERVICE_URL is not set; skipping keep-alive ping."
+            echo "To enable, set Repository Variable or Secret RENDER_SERVICE_URL (e.g. https://dt-chatbot-api.onrender.com) in Settings -> Secrets and variables -> Actions."
+            exit 0
+          fi
+
+          if [[ ! "${raw_url}" =~ ^https?:// ]]; then
+            echo "Error: RENDER_SERVICE_URL must start with http:// or https://" >&2
+            exit 1
+          fi
+
+          raw_path="$(trim "${KEEPALIVE_PATH:-}")"
+          if [ -z "${raw_path}" ]; then
+            raw_path="/health"
+          fi
+          while [[ "${raw_path}" == //* ]]; do
+            raw_path="${raw_path#/}"
+          done
+          if [[ "${raw_path}" != /* ]]; then
+            raw_path="/${raw_path}"
+          fi
+
+          scheme="${raw_url%%://*}://"
+          scheme_and_rest="${raw_url#*://}"
+          authority="${scheme_and_rest%%[/?#]*}"
+          tail_part="${scheme_and_rest#"${authority}"}"
+          path_part="${tail_part%%[?#]*}"
+          suffix_part="${tail_part#"${path_part}"}"
+
+          if [ -z "${authority}" ]; then
+            echo "Error: RENDER_SERVICE_URL is missing a hostname." >&2
+            exit 1
+          fi
+
+          if [ -z "${path_part}" ] || [ "${path_part}" = "/" ]; then
+            target_url="${scheme}${authority}${raw_path}${suffix_part}"
+          else
+            target_url="${raw_url}"
+          fi
+
+          echo "Pinging ${target_url} ..."
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --max-time 60 \
+            --retry 2 \
+            --retry-delay 5 \
+            --retry-all-errors \
+            --user-agent "github-actions-keepalive/1.0" \
+            --write-out "\nHTTP %{http_code} in %{time_total}s\n" \
+            "${target_url}"

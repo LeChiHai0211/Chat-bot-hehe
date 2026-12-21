@@ -23,7 +23,7 @@ async def root_info(request: Request) -> dict[str, str]:
     }
 
 
-@router.get("/health")
+@router.api_route("/health", methods=["GET", "HEAD"])
 async def health_check() -> dict[str, str]:
     """Liveness check: confirms the FastAPI process is responsive."""
     return {"status": "ok"}
@@ -62,9 +62,11 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
 
     outbox_worker = getattr(request.app.state, "outbox_worker", None)
     msg_worker = getattr(request.app.state, "messenger_queue_worker", None)
+    keepalive_worker = getattr(request.app.state, "keepalive_worker", None)
     checks["workers"] = {
         "outbox_running": bool(outbox_worker and outbox_worker.is_running()),
         "messenger_running": bool(msg_worker and msg_worker.is_running()),
+        "keepalive_running": bool(keepalive_worker and keepalive_worker.is_running()),
     }
 
     startup_warmup = getattr(request.app.state, "startup_warmup", None)
