@@ -152,7 +152,11 @@ def build_products() -> list[dict]:
     }
 
     def get_detail(sku: str):
-        for prefix in ["KN-YDP", "KN-YKT", "KN-YKC", "DT-YDP", "DT-YK", "DT-YKD", "DT-YTV", "DT-YDT", "DT-STK", "DT-YS"]:
+        for prefix in sorted(
+            ["KN-YDP", "KN-YKT", "KN-YKC", "DT-YDP", "DT-YK", "DT-YKD", "DT-YTV", "DT-YDT", "DT-STK", "DT-YS"],
+            key=len,
+            reverse=True,
+        ):
             if sku.startswith(prefix) or sku.startswith("B" + prefix):
                 return line_details[prefix]
         if sku == "DT-YT800":
