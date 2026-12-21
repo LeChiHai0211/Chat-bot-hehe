@@ -1,18 +1,58 @@
-﻿import pandas as pd
+"""Import company policies, products, and FAQs into the Knowledge API using openpyxl."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+from pathlib import Path
+import sys
+
+from openpyxl import load_workbook
 import requests
 
-# ================= CẤU HÌNH =================
-FAQ_FILE = "FAQ_DTFood_Cleaned.xlsx"
-FAQ_SHEET = "FAQ_Sach"
-API_URL = "http://localhost:8000/v1/knowledge"
-HEADERS = {
-    "X-API-Key": "dtfood-app-key-2026",
-    "Authorization": "Bearer dtfood-app-key-2026",
-    "Content-Type": "application/json; charset=utf-8",
-}
+DEFAULT_FAQ_FILE = "FAQ_DTFood_Cleaned.xlsx"
+DEFAULT_FAQ_SHEET = "FAQ_Sach"
+DEFAULT_API_URL = "http://localhost:8000/v1/knowledge"
+DEFAULT_TIMEOUT = 180
 
-DRY_RUN = False   # Đặt True để kiểm tra trước; đổi thành False để nạp thật
-# ============================================
+
+def load_dotenv_file(env_path: Path = Path(".env")) -> None:
+    """Load simple KEY=VALUE pairs from .env without overriding existing env vars."""
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def build_headers(api_key: str) -> dict[str, str]:
+    if not api_key:
+        raise SystemExit(
+            "Thiếu APP_API_KEY. Hãy đặt trong biến môi trường / file .env hoặc truyền --api-key."
+        )
+    return {
+        "X-API-Key": api_key,
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+
+
+def clean_val(val: object) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and math.isnan(val):
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return "" if s.lower() == "nan" else s
 
 
 def build_company_and_policies() -> list[dict]:
@@ -248,74 +288,164 @@ def build_products() -> list[dict]:
     return products
 
 
-def build_faqs() -> list[dict]:
-    df = pd.read_excel(FAQ_FILE, sheet_name=FAQ_SHEET)
-    faqs = []
-    for _, row in df.iterrows():
-        q = str(row.get("Câu hỏi khách hàng", "")).strip()
-        a = str(row.get("Câu trả lời", "")).strip()
-        topic = str(row.get("Chủ đề", "")).strip()
-        trap = str(row.get("Đánh dấu câu bẫy", "")).strip()
-        trap_type = str(row.get("Loại câu bẫy", "")).strip()
-        note = str(row.get("Ghi chú xử lý", "")).strip()
+def build_faqs(faq_file: Path, faq_sheet: str) -> list[dict]:
+    wb = load_workbook(filename=faq_file, data_only=True, read_only=True)
+    try:
+        if faq_sheet not in wb.sheetnames:
+            raise SystemExit(f"Không tìm thấy sheet '{faq_sheet}' trong {faq_file}.")
+        ws = wb[faq_sheet]
+        rows_iter = ws.iter_rows(values_only=True)
+        header_row = next(rows_iter, None)
+        if not header_row:
+            return []
+        headers = [clean_val(h) for h in header_row]
 
-        if not q or q.lower() == "nan" or not a or a.lower() == "nan":
-            continue
+        faqs: list[dict] = []
+        for raw_row in rows_iter:
+            row = {
+                headers[i]: clean_val(raw_row[i]) if i < len(raw_row) else ""
+                for i in range(len(headers))
+                if headers[i]
+            }
+            q = row.get("Câu hỏi khách hàng", "")
+            a = row.get("Câu trả lời", "")
+            topic = row.get("Chủ đề", "")
+            trap = row.get("Đánh dấu câu bẫy", "")
+            trap_type = row.get("Loại câu bẫy", "")
+            note = row.get("Ghi chú xử lý", "")
 
-        lines = [
-            f"Chủ đề: {topic}",
-            f"Câu hỏi khách hàng thường gặp: {q}",
-            f"Câu trả lời chuẩn: {a}",
-        ]
-        if trap and trap.lower() not in ("không", "nan"):
-            lines.append(f"Lưu ý câu hỏi bẫy ({trap_type}): {note}")
+            if not q or not a:
+                continue
 
-        faqs.append({
-            "title": f"FAQ ({topic}): {q[:70]}",
-            "content": "\n".join(lines),
-            "item_type": "faq",
-            "category": "faq",
-            "tags": ["faq", topic.lower()],
-            "source": FAQ_FILE,
-            "is_active": True,
-        })
-    return faqs
+            lines = [
+                f"Chủ đề: {topic}",
+                f"Câu hỏi khách hàng thường gặp: {q}",
+                f"Câu trả lời chuẩn: {a}",
+            ]
+            if trap and trap.lower() not in ("không", "nan"):
+                lines.append(f"Lưu ý câu hỏi bẫy ({trap_type}): {note}")
+
+            faqs.append(
+                {
+                    "title": f"FAQ ({topic}): {q[:70]}",
+                    "content": "\n".join(lines),
+                    "item_type": "faq",
+                    "category": "faq",
+                    "tags": ["faq", topic.lower()],
+                    "source": faq_file.name,
+                    "is_active": True,
+                }
+            )
+        return faqs
+    finally:
+        wb.close()
 
 
-def main():
-    all_items = []
+def get_existing_titles(api_url: str, headers: dict[str, str], timeout: int) -> set[str]:
+    titles: set[str] = set()
+    offset = 0
+    while True:
+        resp = requests.get(
+            f"{api_url}?limit=200&offset={offset}",
+            headers=headers,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        items = data.get("items", [])
+        if not items:
+            break
+        for it in items:
+            t = it.get("title", "")
+            if t:
+                titles.add(t)
+        offset += len(items)
+    return titles
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Import dữ liệu doanh nghiệp, sản phẩm và FAQ vào Knowledge API.")
+    parser.add_argument("--faq-file", default=DEFAULT_FAQ_FILE, help="Đường dẫn file Excel FAQ.")
+    parser.add_argument("--faq-sheet", default=DEFAULT_FAQ_SHEET, help="Tên sheet FAQ.")
+    parser.add_argument("--api-url", default=None, help="API URL (mặc định đọc env API_URL).")
+    parser.add_argument("--api-key", default=None, help="API key (mặc định đọc env APP_API_KEY).")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="HTTP timeout (giây).")
+    parser.add_argument("--resume", action="store_true", help="Chỉ nạp các mục chưa tồn tại trên server.")
+    parser.add_argument("--dry-run", action="store_true", help="Chỉ xem trước, không gửi dữ liệu lên API.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    load_dotenv_file()
+    args = parse_args()
+
+    api_url = (args.api_url or os.getenv("API_URL") or DEFAULT_API_URL).rstrip("/")
+    api_key = args.api_key or os.getenv("APP_API_KEY", "")
+
+    all_items: list[dict] = []
     all_items.extend(build_company_and_policies())
     all_items.extend(build_products())
-    all_items.extend(build_faqs())
+    all_items.extend(build_faqs(Path(args.faq_file), args.faq_sheet))
 
     print(f"Tổng số bản ghi chuẩn bị nạp: {len(all_items)}")
-    by_cat = {}
+    by_cat: dict[str, int] = {}
     for it in all_items:
-        by_cat[it["category"]] = by_cat.get(it["category"], 0) + 1
+        cat = str(it.get("category", "other"))
+        by_cat[cat] = by_cat.get(cat, 0) + 1
     for cat, cnt in by_cat.items():
         print(f"  - Category '{cat}': {cnt} mục")
 
-    if DRY_RUN:
-        print("\n--- XEM TRƯỚC MẪU SẢN PHẨM ĐẦU TIÊN ---")
-        sample = next(x for x in all_items if x["category"] == "product")
-        print(sample["title"])
-        print(sample["content"])
-        print("\n[CHẾ ĐỘ DRY_RUN]: Chưa gửi dữ liệu lên API. Đổi DRY_RUN = False để nạp thật.")
-        return
+    if args.resume:
+        headers = build_headers(api_key)
+        existing = get_existing_titles(api_url, headers, args.timeout)
+        before = len(all_items)
+        all_items = [it for it in all_items if it["title"] not in existing]
+        print(f"Đã có trên server: {before - len(all_items)} | Cần nạp bù: {len(all_items)}")
 
-    success, failed = 0, 0
+    if args.dry_run:
+        sample = next((x for x in all_items if x.get("category") == "product"), all_items[0] if all_items else None)
+        if sample:
+            print("\n--- XEM TRƯỚC MẪU ĐẦU TIÊN ---")
+            print(sample["title"])
+            print(sample["content"])
+        print("\n[CHẾ ĐỘ DRY_RUN]: Chưa gửi dữ liệu lên API.")
+        return 0
+
+    if not all_items:
+        print("Không có mục mới nào cần nạp.")
+        return 0
+
+    headers = build_headers(api_key)
+    success = 0
+    failed = 0
+    timed_out = 0
+
     for idx, payload in enumerate(all_items, start=1):
-        resp = requests.post(API_URL, headers=HEADERS, json=payload, timeout=30)
-        if resp.status_code in (200, 201):
+        try:
+            resp = requests.post(api_url, headers=headers, json=payload, timeout=args.timeout)
+            resp.raise_for_status()
             success += 1
-        else:
+        except requests.exceptions.ReadTimeout:
+            timed_out += 1
+            print(
+                f"[ReadTimeout >{args.timeout}s ở mục {idx}] {payload['title']} "
+                "(chưa xác nhận thành công; chạy lại với --resume để kiểm tra)"
+            )
+        except requests.exceptions.RequestException as exc:
             failed += 1
-            print(f"[Lỗi {idx}] {payload['title']} -> {resp.status_code}: {resp.text}")
+            detail = ""
+            if getattr(exc, "response", None) is not None:
+                detail = f" -> {exc.response.status_code}: {exc.response.text}"
+            print(f"[Lỗi {idx}] {payload['title']}{detail or f' -> {exc}'}")
 
-    print(f"\nHOÀN TẤT NẠP DỮ LIỆU: Thành công {success}/{len(all_items)} | Lỗi: {failed}")
+        if idx % 15 == 0 or idx == len(all_items):
+            print(
+                f"Tiến độ: {idx}/{len(all_items)} "
+                f"(Thành công: {success}, Timeout: {timed_out}, Lỗi: {failed})"
+            )
+
+    return 0 if (failed == 0 and timed_out == 0) else 1
 
 
 if __name__ == "__main__":
-    main()
-
-
+    sys.exit(main())
