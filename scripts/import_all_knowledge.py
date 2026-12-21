@@ -193,7 +193,7 @@ def build_products() -> list[dict]:
 
     def get_detail(sku: str):
         for prefix in sorted(
-            ["KN-YDP", "KN-YKT", "KN-YKC", "DT-YDP", "DT-YK", "DT-YKD", "DT-YTV", "DT-YDT", "DT-STK", "DT-YS"],
+            ["KN-YDP", "KN-YKT", "KN-YKC", "DT-YDP", "DT-YKD", "DT-YK", "DT-YTV", "DT-YDT", "DT-STK", "DT-YS"],
             key=len,
             reverse=True,
         ):
