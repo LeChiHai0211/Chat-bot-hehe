@@ -118,7 +118,7 @@ def test_migrations_idempotent_foreign_keys_and_existing_data_preserved(tmp_path
             assert conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0] == orig_messages
 
             versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-            assert versions == ["001", "002", "003", "004", "005", "006", "007", "008"]
+            assert versions == ["001", "002", "003", "004", "005", "006", "007", "008", "009"]
 
             tables = {
                 r[0]
@@ -136,6 +136,7 @@ def test_migrations_idempotent_foreign_keys_and_existing_data_preserved(tmp_path
                 "team_api_keys",
                 "handoff_events",
                 "widget_configs",
+                "session_states",
             }:
                 assert expected in tables
 
@@ -160,8 +161,8 @@ def test_concurrent_multiprocess_migrations(tmp_path: Path) -> None:
     with ProcessPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(_init_db_in_worker, db_file)
         f2 = pool.submit(_init_db_in_worker, db_file)
-        assert f1.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007", "008"]
-        assert f2.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007", "008"]
+        assert f1.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007", "008", "009"]
+        assert f2.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007", "008", "009"]
 
 
 def test_provider_capability_contracts() -> None:

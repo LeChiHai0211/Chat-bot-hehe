@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     llm_max_retries: int = 2
     llm_circuit_breaker_enabled: bool = True
     llm_single_pass_info_rag: bool = True
+    use_llm_router: bool = False
+    llm_router_model: str = "openai/gpt-oss-20b"
+    llm_router_timeout_seconds: float = 4.5
+    llm_router_max_tokens: int = 550
 
     embedding_provider: str = "none"
     embedding_model: str = ""

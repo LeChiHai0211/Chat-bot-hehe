@@ -7,6 +7,7 @@ import re
 from typing import Any, Literal
 
 from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME, KnowledgeCatalogService
+from app.services.consultation.policy_config import is_promotion_active, load_policy_rules
 from app.services.consultation.product_understanding import ProductCandidate, ProductUnderstandingResult
 from app.services.consultation.promotion_engine import (
     OrderLineItem,
@@ -39,6 +40,8 @@ class DecisionResult:
     never_conclude_not_sold: bool = False
     proactive_promotions: list[dict[str, Any]] = field(default_factory=list)
     computed_breakdown: PriceBreakdown | None = None
+    source_conflict_types: list[str] = field(default_factory=list)
+    applied_disclaimers: list[str] = field(default_factory=list)
 
 
 class ResponseDecisionEngine:
@@ -50,8 +53,8 @@ class ResponseDecisionEngine:
         "chuyen nhan vien", "ho tro truc tiep",
     )
     _COMPLAINT_MARKERS = (
-        "khieu nai", "be vo", "vo nat", "vo nap", "hong hang", "bi hong", "hang gia", "lua dao",
-        "hoan tien", "den bu", "te qua", "that vong", "sai don", "phan nan",
+        "khieu nai", "be vo", "bi vo", "vo mat", "vo nat", "vo nap", "hong hang", "bi hong", "hang gia", "lua dao",
+        "hoan tien", "den bu", "boi thuong", "te qua", "that vong", "sai don", "phan nan",
         "giao thieu", "thieu san pham", "sai gia", "tinh sai", "khong hai long", "chat luong kem",
     )
     _SMALL_TALK_PHRASES = {
@@ -224,9 +227,25 @@ class ResponseDecisionEngine:
         rag_docs: list[Any] | None = None,
         as_of_date: str | None = None,
         requested_quantity: int | None = None,
+        session_state: Any | None = None,
     ) -> DecisionResult:
+        pol = load_policy_rules()
         needs = self._detect_query_needs(query)
         docs = self._prioritize_policy_docs(query, rag_docs or [])
+        conflict_types: list[str] = sorted(
+            {
+                str(ct)
+                for d in docs
+                for ct in ((getattr(d, "metadata", None) or {}).get("conflict_types") or [])
+                if ct
+            }
+        )
+        # Collect prior quoted facts from SessionState when user references earlier turns
+        quoted_fact_lines: list[str] = []
+        if session_state is not None:
+            for qf in (getattr(session_state, "quoted_facts_cache", None) or [])[-4:]:
+                if isinstance(qf, dict) and qf.get("summary"):
+                    quoted_fact_lines.append(f"Thông tin đã báo lượt trước: {qf['summary']}")
         doc_sources = sorted(
             {
                 str((d.metadata or {}).get("title") or (d.metadata or {}).get("id") or "knowledge_doc")
@@ -250,6 +269,34 @@ class ResponseDecisionEngine:
         # 1. HANDOFF: explicit human request or complaint/dispute
         if needs["wants_human"] or needs["is_complaint"]:
             h_reason = "Khách hàng có khiếu nại/sự cố đơn hàng" if needs["is_complaint"] else "Khách hàng yêu cầu gặp nhân viên hỗ trợ"
+            q_ascii_ho = strip_vietnamese_accents(query or "").lower()
+            is_return_breakage = needs["is_complaint"] and any(
+                k in q_ascii_ho
+                for k in (
+                    "vo ", "be vo", "bi vo", "vo mat", "vo nap", "nut nap",
+                    "doi tra", "doi moi", "hoan tien", "unboxing", "video", "vip",
+                )
+            )
+            if is_return_breakage:
+                ho_reply = (
+                    f"Dạ {BRAND_DISPLAY_NAME} rất xin lỗi vì sự bất tiện này ạ. "
+                    f"Theo quy trình đổi trả của {BRAND_DISPLAY_NAME}, yêu cầu đổi mới/hoàn tiền cần gửi "
+                    f"Video Unboxing trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng "
+                    "(quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui). "
+                    "Trường hợp thiếu Video Unboxing hoặc yêu cầu ngoại lệ khách VIP sẽ cần bộ phận CSKH trực tiếp xem xét — em không thể tự ý duyệt ngoại lệ ạ. "
+                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và chuyển thông tin cho nhân viên hỗ trợ kiểm tra; "
+                    f"anh/chị cũng có thể liên hệ nhanh qua Hotline CSKH {pol.inspection_privacy_hotline}, "
+                    f"PKD {pol.sales_hotline} hoặc email {pol.support_email} nhé ạ."
+                )
+            elif needs["is_complaint"]:
+                ho_reply = (
+                    f"Dạ {BRAND_DISPLAY_NAME} rất xin lỗi vì sự bất tiện này ạ. "
+                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và đang chuyển thông tin để nhân viên hỗ trợ kiểm tra trực tiếp cho quý khách nhé ạ."
+                )
+            else:
+                ho_reply = (
+                    f"Dạ {BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và đang chuyển thông tin để nhân viên hỗ trợ liên hệ tư vấn trực tiếp cho quý khách ạ."
+                )
             return DecisionResult(
                 decision="HANDOFF",
                 reason=h_reason,
@@ -257,12 +304,7 @@ class ResponseDecisionEngine:
                 matched_product=pu_res.matched_product if pu_res else None,
                 handoff_reason=h_reason,
                 source_refs=doc_sources,
-                controlled_fallback_reply=(
-                    f"Dạ {BRAND_DISPLAY_NAME} rất xin lỗi vì sự bất tiện này ạ. "
-                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và đang chuyển thông tin để nhân viên hỗ trợ kiểm tra trực tiếp cho quý khách nhé ạ."
-                    if needs["is_complaint"]
-                    else f"Dạ {BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và đang chuyển thông tin để nhân viên hỗ trợ liên hệ tư vấn trực tiếp cho quý khách ạ."
-                ),
+                controlled_fallback_reply=ho_reply,
             )
 
         # 1a. Customer-caused damage warranty policy question (e.g. Q12: dropped/torn seal)
@@ -271,8 +313,9 @@ class ResponseDecisionEngine:
                 decision="ANSWER",
                 reason="policy_grounded_in_rag",
                 confidence=0.88,
-                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]],
+                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]] + quoted_fact_lines,
                 source_refs=doc_sources,
+                source_conflict_types=conflict_types,
             )
 
         # 1b. Pure policy question grounded in RAG — prevent weak incidental desc_tokens product matches
@@ -299,17 +342,26 @@ class ResponseDecisionEngine:
                 decision="ANSWER",
                 reason="policy_grounded_in_rag",
                 confidence=0.85,
-                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]],
+                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]] + quoted_fact_lines,
                 source_refs=doc_sources,
+                source_conflict_types=conflict_types,
             )
 
         # 1c. Multi-SKU promo / price comparison (e.g. Q5 mixing 2 flavors, Q6 comparing TM4V + DT-YT800)
         if needs["wants_promo"] or needs["wants_price"]:
             multi_details = self._extract_multi_sku_candidates(team_id, query, as_of_date=as_of_date)
             if len(multi_details) >= 2:
-                multi_facts: list[str] = [
-                    "Quy tắc CTKM T12/2026: áp dụng từ 01/12/2026 đến 31/12/2026 theo từng mã hàng CÙNG MÃ, KHÔNG cộng dồn khác mã."
-                ]
+                promo_win = pol.promotion_window
+                promo_name = str(promo_win.get("name", "CTKM T12/2026"))
+                vf = str(promo_win.get("valid_from", "2026-12-01"))
+                vt = str(promo_win.get("valid_to", "2026-12-31"))
+                promo_active = is_promotion_active(vf, vt, as_of_date=as_of_date, rules=pol)
+                rule_line = (
+                    f"Quy tắc {promo_name}: áp dụng từ {vf} đến {vt} theo từng mã hàng CÙNG MÃ, KHÔNG cộng dồn khác mã."
+                    if promo_active
+                    else f"Lưu ý: {promo_name} (hiệu lực {vf} đến {vt}) đã hết hạn hoặc chưa đến ngày áp dụng; KHÔNG tự khẳng định ưu đãi còn hiệu lực."
+                )
+                multi_facts: list[str] = [rule_line] + quoted_fact_lines
                 multi_sources = set(doc_sources)
                 multi_promos: list[dict[str, Any]] = []
                 for det in multi_details:
@@ -415,12 +467,13 @@ class ResponseDecisionEngine:
                 reason=f"product_understanding:{pu_res.status}",
                 confidence=pu_res.confidence,
                 matched_product=None,
-                verified_facts=clarif_facts,
+                verified_facts=clarif_facts + quoted_fact_lines,
                 missing_information=list(pu_res.unclear_attributes),
                 clarification_question=q,
                 source_refs=pu_res.sources or doc_sources,
                 controlled_fallback_reply=q,
                 proactive_promotions=proactive_promos,
+                source_conflict_types=conflict_types,
             )
 
         # 3. Product not found in verified catalog
@@ -449,8 +502,9 @@ class ResponseDecisionEngine:
                     decision="ANSWER",
                     reason="policy_grounded_in_rag",
                     confidence=0.85,
-                    verified_facts=[str(d.page_content)[:1200] for d in docs[:3]],
+                    verified_facts=[str(d.page_content)[:1200] for d in docs[:3]] + quoted_fact_lines,
                     source_refs=doc_sources,
+                    source_conflict_types=conflict_types,
                 )
 
             missing = list(pu_res.unclear_attributes or ["verified_catalog_entry"])
@@ -656,11 +710,12 @@ class ResponseDecisionEngine:
                     reason="partial_verified_facts_missing_" + "_".join(missing),
                     confidence=0.7,
                     matched_product=mp,
-                    verified_facts=facts,
+                    verified_facts=facts + quoted_fact_lines,
                     missing_information=missing,
                     source_refs=sources,
                     proactive_promotions=proactive_promos,
                     computed_breakdown=computed_bd,
+                    source_conflict_types=conflict_types,
                     controlled_fallback_reply=(
                         f"Dạ sản phẩm {mp.name} có thông tin cơ bản trong danh mục của {BRAND_DISPLAY_NAME}, "
                         f"tuy nhiên hiện chưa có dữ liệu xác minh về {', '.join(missing)}. "
@@ -673,10 +728,11 @@ class ResponseDecisionEngine:
                 reason="verified_product_and_facts_available",
                 confidence=max(0.8, pu_res.confidence),
                 matched_product=mp,
-                verified_facts=facts,
+                verified_facts=facts + quoted_fact_lines,
                 source_refs=sources,
                 proactive_promotions=proactive_promos,
                 computed_breakdown=computed_bd,
+                source_conflict_types=conflict_types,
                 controlled_fallback_reply=calc_fallback_reply,
             )
 
@@ -686,8 +742,9 @@ class ResponseDecisionEngine:
                 decision="ANSWER",
                 reason="grounded_in_rag_docs",
                 confidence=0.8,
-                verified_facts=[str(d.page_content)[:250] for d in docs[:2]],
+                verified_facts=[str(d.page_content)[:1200] for d in docs[:2]] + quoted_fact_lines,
                 source_refs=doc_sources,
+                source_conflict_types=conflict_types,
             )
 
         return DecisionResult(

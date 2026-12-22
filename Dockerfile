@@ -23,6 +23,7 @@ RUN uv venv /app/.venv \
     && uv pip install --no-cache --python /app/.venv/bin/python -r pyproject.toml
 
 COPY --chown=appuser:appuser app ./app
+COPY --chown=appuser:appuser config ./config
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PORT=8000 \

@@ -32,10 +32,14 @@ from app.services.consultation import (
     ProductUnderstandingService,
     ResponseDecisionEngine,
 )
+from app.prompts.loader import append_tail_constraints, compose_versioned_prompt
 from app.services.consultation.promotion_engine import (
     PromotionRule,
     extract_requested_quantity,
 )
+from app.services.consultation.response_guardrail import ResponseGuardrail
+from app.services.consultation.session_state import SessionState, SessionStateManager
+from app.services.consultation.turn_analyzer import TurnAnalysis, TurnAnalyzer
 from app.services.escalation_service import (
     DIRECT_HUMAN_HANDOFF_REPLY,
     ESCALATION_SYSTEM_INSTRUCTION,
@@ -81,6 +85,52 @@ FALLBACK_SYSTEM_PROMPT = (
     "Hãy trả lời lịch sự, chính xác dựa trên kho kiến thức của đội ngũ. "
     "Luôn dùng công cụ `search_team_knowledge` để tra cứu thông tin khi cần."
 )
+
+
+def _extract_llm_diagnostics(ai_message: Any) -> dict[str, Any]:
+    """Extract non-sensitive finish_reason & token/reasoning usage from a LangChain AIMessage."""
+    diag: dict[str, Any] = {
+        "finish_reason": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "reasoning_tokens": None,
+    }
+    if ai_message is None:
+        return diag
+    resp_meta = getattr(ai_message, "response_metadata", None) or {}
+    if isinstance(resp_meta, dict):
+        fr = resp_meta.get("finish_reason")
+        if fr is not None:
+            diag["finish_reason"] = str(fr)
+        tu = resp_meta.get("token_usage") or resp_meta.get("usage") or {}
+        if isinstance(tu, dict):
+            if tu.get("prompt_tokens") is not None:
+                diag["prompt_tokens"] = int(tu["prompt_tokens"])
+            if tu.get("completion_tokens") is not None:
+                diag["completion_tokens"] = int(tu["completion_tokens"])
+            if tu.get("total_tokens") is not None:
+                diag["total_tokens"] = int(tu["total_tokens"])
+            cd = tu.get("completion_tokens_details") or {}
+            if isinstance(cd, dict) and cd.get("reasoning_tokens") is not None:
+                diag["reasoning_tokens"] = int(cd["reasoning_tokens"])
+    usage_meta = getattr(ai_message, "usage_metadata", None) or {}
+    if isinstance(usage_meta, dict):
+        if diag["prompt_tokens"] is None and usage_meta.get("input_tokens") is not None:
+            diag["prompt_tokens"] = int(usage_meta["input_tokens"])
+        if diag["completion_tokens"] is None and usage_meta.get("output_tokens") is not None:
+            diag["completion_tokens"] = int(usage_meta["output_tokens"])
+        if diag["total_tokens"] is None and usage_meta.get("total_tokens") is not None:
+            diag["total_tokens"] = int(usage_meta["total_tokens"])
+        out_details = usage_meta.get("output_token_details") or {}
+        if diag["reasoning_tokens"] is None and isinstance(out_details, dict) and out_details.get("reasoning") is not None:
+            diag["reasoning_tokens"] = int(out_details["reasoning"])
+    return diag
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough char-based token estimate when provider metadata is unavailable."""
+    return max(1, (len(text or "") + 3) // 4)
 
 
 def _extract_text(content: Any) -> str:
@@ -267,6 +317,7 @@ class ChatService:
         self.context_manager = context_manager or ConversationContextManager(
             db=db, default_ttl_hours=settings.chat_history_ttl_hours
         )
+        self.session_state_manager = SessionStateManager(db=db, ttl_minutes=45.0)
         self.decision_engine = decision_engine or ResponseDecisionEngine(self.knowledge_catalog)
         self.handoff_service = handoff_service or HandoffService(db=db)
         self.escalation_service = EscalationService(db=db, settings=settings)
@@ -278,6 +329,8 @@ class ChatService:
         self._cached_model_key: tuple[Any, ...] | None = None
         self._cached_router: LLMRouter | None = None
         self._cached_router_key: tuple[Any, ...] | None = None
+        self._cached_router_llm: Any = None
+        self._cached_router_llm_key: tuple[Any, ...] | None = None
 
     def _get_lock(self, team_id: str, user_id: str, conversation_id: str) -> threading.RLock:
         key = (team_id, user_id, conversation_id)
@@ -353,6 +406,13 @@ class ChatService:
             error_type: str | None = None,
             cache_hit: str = "none",
             order_status: str | None = None,
+            calls_per_turn: int = 1,
+            prompt_tokens: int | None = None,
+            completion_tokens: int | None = None,
+            total_tokens: int | None = None,
+            system_prompt_tokens: int | None = None,
+            reasoning_tokens: int | None = None,
+            finish_reason: str | None = None,
         ) -> None:
             nonlocal metric_recorded
             if metric_recorded or self.metrics_service is None:
@@ -368,8 +428,15 @@ class ChatService:
                     latency_ms=(time.perf_counter() - turn_start) * 1000.0,
                     fallback_used=fallback_used,
                     error_type=error_type,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
                     cache_hit=cache_hit,
                     order_status=order_status,
+                    calls_per_turn=calls_per_turn,
+                    system_prompt_tokens=system_prompt_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    finish_reason=finish_reason,
                 )
             except Exception:
                 pass
@@ -459,6 +526,32 @@ class ChatService:
         prompts = self.knowledge_service.get_active_prompts(team_id)
         joined = "\n\n".join(p.strip() for p in prompts if p and p.strip())
         return joined if joined else FALLBACK_SYSTEM_PROMPT
+
+    def _get_router_llm_factory(self) -> Any:
+        api_key = self.settings.groq_api_key.strip() or self.settings.llm_api_key.strip()
+        if not api_key or self.settings.llm_provider.strip().lower() != "groq":
+            return None
+        router_model = (self.settings.llm_router_model or "openai/gpt-oss-20b").strip()
+        timeout_s = float(self.settings.llm_router_timeout_seconds or 4.5)
+        router_max_tokens = int(getattr(self.settings, "llm_router_max_tokens", 550) or 550)
+        key = (router_model, timeout_s, router_max_tokens)
+
+        def _factory() -> Any:
+            with self._model_lock:
+                if self._cached_router_llm is not None and self._cached_router_llm_key == key:
+                    return self._cached_router_llm
+                prov = GroqLLMProvider(
+                    api_key=api_key,
+                    model=router_model,
+                    temperature=0.0,
+                    max_tokens=router_max_tokens,
+                    timeout_seconds=timeout_s,
+                )
+                self._cached_router_llm = prov.build_chat_model()
+                self._cached_router_llm_key = key
+                return self._cached_router_llm
+
+        return _factory
 
     def _get_router(self, primary_model: Any) -> LLMRouter:
         if self._injected_router is not None:
@@ -638,6 +731,7 @@ class ChatService:
             "stk", "so tai khoan", "chuoi lanh", "da gel", "dai ly",
             "chiet khau", "bao mat", "xoa thong tin", "xoa du lieu",
             "ten phap nhan", "phap nhan",
+            "tieu duong", "duong huyet", "chi so gi", "taurine", "chua benh",
         )
         has_explicit_slot = bool(
             re.search(r"\b(?:sdt|so dien thoai|dia chi|so nha|thon|xom|ap)\b", ascii_lower)
@@ -1092,25 +1186,27 @@ class ChatService:
         greeting_already_sent: bool,
         clean_question: str,
         history_messages: list[HumanMessage | AIMessage],
+        intents: list[str] | tuple[str, ...] = (),
+        interaction_mode: str = "inquiry",
+        session_state: SessionState | None = None,
     ) -> str:
-        """Compose system prompt preserving business rules while adding only relevant turn modules."""
-        base_prompt = self._build_system_prompt(team_id)
-        modules: list[str] = [base_prompt, ESCALATION_SYSTEM_INSTRUCTION]
+        """Compose version-controlled modular system prompt for default team (with DB fallback for custom teams)."""
+        extra_modules: list[str] = [ESCALATION_SYSTEM_INSTRUCTION]
 
         if is_brand_new and not greeting_already_sent:
-            modules.append(
+            extra_modules.append(
                 "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
                 "- Đây là câu trả lời ĐẦU TIÊN của bạn trong cuộc trò chuyện này. "
                 "Hãy tự giới thiệu ngắn gọn mình là trợ lý AI của Siêu Thị DT trước khi trả lời khách hàng."
             )
         elif greeting_already_sent:
-            modules.append(
+            extra_modules.append(
                 "# ĐÃ GỬI LỜI CHÀO ĐẦU TIÊN\n"
                 "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
                 "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
             )
         elif not is_brand_new and not self._is_identity_question(clean_question):
-            modules.append(
+            extra_modules.append(
                 "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
                 "Đã chào và giới thiệu danh tính với khách ở lượt trước. "
                 "TUYỆT ĐỐI KHÔNG lặp lại câu chào (\"Dạ em chào anh/chị...\") hay tự giới thiệu danh tính "
@@ -1119,12 +1215,40 @@ class ChatService:
             )
 
         if self._has_order_or_validation_intent(clean_question, history_messages):
-            modules.append(
+            extra_modules.append(
                 "# NGỮ CẢNH ĐƠN HÀNG ĐANG HOẠT ĐỘNG\n"
                 "Ưu tiên kiểm tra đủ 6 thông tin đơn hàng và xác thực SĐT/địa chỉ qua `validate_order_info` trước khi tóm tắt."
             )
 
-        return "\n\n".join(modules)
+        if session_state is not None:
+            extra_modules.append(session_state.format_prompt_block())
+
+        if team_id == self.settings.default_team_id:
+            # Keep version-controlled app/prompts/ as primary prompt while honoring
+            # explicit custom prompt overrides updated via /v1/knowledge API.
+            try:
+                db_prompts = self.knowledge_service.get_active_prompts(team_id)
+                for dp in db_prompts:
+                    dp_s = (dp or "").strip()
+                    if (
+                        dp_s
+                        and "QUY TẮC AN TOÀN" not in dp_s
+                        and "ĐỐI CHIẾU NGUỒN" not in dp_s
+                        and len(dp_s) <= 2500
+                    ):
+                        extra_modules.insert(0, dp_s)
+            except Exception:
+                pass
+            prompt_text, _ = compose_versioned_prompt(
+                intents=intents,
+                query=clean_question,
+                interaction_mode=interaction_mode,
+                extra_sections=extra_modules,
+            )
+            return prompt_text
+
+        base_prompt = self._build_system_prompt(team_id)
+        return "\n\n".join([base_prompt, *extra_modules])
 
     def _build_transactional_order_tool(
         self,
@@ -1402,6 +1526,36 @@ class ChatService:
         ascii_lower = strip_vietnamese_accents(question).lower()
         return any(marker in ascii_lower for marker in cls._IDENTITY_QUERY_MARKERS)
 
+    @staticmethod
+    def _is_truncated_reply(answer: str, finish_reason: str | None = None) -> bool:
+        """Detect replies cut off mid-sentence or mid-token (e.g. reasoning_tokens exhausting max_tokens)."""
+        if (finish_reason or "").strip().lower() == "length":
+            return True
+        txt = (answer or "").strip()
+        if not txt:
+            return False
+        # Unclosed bold markdown marker
+        if txt.count("**") % 2 == 1:
+            return True
+        # Valid sentence endings for Vietnamese answers
+        endings = (".", "!", "?", "”", "\"", ")", "]", "ạ", "nhé", "nha", "đ", "đồng", "h", "%", "…")
+        if txt.endswith(endings):
+            return False
+        # Suspicious trailing incomplete ASCII word fragment (e.g. "0,6 g is") or dangling connector
+        raw_last_tok = txt.split()[-1].strip(",;:-–—") if txt.split() else ""
+        if raw_last_tok.isupper():
+            return False
+        last_tok = raw_last_tok.lower()
+        if last_tok in {"is", "va", "và", "cua", "của", "cho", "tai", "tại", "khi", "nhu", "như", "la", "là", "tu", "từ", "den", "đến", "gom", "gồm", "co", "có"}:
+            return True
+        if re.search(r"\b\d+[.,]?\d*\s*(?:g|ml|mg)\s+[a-z]{1,3}$", txt.lower()):
+            return True
+        if len(txt) < 120 and txt[-1].isalnum() and not txt.endswith(("ạ", "nhé", "nha", "đ")):
+            # Only flag a standalone 1–2 lowercase ASCII fragment (avoid matching identifiers/uppercase tags)
+            if re.fullmatch(r"[a-z]{1,2}", last_tok) and last_tok not in {"a", "e", "em", "ai", "ok", "di", "ra", "an"}:
+                return True
+        return False
+
     @classmethod
     def _is_pure_greeting_or_intro_block(cls, text: str) -> bool:
         """Return True when text contains only greeting/self-introduction phrases."""
@@ -1587,6 +1741,7 @@ class ChatService:
         max_chars: int | None = None,
         max_tokens_override: int | None = None,
         prompt_already_grounded: bool = False,
+        diagnostics_out: dict[str, Any] | None = None,
     ) -> str:
         """Search team knowledge directly, inject context into prompt, and invoke model once."""
         resolved_k = top_k if top_k is not None else self.settings.rag_top_k
@@ -1616,8 +1771,16 @@ class ChatService:
 
         invokable = model
         if max_tokens_override is not None and hasattr(model, "bind"):
+            model_name_hint = str(
+                getattr(model, "model_name", "") or getattr(model, "model", "")
+            ).lower()
+            effective_override = (
+                max(int(max_tokens_override), 1400)
+                if "gpt-oss" in model_name_hint
+                else int(max_tokens_override)
+            )
             try:
-                invokable = model.bind(max_tokens=max_tokens_override)
+                invokable = model.bind(max_tokens=effective_override)
             except Exception:
                 invokable = model
 
@@ -1628,8 +1791,22 @@ class ChatService:
                 HumanMessage(content=clean_question),
             ]
         )
+        diag = _extract_llm_diagnostics(ai_message)
+        if diagnostics_out is not None:
+            diagnostics_out.clear()
+            diagnostics_out.update(diag)
+            diagnostics_out["system_prompt_tokens"] = _estimate_tokens(direct_prompt)
         raw_content = getattr(ai_message, "content", ai_message)
-        return _extract_text(raw_content)
+        text = _extract_text(raw_content)
+        if not text:
+            logger.warning(
+                "LLM returned empty content in direct RAG: team=%s finish_reason=%s reasoning_tokens=%s completion_tokens=%s",
+                team_id,
+                diag.get("finish_reason"),
+                diag.get("reasoning_tokens"),
+                diag.get("completion_tokens"),
+            )
+        return text
 
     def _build_consultation_context_block(
         self,
@@ -1712,6 +1889,13 @@ class ChatService:
             error_type: str | None = None,
             cache_hit: str = "none",
             order_status: str | None = None,
+            calls_per_turn: int = 1,
+            prompt_tokens: int | None = None,
+            completion_tokens: int | None = None,
+            total_tokens: int | None = None,
+            system_prompt_tokens: int | None = None,
+            reasoning_tokens: int | None = None,
+            finish_reason: str | None = None,
         ) -> None:
             nonlocal metric_recorded
             if metric_recorded or self.metrics_service is None:
@@ -1727,8 +1911,15 @@ class ChatService:
                     latency_ms=(time.perf_counter() - turn_start) * 1000.0,
                     fallback_used=fallback_used,
                     error_type=error_type,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
                     cache_hit=cache_hit,
                     order_status=order_status,
+                    calls_per_turn=calls_per_turn,
+                    system_prompt_tokens=system_prompt_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    finish_reason=finish_reason,
                 )
             except Exception:
                 pass
@@ -1983,12 +2174,45 @@ class ChatService:
                             content = self._strip_redundant_greeting_prefix(content)
                     history_messages.append(AIMessage(content=content))
 
+            # Sliding window: keep last 4 full turns (up to 8 messages) to save prompt tokens
+            if len(history_messages) > 8:
+                history_messages = history_messages[-8:]
+
+            session_id = SessionStateManager.make_session_id(clean_user_id, clean_conv_id)
+            try:
+                session_state: SessionState | None = self.session_state_manager.get_state(
+                    team_id, session_id
+                )
+            except Exception:
+                session_state = None
+
+            small_talk_kind_early = self._classify_small_talk(clean_question)
+            has_order_signal_early = self._has_order_or_validation_intent(
+                clean_question, history_messages
+            )
+            turn_analysis = TurnAnalyzer.analyze(
+                clean_question,
+                session_state=session_state,
+                history_messages=history_messages,
+                has_order_tool_signal=has_order_signal_early,
+                is_small_talk=(small_talk_kind_early is not None),
+                use_llm_router=bool(self.settings.use_llm_router),
+                llm_factory=self._get_router_llm_factory(),
+                timeout_seconds=float(self.settings.llm_router_timeout_seconds or 4.5),
+            )
+            effective_query = turn_analysis.standalone_query or clean_question
+            turn_llm_calls = 1 + (1 if turn_analysis.used_llm else 0)
+            llm_diag: dict[str, Any] = {}
+
             composed_prompt = self._compose_modular_prompt(
                 team_id=team_id,
                 is_brand_new=is_brand_new,
                 greeting_already_sent=greeting_already_sent,
-                clean_question=clean_question,
+                clean_question=effective_query,
                 history_messages=history_messages,
+                intents=turn_analysis.intents,
+                interaction_mode=turn_analysis.interaction_mode,
+                session_state=session_state,
             )
             if active_ho is not None and active_ho.get("status") == "pending_agent":
                 composed_prompt = (
@@ -2393,7 +2617,7 @@ class ChatService:
                         if not short_reply_res.get("matched") and not is_slot_filling:
                             pu_res = self.product_understanding.understand(
                                 team_id=team_id,
-                                query=clean_question,
+                                query=effective_query,
                                 conversation_context=conv_ctx,
                             )
                             new_intent = ConversationContextManager.detect_intent(clean_question)
@@ -2458,11 +2682,11 @@ class ChatService:
                     has_order_intent=has_order_intent or is_slot_filling,
                 )
 
-                # Retrieve against the current question (enriched with resolved product or recent context).
-                retrieval_query = self._build_retrieval_query(clean_question, history_messages)
+                # Retrieve against the rewritten standalone query (enriched with resolved product or recent context).
+                retrieval_query = self._build_retrieval_query(effective_query, history_messages)
                 if pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None:
                     mp = pu_res.matched_product
-                    retrieval_query = f"{clean_question} | {mp.name} {mp.sku or ''}".strip()
+                    retrieval_query = f"{effective_query} | {mp.name} {mp.sku or ''}".strip()
 
                 retrieved_docs = self.rag_service.search(
                     team_id,
@@ -2508,21 +2732,23 @@ class ChatService:
                 if pu_res is not None:
                     decision_res = self.decision_engine.decide(
                         team_id=team_id,
-                        query=clean_question,
+                        query=effective_query,
                         pu_res=pu_res,
                         conv_ctx=conv_ctx,
                         rag_docs=retrieved_docs,
                         requested_quantity=requested_qty,
+                        session_state=session_state,
                     )
                 else:
-                    needs = ResponseDecisionEngine._detect_query_needs(clean_question)
+                    needs = ResponseDecisionEngine._detect_query_needs(effective_query)
                     if needs["wants_human"] or needs["is_complaint"]:
                         decision_res = self.decision_engine.decide(
                             team_id=team_id,
-                            query=clean_question,
+                            query=effective_query,
                             pu_res=None,
                             conv_ctx=None,
                             rag_docs=retrieved_docs,
+                            session_state=session_state,
                         )
 
                 if decision_res is not None and decision_res.decision == "HANDOFF":
@@ -2652,12 +2878,15 @@ class ChatService:
                         f"{decision_block}"
                     )
                     grounded_prompt = f"{grounded_prompt}\n\n{consultation_suffix}"
+                if team_id == self.settings.default_team_id:
+                    grounded_prompt = append_tail_constraints(grounded_prompt)
                 pre_retrieved_text = self._format_docs(
                     retrieved_docs,
                     self.settings.rag_max_context_chars,
                 )
                 normalized_initial_queries = {
                     clean_question.lower(),
+                    effective_query.lower(),
                     retrieval_query.lower(),
                 }
 
@@ -2665,7 +2894,7 @@ class ChatService:
                 self.settings.llm_single_pass_info_rag
                 and not is_phone_only
                 and not is_order_confirm
-                and not self._has_order_or_validation_intent(clean_question, history_messages)
+                and not turn_analysis.requires_order_tool
             )
 
             used_provider = self.settings.llm_provider
@@ -2769,6 +2998,7 @@ class ChatService:
                                     seen_source_ids=seen_source_ids,
                                     retrieved_docs=retrieved_docs,
                                     prompt_already_grounded=True,
+                                    diagnostics_out=llm_diag,
                                 ),
                                 require_tools=False,
                             )
@@ -2802,6 +3032,7 @@ class ChatService:
                                     top_k=min(3, self.settings.rag_top_k),
                                     max_chars=min(2000, self.settings.rag_max_context_chars),
                                     max_tokens_override=450,
+                                    diagnostics_out=llm_diag,
                                 ),
                                 require_tools=False,
                             )
@@ -2828,6 +3059,7 @@ class ChatService:
                                     seen_source_ids=seen_source_ids,
                                     retrieved_docs=retrieved_docs,
                                     prompt_already_grounded=True,
+                                    diagnostics_out=llm_diag,
                                 ),
                                 require_tools=False,
                             )
@@ -2866,9 +3098,17 @@ class ChatService:
                             model=cand.get_model(),
                             team_id=team_id,
                             composed_prompt=(
-                                f"{composed_prompt}\n\n{consultation_suffix}"
-                                if (reduce_ctx and consultation_suffix)
-                                else (composed_prompt if reduce_ctx else grounded_prompt)
+                                append_tail_constraints(
+                                    f"{composed_prompt}\n\n{consultation_suffix}"
+                                    if (reduce_ctx and consultation_suffix)
+                                    else (composed_prompt if reduce_ctx else grounded_prompt)
+                                )
+                                if team_id == self.settings.default_team_id
+                                else (
+                                    f"{composed_prompt}\n\n{consultation_suffix}"
+                                    if (reduce_ctx and consultation_suffix)
+                                    else (composed_prompt if reduce_ctx else grounded_prompt)
+                                )
                             ),
                             history_messages=history_messages[-6:] if reduce_ctx else history_messages,
                             clean_question=clean_question,
@@ -2881,6 +3121,7 @@ class ChatService:
                                 else self.settings.rag_max_context_chars
                             ),
                             prompt_already_grounded=(not reduce_ctx),
+                            diagnostics_out=llm_diag,
                         ),
                         require_tools=False,
                     )
@@ -2957,6 +3198,7 @@ class ChatService:
                             seen_source_ids=seen_source_ids,
                             retrieved_docs=retrieved_docs,
                             prompt_already_grounded=True,
+                            diagnostics_out=llm_diag,
                         )
                         if retried and not self._is_pure_greeting_or_intro_block(retried):
                             answer = retried
@@ -2989,14 +3231,61 @@ class ChatService:
                     recent_rows=recent_rows,
                 )
 
+            if answer and self._is_truncated_reply(answer, llm_diag.get("finish_reason")):
+                logger.warning(
+                    "Detected truncated reply (model=%s finish_reason=%s reasoning_tokens=%s); retrying or falling back",
+                    used_model,
+                    llm_diag.get("finish_reason"),
+                    llm_diag.get("reasoning_tokens"),
+                )
+                repaired_trunc = ""
+                try:
+                    alt_cands = [
+                        c for c in router.select_candidates(require_tools=False)
+                        if c.model_name != used_model
+                    ]
+                    if alt_cands:
+                        alt_cand = alt_cands[0]
+                        alt_diag: dict[str, Any] = {}
+                        cand_reply = self._invoke_direct_rag(
+                            model=alt_cand.get_model(),
+                            team_id=team_id,
+                            composed_prompt=grounded_prompt,
+                            history_messages=history_messages[-6:],
+                            clean_question=clean_question,
+                            sources=sources,
+                            seen_source_ids=seen_source_ids,
+                            retrieved_docs=retrieved_docs,
+                            prompt_already_grounded=True,
+                            diagnostics_out=alt_diag,
+                        )
+                        if cand_reply and not self._is_truncated_reply(cand_reply, alt_diag.get("finish_reason")):
+                            repaired_trunc = cand_reply
+                            used_model = alt_cand.model_name
+                            used_provider = alt_cand.provider_name
+                            used_fallback = True
+                            llm_diag.clear()
+                            llm_diag.update(alt_diag)
+                except Exception:
+                    logger.warning("Truncation retry on fallback candidate failed", exc_info=True)
+                answer = repaired_trunc or ResponseGuardrail.build_intent_aware_fallback(
+                    intents=turn_analysis.intents,
+                    decision=decision_res,
+                    query=effective_query,
+                )
+
             if not answer:
-                answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
+                answer = ResponseGuardrail.build_intent_aware_fallback(
+                    intents=turn_analysis.intents,
+                    decision=decision_res,
+                    query=effective_query,
+                )
 
             if decision_res is not None:
                 is_safe, guarded_answer = ResponseDecisionEngine.validate_llm_reply(
-                    answer, decision_res, query=clean_question
+                    answer, decision_res, query=effective_query
                 )
-                if not is_safe:
+                if not is_safe or guarded_answer != answer:
                     answer = guarded_answer
 
             # Fencing re-check: if a staff member accepted takeover while LLM was generating,
@@ -3076,12 +3365,66 @@ class ChatService:
                 if (is_brand_new and not greeting_already_sent)
                 else None
             )
+            # Update lightweight Stage 2 SessionState (TTL 45m)
+            try:
+                is_general_reset = (
+                    not turn_analysis.resolved_skus
+                    and any(
+                        it in {"privacy", "payment_legal_b2b"} for it in turn_analysis.intents
+                    )
+                )
+                quoted_fact: dict[str, Any] | None = None
+                if decision_res is not None and decision_res.matched_product is not None:
+                    mp_q = decision_res.matched_product
+                    summary_txt = f"{mp_q.sku or mp_q.name}"
+                    if decision_res.computed_breakdown is not None:
+                        bd_q = decision_res.computed_breakdown
+                        summary_txt += f" SL={bd_q.purchased_quantity} Tổng={bd_q.total_payable_vnd:,}đ"
+                    quoted_fact = {
+                        "sku": mp_q.sku or "",
+                        "summary": summary_txt[:120],
+                    }
+                next_active_skus = (
+                    [decision_res.matched_product.sku]
+                    if (
+                        decision_res is not None
+                        and decision_res.matched_product is not None
+                        and decision_res.matched_product.sku
+                    )
+                    else (turn_analysis.resolved_skus if turn_analysis.resolved_skus else None)
+                )
+                self.session_state_manager.update_state(
+                    team_id,
+                    session_id,
+                    active_skus=None if is_general_reset else next_active_skus,
+                    clear_active_skus=is_general_reset,
+                    customer_segment=turn_analysis.customer_segment,
+                    quoted_fact=quoted_fact,
+                    disclaimers_sent=(
+                        decision_res.source_conflict_types
+                        if (decision_res is not None and decision_res.source_conflict_types)
+                        else None
+                    ),
+                )
+            except Exception:
+                logger.debug("SessionState update skipped", exc_info=True)
+
             _record_metric(
                 provider=used_provider,
                 model_name=used_model,
                 fallback_used=used_fallback,
                 error_type=used_error_type,
                 order_status="confirmed" if order_committed[0] else None,
+                calls_per_turn=turn_llm_calls,
+                prompt_tokens=llm_diag.get("prompt_tokens"),
+                completion_tokens=llm_diag.get("completion_tokens"),
+                total_tokens=llm_diag.get("total_tokens"),
+                system_prompt_tokens=(
+                    llm_diag.get("system_prompt_tokens")
+                    or _estimate_tokens(grounded_prompt)
+                ),
+                reasoning_tokens=llm_diag.get("reasoning_tokens"),
+                finish_reason=llm_diag.get("finish_reason"),
             )
             return ChatResponse(
                 user_id=clean_user_id,

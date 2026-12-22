@@ -486,6 +486,42 @@ def _migration_008_widget_configs(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_009_stage2_session_state_and_metrics(conn: sqlite3.Connection) -> None:
+    """Create Stage 2 session_states table (TTL 45m) and add observability columns to chat_metrics."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS session_states (
+            team_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_count INTEGER NOT NULL DEFAULT 0,
+            active_skus_json TEXT NOT NULL DEFAULT '[]',
+            recent_skus_json TEXT NOT NULL DEFAULT '[]',
+            customer_segment TEXT NOT NULL DEFAULT 'unknown',
+            quoted_facts_json TEXT NOT NULL DEFAULT '[]',
+            last_disclaimers_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (team_id, session_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_session_states_team_exp
+            ON session_states (team_id, expires_at);
+        """
+    )
+    existing_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(chat_metrics)").fetchall()
+    }
+    extra_cols = [
+        ("calls_per_turn", "INTEGER NOT NULL DEFAULT 1"),
+        ("system_prompt_tokens", "INTEGER"),
+        ("reasoning_tokens", "INTEGER"),
+        ("finish_reason", "TEXT"),
+    ]
+    for col_name, col_def in extra_cols:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE chat_metrics ADD COLUMN {col_name} {col_def}")
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
@@ -495,6 +531,7 @@ MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("006", "orders_draft_order_id", _migration_006_orders_draft_order_id),
     ("007", "handoff_takeover_and_events", _migration_007_handoff_takeover_and_events),
     ("008", "widget_configs", _migration_008_widget_configs),
+    ("009", "stage2_session_state_and_metrics", _migration_009_stage2_session_state_and_metrics),
 ]
 
 

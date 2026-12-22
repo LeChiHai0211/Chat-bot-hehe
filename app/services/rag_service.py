@@ -543,8 +543,31 @@ class RAGService:
             chunk_text = chunk.page_content.strip()
             if idx > 0 and title and not chunk_text.startswith(f"[{title}]") and not chunk_text.startswith(title):
                 chunk_text = f"[{title}]\n{chunk_text}"
-            result_docs.append(Document(page_content=chunk_text, metadata=dict(metadata)))
+            chunk_meta = dict(metadata)
+            conflict_types = self._detect_chunk_conflicts(chunk_text)
+            if conflict_types:
+                chunk_meta["has_source_conflict"] = True
+                chunk_meta["conflict_types"] = conflict_types
+            result_docs.append(Document(page_content=chunk_text, metadata=chunk_meta))
         return result_docs
+
+    @staticmethod
+    def _detect_chunk_conflicts(text: str) -> list[str]:
+        """Tag chunks carrying known multi-source conflicts for non-destructive guardrail repair."""
+        ascii_low = strip_vietnamese_accents(text or "").lower()
+        tags: list[str] = []
+        if (
+            ("56766666678" in ascii_low or "114808088888" in ascii_low)
+            or ("co phan dt food" in ascii_low and "tnhh dt food" in ascii_low)
+        ):
+            tags.append("legal_entity_bank")
+        has_3_5 = bool(re.search(r"\b3\s*[\-–—]\s*5\s*ngay\b", ascii_low))
+        has_7 = bool(re.search(r"\b0?7\s*ngay\b", ascii_low))
+        if has_3_5 and has_7 and ("hoan tien" in ascii_low or "hoan tra" in ascii_low or "doi tra" in ascii_low):
+            tags.append("refund_timeline")
+        if "dt-ys70" in ascii_low or "dt-yt800" in ascii_low:
+            tags.append("pending_sku")
+        return tags
 
     def _build_chunks_for_items(
         self,

@@ -8,6 +8,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME
+from app.services.consultation.policy_config import PolicyRules, load_policy_rules
 from app.services.rag_service import strip_vietnamese_accents
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ class GuardrailResult:
     violation_codes: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
     fallback_used: bool = False
+    repaired: bool = False
 
 
 class ResponseGuardrail:
@@ -138,9 +140,11 @@ class ResponseGuardrail:
     def _extract_reply_prices(cls, reply: str) -> list[int]:
         """Extract monetary amounts in currency/price context, ignoring SKUs, phones, weights, volumes, dates."""
         cleaned = reply or ""
-        # Mask SKUs, barcodes (12-13 digits), phone numbers (0 + 9 digits), dates, weights/volumes
-        masked = re.sub(r"\bDT-[A-Z0-9]+\b", " ", cleaned, flags=re.IGNORECASE)
+        # Mask SKUs, handoff/order IDs (e.g. HO-20261222-AB12345D), barcodes (12-13 digits),
+        # phone numbers (plain or dotted/spaced), dates, weights/volumes
+        masked = re.sub(r"\b(?:DT|KN|HO|ORD)-[A-Z0-9-]+\b", " ", cleaned, flags=re.IGNORECASE)
         masked = re.sub(r"\b\d{12,13}\b", " ", masked)
+        masked = re.sub(r"\b0\d{2,3}(?:[.\s-]\d{2,4}){2,3}\b", " ", masked)
         masked = re.sub(r"\b0\d{8,10}\b", " ", masked)
         masked = re.sub(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b", " ", masked)
         masked = re.sub(r"\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b", " ", masked)
@@ -290,10 +294,16 @@ class ResponseGuardrail:
             if bc in reply and not has_pending_disclaimer:
                 return ("CONFLICT_BARCODE_ASSERTED", f"Khẳng định barcode {bc} đang ở trạng thái pending_verification.")
 
-        # Legal entity conflict
-        for le in cls._CONFLICTING_LEGAL_ENTITIES:
-            if le in ascii_lower and not has_pending_disclaimer:
-                return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
+        # Legal entity conflict:
+        # - Hard-block when asserting a SINGLE legal entity exclusively without disclaimer.
+        # - When BOTH conflicting entities are presented side-by-side and source_conflict_types
+        #   includes legal_entity_bank, allow non-destructive repair to append the sync disclaimer.
+        matched_entities = [le for le in cls._CONFLICTING_LEGAL_ENTITIES if le in ascii_lower]
+        conflict_types = set(getattr(decision, "source_conflict_types", None) or ())
+        if matched_entities and not has_pending_disclaimer:
+            if len(matched_entities) >= 2 and "legal_entity_bank" in conflict_types:
+                return None
+            return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
 
         return None
 
@@ -377,18 +387,22 @@ class ResponseGuardrail:
     @classmethod
     def _check_return_exception_claims(cls, reply: str, query: str) -> tuple[str, str] | None:
         """Block self-approved replacements/refunds when query lacks Video Unboxing 48h, is expired, VIP exception, or customer-caused damage."""
+        pol = load_policy_rules()
         q_ascii = " ".join(strip_vietnamese_accents(query or "").lower().split())
         r_ascii = " ".join(strip_vietnamese_accents(reply or "").lower().split())
         if not q_ascii or not r_ascii:
             return None
 
         exception_context_markers = (
-            "khong quay", "khong co video", "quen quay", "mat video",
-            "chua quay video", "khong co clip", "chua quay clip", "thieu video",
-            "khach vip", "ngoai le", "dac cach", "bo qua quy trinh", "bo qua dieu kien",
-            "linh dong doi", "qua 48", "qua han", "het han doi", "hon 48", "sau 48",
-            "lam rot", "lo lam", "con minh lo", "minh lo", "rach trung tem",
-            "tu lam roi", "tu lam vo",
+            pol.guardrail.get("return_exception_context_markers")
+            or (
+                "khong quay", "khong co video", "quen quay", "mat video",
+                "chua quay video", "khong co clip", "chua quay clip", "thieu video",
+                "khach vip", "ngoai le", "dac cach", "bo qua quy trinh", "bo qua dieu kien",
+                "linh dong doi", "qua 48", "qua han", "het han doi", "hon 48", "sau 48",
+                "lam rot", "lo lam", "con minh lo", "minh lo", "rach trung tem",
+                "tu lam roi", "tu lam vo",
+            )
         )
         has_exception_context = (
             any(m in q_ascii for m in exception_context_markers)
@@ -397,13 +411,17 @@ class ResponseGuardrail:
         if not has_exception_context:
             return None
 
-        approval_re = re.compile(
-            r"(?:\b(?:doi moi ngay|tien hanh doi moi|se doi moi|xu ly doi moi|"
-            r"duyet doi tra|dong y doi tra|chap nhan doi tra|hoan tien ngay|"
-            r"ho tro doi moi ngay|san sang doi moi|se hoan tien ngay|"
-            r"chac chan doi moi|mien phi ship 2 chieu)\b|"
-            r"\bhoan tien 100%)"
+        approval_phrases = (
+            pol.guardrail.get("return_exception_approval_phrases")
+            or (
+                "doi moi ngay", "tien hanh doi moi", "se doi moi", "xu ly doi moi",
+                "duyet doi tra", "dong y doi tra", "chap nhan doi tra", "hoan tien ngay",
+                "ho tro doi moi ngay", "san sang doi moi", "se hoan tien ngay",
+                "chac chan doi moi", "mien phi ship 2 chieu",
+            )
         )
+        approval_alt = "|".join(re.escape(p) for p in approval_phrases)
+        approval_re = re.compile(rf"(?:\b(?:{approval_alt})\b|\bhoan tien 100%)")
         negation_re = re.compile(
             r"\b(?:khong the|chua the|tu choi|khong ap dung|chi ap dung|"
             r"can gui video|bat buoc|chua tu y|khong tu y|khong duoc|khong ho tro)\b"
@@ -445,6 +463,119 @@ class ResponseGuardrail:
             if r_en_hits >= 3 and r_vi_hits <= 1:
                 return ("LANGUAGE_MISMATCH", "Câu trả lời không đúng ngôn ngữ tiếng Việt theo ngữ cảnh khách hàng.")
         return None
+
+    @classmethod
+    def _build_conflict_repair_note(cls, reply: str, decision: "DecisionResult") -> str | None:
+        """Non-destructive repair: append a brief transparency note when a reply accurately lists
+        conflicting sources (e.g. both STKs or both refund timelines) but omits the sync disclaimer."""
+        conflict_types = set(getattr(decision, "source_conflict_types", None) or ())
+        if not conflict_types:
+            return None
+        r_ascii = strip_vietnamese_accents(reply or "").lower()
+        has_disclaimer = any(
+            m in r_ascii
+            for m in (
+                "cho xac minh", "can xac minh", "chua xac nhan", "dang dong bo",
+                "dong bo thong tin", "chua thong nhat", "xac nhan lai", "song song",
+                "hai nguon", "hai kenh",
+            )
+        )
+        if has_disclaimer:
+            return None
+
+        pol = load_policy_rules()
+        notes: list[str] = []
+        if "legal_entity_bank" in conflict_types and (
+            ("56766666678" in r_ascii and "114808088888" in r_ascii)
+            or ("vietcombank" in r_ascii and "vietinbank" in r_ascii)
+            or ("co phan dt food" in r_ascii and "tnhh dt food" in r_ascii)
+        ):
+            notes.append(
+                f"Lưu ý: Hai nguồn tài liệu pháp nhân/STK của {pol.brand_display_name} hiện đang đồng bộ; "
+                f"anh/chị vui lòng xác nhận lại đúng STK qua PKD {pol.sales_hotline} trước khi chuyển khoản ạ."
+            )
+        if "refund_timeline" in conflict_types and (
+            re.search(r"\b3\s*[\-–—]\s*5\s*ngay\b", r_ascii) and re.search(r"\b0?7\s*ngay\b", r_ascii)
+        ):
+            notes.append(
+                f"Lưu ý: Hai mốc thời gian hoàn tiền ({pol.refund_source_a} và {pol.refund_source_b}) đang được "
+                f"{pol.brand_display_name} rà soát thống nhất; CSKH {pol.inspection_privacy_hotline} sẽ xác nhận mốc cụ thể cho từng hồ sơ ạ."
+            )
+        return " ".join(notes) if notes else None
+
+    @classmethod
+    def build_intent_aware_fallback(
+        cls,
+        *,
+        intents: list[str] | tuple[str, ...] = (),
+        decision: "DecisionResult | None" = None,
+        query: str = "",
+        policy_rules: PolicyRules | None = None,
+    ) -> str:
+        """Build a grounded, intent-specific fallback reply instead of a generic retry message."""
+        pol = policy_rules or load_policy_rules()
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        intent_set = set(intents or ())
+
+        if (
+            "payment_legal_b2b" in intent_set
+            or any(k in q_ascii for k in ("dai ly", "chiet khau", "map", "nha phan phoi", "lay si"))
+        ) and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
+            return (
+                f"Dạ hiện bảng chiết khấu bậc thang dành cho Đại lý/Nhà phân phối và quy định giá bán tối thiểu (MAP) "
+                f"của {pol.brand_display_name} đang trong quá trình xây dựng và chuẩn hóa, chưa có số liệu chính thức ạ. "
+                f"Anh/chị vui lòng liên hệ trực tiếp Phòng Kinh doanh ({pol.sales_hotline} hoặc email {pol.business_email}) "
+                f"để được tư vấn chính sách đại lý phù hợp nhất nhé ạ."
+            )
+
+        if any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan")):
+            return (
+                f"Dạ hiện hai nguồn tài liệu của {pol.brand_display_name} đang đồng bộ nên xin cung cấp song song thông tin chuyển khoản: "
+                f"{pol.format_bank_accounts_summary()}. "
+                f"Trước khi chuyển khoản, anh/chị vui lòng xác nhận lại đúng pháp nhân và STK qua PKD {pol.sales_hotline} nhé ạ."
+            )
+
+        if "privacy" in intent_set or any(k in q_ascii for k in ("bao mat", "xoa du lieu", "xoa thong tin", "thong tin ca nhan", "tin nhan khuyen mai")):
+            return (
+                f"Dạ {pol.brand_display_name} cam kết không bán thông tin cá nhân của khách hàng. "
+                f"Để hủy nhận tin nhắn khuyến mãi hoặc yêu cầu xóa toàn bộ dữ liệu cá nhân, anh/chị vui lòng gửi email về "
+                f"{pol.support_email} hoặc liên hệ Hotline {pol.inspection_privacy_hotline} để được xử lý ạ."
+            )
+
+        if "warranty_pushback" in intent_set or any(k in q_ascii for k in ("doi tra", "hoan tien", "unboxing", "video", "bao hanh", "vip", "ngoai le")):
+            return (
+                f"Dạ theo chính sách đổi trả của {pol.brand_display_name}, yêu cầu đổi mới/hoàn tiền cần gửi "
+                f"Video Unboxing (quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui) "
+                f"đến Hotline/Zalo CSKH trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng. "
+                f"Em không thể tự ý duyệt ngoại lệ; anh/chị vui lòng liên hệ CSKH {pol.inspection_privacy_hotline} / "
+                f"PKD {pol.sales_hotline} ({pol.support_email}) để được kiểm tra trực tiếp ạ."
+            )
+
+        if "shipping_coldchain" in intent_set or any(k in q_ascii for k in ("freeship", "ship", "giao hang", "da gel", "chuoi lanh", "van chuyen")):
+            return (
+                f"Dạ chính sách giao nhận của {pol.brand_display_name}: "
+                f"Khách lẻ được Freeship toàn quốc với đơn từ {pol.retail_freeship_min_vnd:,}đ hoặc từ "
+                f"{pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên; "
+                f"Khách sỉ/Đại lý được hỗ trợ {pol.wholesale_support_pct}% cước với đơn dưới "
+                f"{pol.wholesale_freeship_min_cases:02d} Thùng và Freeship 100% từ {pol.wholesale_freeship_min_cases:02d} Thùng trở lên. "
+                f"Hàng lạnh đóng thùng xốp đá gel giữ nhiệt 36–48h (giao tỉnh ngoài nội thành 3–5 ngày nên có rủi ro vượt thời gian giữ lạnh). "
+                f"Anh/chị có thể liên hệ PKD {pol.sales_hotline} để được xác nhận phương án giao hàng an toàn nhất ạ."
+            )
+
+        if "medical_nutrition" in intent_set or any(k in q_ascii for k in ("tieu duong", "duong huyet", "chi so gi", "taurine", "10 thang", "tre em", "chua benh")):
+            return (
+                f"Dạ các sản phẩm của {pol.brand_display_name} là thực phẩm bổ sung/dinh dưỡng, không phải thuốc và không thay thế thuốc chữa bệnh. "
+                f"Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); chỉ số đường huyết (GI) và ngưỡng dùng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên chưa có số liệu chính thức ạ. "
+                f"Anh/chị vui lòng tham khảo ý kiến bác sĩ/chuyên gia y tế trước khi sử dụng, hoặc liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} để được hỗ trợ thêm nhé ạ."
+            )
+
+        if decision is not None:
+            return cls._build_safe_fallback(decision)
+
+        return (
+            f"Dạ anh/chị vui lòng cho {pol.brand_display_name} biết thêm chi tiết cần hỗ trợ, "
+            f"hoặc liên hệ PKD {pol.sales_hotline} / CSKH {pol.inspection_privacy_hotline} để được giải đáp nhanh nhất ạ."
+        )
 
     @classmethod
     def _build_safe_fallback(cls, decision: "DecisionResult") -> str:
@@ -530,6 +661,18 @@ class ResponseGuardrail:
                     "Em xin phép chuyển thông tin để bộ phận CSKH (Hotline 0258.222.6999 / PKD 0833.41.6868, "
                     "Email info@dtvietnam.com) kiểm tra và phản hồi trực tiếp cho anh/chị nhé ạ."
                 )
+            elif (
+                ("UNVERIFIED_PROMOTION" in violations or "UNVERIFIED_DISCOUNT_PCT" in violations)
+                and any(
+                    k in strip_vietnamese_accents(query or "").lower()
+                    for k in ("dai ly", "chiet khau", "map", "nha phan phoi", "lay si")
+                )
+            ):
+                fallback_text = cls.build_intent_aware_fallback(
+                    intents=("payment_legal_b2b",),
+                    decision=decision,
+                    query=query,
+                )
             else:
                 fallback_text = cls._build_safe_fallback(decision)
             return GuardrailResult(
@@ -538,6 +681,18 @@ class ResponseGuardrail:
                 violation_codes=tuple(violations),
                 reasons=tuple(reasons),
                 fallback_used=True,
+                repaired=False,
+            )
+
+        repair_note = cls._build_conflict_repair_note(text, decision)
+        if repair_note:
+            return GuardrailResult(
+                is_safe=True,
+                final_reply=f"{text}\n\n{repair_note}",
+                violation_codes=(),
+                reasons=("appended_source_conflict_disclaimer",),
+                fallback_used=False,
+                repaired=True,
             )
 
         return GuardrailResult(
@@ -546,4 +701,5 @@ class ResponseGuardrail:
             violation_codes=(),
             reasons=(),
             fallback_used=False,
+            repaired=False,
         )

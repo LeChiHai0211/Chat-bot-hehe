@@ -9,6 +9,7 @@ from typing import Any
 
 from app.db import Database
 from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
+from app.services.consultation.policy_config import normalize_query_abbreviations
 from app.services.rag_service import strip_vietnamese_accents
 
 
@@ -95,7 +96,8 @@ class ProductEntityExtractor:
 
     @classmethod
     def extract(cls, query: str) -> ExtractedProductEntities:
-        raw = (query or "").strip()
+        raw_input = (query or "").strip()
+        raw, _ = normalize_query_abbreviations(raw_input)
         ascii_lower = strip_vietnamese_accents(raw).lower()
 
         product_line: str | None = None
