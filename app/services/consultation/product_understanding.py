@@ -323,14 +323,32 @@ class AliasMatcher:
             reasons: list[str] = []
             has_direct_match = False
 
-            if c.sku and c.sku.lower() in entities.normalized_ascii:
+            if c.sku and re.search(
+                rf"(?<![a-z0-9]){re.escape(c.sku.lower())}(?![a-z0-9])",
+                entities.normalized_ascii,
+            ):
                 score += 1.0
                 reasons.append(f"sku:{c.sku}")
                 has_direct_match = True
 
             for al in c.aliases:
                 al_ascii = strip_vietnamese_accents(al).lower()
-                if al_ascii and len(al_ascii) >= 4 and al_ascii in entities.normalized_ascii:
+                if not al_ascii or len(al_ascii) < 4:
+                    continue
+                is_sku_alias = al_ascii == (c.sku or "").lower() or bool(
+                    re.fullmatch(r"[a-z]{2,4}-[a-z0-9]+", al_ascii)
+                )
+                matched_alias = (
+                    bool(
+                        re.search(
+                            rf"(?<![a-z0-9]){re.escape(al_ascii)}(?![a-z0-9])",
+                            entities.normalized_ascii,
+                        )
+                    )
+                    if is_sku_alias
+                    else al_ascii in entities.normalized_ascii
+                )
+                if matched_alias:
                     score += 0.65
                     reasons.append(f"alias:{al}")
                     has_direct_match = True
@@ -543,13 +561,24 @@ class ProductDisambiguator:
         if len(candidates) == 1:
             return candidates[0], False, None
 
+        # If exactly one candidate explicitly matched by SKU token boundary, select it directly.
+        sku_matched = [
+            c for c in candidates if any(r.startswith("sku:") for r in c.matched_reasons)
+        ]
+        if len(sku_matched) == 1:
+            return sku_matched[0], False, None
+
         top = candidates[0]
         second = candidates[1]
         # Only auto-select if top clearly dominates second AND SKU or unambiguous attributes matched
-        if (top.score - second.score) >= 0.25 and (
-            top.sku and top.sku.lower() in entities.normalized_ascii
-            or top.score >= 1.15
-        ):
+        top_sku_hit = bool(
+            top.sku
+            and re.search(
+                rf"(?<![a-z0-9]){re.escape(top.sku.lower())}(?![a-z0-9])",
+                entities.normalized_ascii,
+            )
+        )
+        if (top.score - second.score) >= 0.25 and (top_sku_hit or top.score >= 1.15):
             return top, False, None
 
         preview = ", ".join(

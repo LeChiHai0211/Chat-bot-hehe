@@ -44,10 +44,10 @@ class Settings(BaseSettings):
     llm_fallback_enabled: bool = True
     llm_fallback_models: str = ""
     llm_fallback_providers: str = ""
-    llm_timeout_seconds: float = 30.0
+    llm_timeout_seconds: float = 12.0
     llm_max_retries: int = 2
     llm_circuit_breaker_enabled: bool = True
-    llm_single_pass_info_rag: bool = False
+    llm_single_pass_info_rag: bool = True
 
     embedding_provider: str = "none"
     embedding_model: str = ""

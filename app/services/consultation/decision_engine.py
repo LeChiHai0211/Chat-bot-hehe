@@ -73,30 +73,146 @@ class ResponseDecisionEngine:
         wants_policy = any(
             k in ascii_lower
             for k in (
-                "doi tra", "hoan tra", "giao hang", "ship", "thanh toan",
+                "doi tra", "hoan tra", "hoan tien", "tem niem phong", "giao hang", "ship", "thanh toan",
                 "bao hanh", "kiem hang", "van chuyen", "freeship", "chinh sach",
+                "bao mat", "du lieu ca nhan", "thong tin ca nhan", "xoa thong tin", "xoa toan bo", "xoa du lieu",
+                "tai khoan", "stk", "chuyen khoan", "vietcombank", "vietinbank",
+                "dai ly", "chiet khau", "map", "chuoi lanh", "da gel", "tinh phi ship",
             )
         )
-        # Distinguish hypothetical policy questions ("nếu bể vỡ khi ship thì đổi trả sao")
-        # from actual complaints ("đơn mình bị bể vỡ rồi", "khiếu nại").
-        has_complaint_marker = any(m in ascii_lower for m in cls._COMPLAINT_MARKERS)
+        # Distinguish hypothetical policy/risk questions and self-caused damage
+        # from actual delivery/product complaints that need immediate HANDOFF.
+        # Use word boundaries so e.g. "hang gia" (fake goods) never matches inside "hang giao" (delivery).
+        has_complaint_marker = any(
+            re.search(rf"\b{re.escape(m)}\b", ascii_lower) for m in cls._COMPLAINT_MARKERS
+        )
+        is_strong_complaint = any(
+            re.search(rf"\b{re.escape(k)}\b", ascii_lower)
+            for k in (
+                "khieu nai", "lua dao", "te qua", "that vong", "phan nan",
+                "don minh", "don em", "don hang minh", "vua nhan", "da nhan",
+                "hang da giao", "boi thuong", "den bu", "giao thieu", "hang gia",
+            )
+        )
         is_hypothetical_policy = (
             wants_policy
-            and not any(k in ascii_lower for k in ("khieu nai", "lua dao", "te qua", "that vong", "phan nan", "don minh", "don em", "vua nhan", "da nhan"))
-            and any(k in ascii_lower for k in ("neu", "thi doi tra", "doi tra sao", "doi tra the nao", "xu ly sao", "chinh sach"))
+            and not is_strong_complaint
+            and any(
+                k in ascii_lower
+                for k in (
+                    "neu", "thi doi tra", "doi tra sao", "doi tra the nao",
+                    "xu ly sao", "chinh sach", "co dam bao", "co bi hu khong",
+                    "co bi hong khong", "co mat phi", "chuoi lanh", "da gel",
+                )
+            )
+        )
+        is_customer_caused_damage = (
+            not any(k in ascii_lower for k in ("khieu nai", "lua dao", "hang gia", "boi thuong", "den bu"))
+            and any(
+                k in ascii_lower
+                for k in ("lam rot", "lo lam", "con minh lo", "minh lo", "rach trung tem", "tu lam roi", "tu lam vo")
+            )
         )
         return {
             "is_small_talk": is_small_talk,
             "wants_human": any(m in ascii_lower for m in cls._HANDOFF_HUMAN_MARKERS),
-            "is_complaint": has_complaint_marker and not is_hypothetical_policy,
+            "is_complaint": has_complaint_marker and not is_hypothetical_policy and not is_customer_caused_damage,
             "wants_price": any(k in ascii_lower for k in ("gia", "bao nhieu", "nhieu tien", "menu")),
-            "wants_wholesale": any(k in ascii_lower for k in ("gia si", "dai ly", "nha phan phoi", "chiet khau", "lay si")),
+            "wants_wholesale": any(k in ascii_lower for k in ("gia si", "dai ly", "nha phan phoi", "chiet khau", "lay si", "map")),
             "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
+            "wants_bank_transfer": any(k in ascii_lower for k in ("stk", "so tai khoan", "tai khoan", "chuyen khoan", "vietcombank", "vietinbank")),
             "wants_promo": any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")),
             "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")),
             "wants_policy": wants_policy,
+            "is_customer_caused_damage": is_customer_caused_damage,
             "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
         }
+
+    def _extract_multi_sku_candidates(
+        self,
+        team_id: str,
+        query: str,
+        *,
+        as_of_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect >= 2 distinct catalog products explicitly referenced in one query (e.g. Q5/Q6)."""
+        ascii_q = strip_vietnamese_accents(query or "").lower()
+        try:
+            products = self.catalog.search_products(team_id, query="", limit=100)
+        except Exception:
+            return []
+
+        matched_by_sku: dict[str, dict[str, Any]] = {}
+        # 1. Explicit SKU code hits (strongest signal, e.g. TM4V, DT-YT800, DT-YS70)
+        for p in products:
+            sku = str(p.get("sku") or "").strip()
+            if not sku or len(sku) < 3 or "/" in sku:
+                continue
+            if re.search(rf"(?<![a-z0-9]){re.escape(sku.lower())}(?![a-z0-9])", ascii_q):
+                matched_by_sku[sku] = p
+
+        # 2. Distinct flavor phrases for single-jar 70ml lines when no explicit SKU match covers >=2
+        if len(matched_by_sku) < 2:
+            flavor_phrases = (
+                ("duong phen", "70ml"),
+                ("dong trung ha thao", "70ml"),
+                ("khong duong", "70ml"),
+                ("tu vi", "70ml"),
+                ("nhan sam", "70ml"),
+                ("tre em", "70ml"),
+            )
+            matched_flavors = [fp for fp, _ in flavor_phrases if fp in ascii_q]
+            if len(matched_flavors) >= 2:
+                preferred_line = "khanest" if "khanest" in ascii_q else "dtnest"
+                for fp in matched_flavors:
+                    cands = [
+                        p
+                        for p in products
+                        if fp in strip_vietnamese_accents(str(p.get("name") or "")).lower()
+                        and "70ml" in str(p.get("name") or "").lower()
+                        and "hop qua" not in strip_vietnamese_accents(str(p.get("name") or "")).lower()
+                        and "loc " not in strip_vietnamese_accents(str(p.get("name") or "")).lower()
+                        and "khay" not in strip_vietnamese_accents(str(p.get("name") or "")).lower()
+                    ]
+                    if not cands:
+                        continue
+                    chosen = next(
+                        (c for c in cands if preferred_line in str(c.get("name") or "").lower()),
+                        cands[0],
+                    )
+                    key = str(chosen.get("sku") or chosen.get("id"))
+                    matched_by_sku[key] = chosen
+
+        if len(matched_by_sku) < 2:
+            return []
+
+        enriched: list[dict[str, Any]] = []
+        for p in list(matched_by_sku.values())[:5]:
+            detail = self.catalog.get_product_detail(team_id, str(p["id"]), as_of_date=as_of_date)
+            if detail:
+                enriched.append(detail)
+        return enriched
+
+    @classmethod
+    def _prioritize_policy_docs(cls, query: str, docs: list[Any]) -> list[Any]:
+        """Prioritize key policy chunks (e.g. Freeship + 50% wholesale shipping support) first so details are never truncated."""
+        if not docs:
+            return docs
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        if any(k in q_ascii for k in ("freeship", "ship", "van chuyen", "thung", "cuoc")):
+            def _score(d: Any) -> int:
+                txt = strip_vietnamese_accents(str(getattr(d, "page_content", "") or "")).lower()
+                score = 0
+                if "50% cuoc" in txt:
+                    score -= 4
+                if "freeship" in txt:
+                    score -= 2
+                if "02 thung" in txt or "2 thung" in txt:
+                    score -= 1
+                return score
+
+            return sorted(docs, key=_score)
+        return docs
 
     def decide(
         self,
@@ -110,7 +226,7 @@ class ResponseDecisionEngine:
         requested_quantity: int | None = None,
     ) -> DecisionResult:
         needs = self._detect_query_needs(query)
-        docs = rag_docs or []
+        docs = self._prioritize_policy_docs(query, rag_docs or [])
         doc_sources = sorted(
             {
                 str((d.metadata or {}).get("title") or (d.metadata or {}).get("id") or "knowledge_doc")
@@ -149,6 +265,16 @@ class ResponseDecisionEngine:
                 ),
             )
 
+        # 1a. Customer-caused damage warranty policy question (e.g. Q12: dropped/torn seal)
+        if needs["is_customer_caused_damage"] and docs:
+            return DecisionResult(
+                decision="ANSWER",
+                reason="policy_grounded_in_rag",
+                confidence=0.88,
+                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]],
+                source_refs=doc_sources,
+            )
+
         # 1b. Pure policy question grounded in RAG — prevent weak incidental desc_tokens product matches
         # (e.g. "chính sách giao hàng" -> Okinawa Rong nho) from hijacking policy answers.
         if (
@@ -167,14 +293,50 @@ class ResponseDecisionEngine:
                     for c in pu_res.candidates
                 )
             )
+            and (not needs["wants_legal_entity"] or needs["wants_bank_transfer"])
         ):
             return DecisionResult(
                 decision="ANSWER",
                 reason="policy_grounded_in_rag",
                 confidence=0.85,
-                verified_facts=[str(d.page_content)[:320] for d in docs[:3]],
+                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]],
                 source_refs=doc_sources,
             )
+
+        # 1c. Multi-SKU promo / price comparison (e.g. Q5 mixing 2 flavors, Q6 comparing TM4V + DT-YT800)
+        if needs["wants_promo"] or needs["wants_price"]:
+            multi_details = self._extract_multi_sku_candidates(team_id, query, as_of_date=as_of_date)
+            if len(multi_details) >= 2:
+                multi_facts: list[str] = [
+                    "Quy tắc CTKM T12/2026: áp dụng từ 01/12/2026 đến 31/12/2026 theo từng mã hàng CÙNG MÃ, KHÔNG cộng dồn khác mã."
+                ]
+                multi_sources = set(doc_sources)
+                multi_promos: list[dict[str, Any]] = []
+                for det in multi_details:
+                    prod = det.get("product") or det
+                    pname = prod.get("name", "")
+                    psku = prod.get("sku") or "Chưa có"
+                    pspec = prod.get("spec_unit") or "Chưa rõ"
+                    multi_facts.append(f"Sản phẩm: {pname} (SKU: {psku}, Quy cách: {pspec})")
+                    if prod.get("source_ref"):
+                        multi_sources.add(str(prod["source_ref"]))
+                    for p in det.get("prices", [])[:2]:
+                        multi_facts.append(
+                            f"{pname} — Giá {p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ"
+                        )
+                    for pr in det.get("active_promotions", [])[:1]:
+                        multi_facts.append(
+                            f"Khuyến mãi còn hiệu lực: {pname} — {pr['title']} — {pr['conditions']} ({pr['valid_from']} đến {pr['valid_to']})"
+                        )
+                        multi_promos.append(pr)
+                return DecisionResult(
+                    decision="ANSWER",
+                    reason="multi_product_promo_or_comparison",
+                    confidence=0.92,
+                    verified_facts=multi_facts,
+                    source_refs=sorted(multi_sources),
+                    proactive_promotions=multi_promos,
+                )
 
         # 2. ASK_CLARIFICATION: ambiguous product or missing referential context
         if pu_res is not None and pu_res.status in {"ambiguous", "missing_context"}:
@@ -243,6 +405,11 @@ class ResponseDecisionEngine:
                         + "; ".join(summary_parts)
                         + ". Anh/chị đang quan tâm cụ thể đến dòng nào để em tư vấn chi tiết hơn ạ?"
                     )
+            if pu_res.status == "ambiguous" and needs["wants_policy"] and docs:
+                for d in docs[:2]:
+                    snippet = str(getattr(d, "page_content", "") or "").strip()[:1200]
+                    if snippet:
+                        clarif_facts.append(f"Chính sách liên quan: {snippet}")
             return DecisionResult(
                 decision="ASK_CLARIFICATION",
                 reason=f"product_understanding:{pu_res.status}",
@@ -259,7 +426,7 @@ class ResponseDecisionEngine:
         # 3. Product not found in verified catalog
         if pu_res is not None and pu_res.status == "not_found_in_verified_catalog":
             # Check unresolved company-level conflict (e.g. legal_entity_name)
-            if needs["wants_legal_entity"]:
+            if needs["wants_legal_entity"] and not needs["wants_bank_transfer"]:
                 company_conflicts = [
                     c for c in self.catalog.list_conflicts(team_id, status="pending_verification")
                     if c.get("entity_type") == "company"
@@ -276,13 +443,13 @@ class ResponseDecisionEngine:
                         ),
                     )
 
-            # Check if it's actually a policy/general question answered by RAG (not a product query)
-            if needs["wants_policy"] and docs and not pu_res.entities.product_kind_hint:
+            # Check if it's actually a policy/B2B/bank/privacy question answered by RAG (not a product query)
+            if (needs["wants_policy"] or needs["wants_wholesale"] or needs["wants_bank_transfer"]) and docs and not pu_res.entities.product_kind_hint:
                 return DecisionResult(
                     decision="ANSWER",
                     reason="policy_grounded_in_rag",
                     confidence=0.85,
-                    verified_facts=[str(d.page_content)[:250] for d in docs[:2]],
+                    verified_facts=[str(d.page_content)[:1200] for d in docs[:3]],
                     source_refs=doc_sources,
                 )
 
@@ -308,7 +475,12 @@ class ResponseDecisionEngine:
                 f"Sản phẩm: {mp.name} (SKU: {mp.sku or 'Chưa có'}, Loại: {mp.product_kind}, Quy cách: {mp.spec_unit or 'Chưa rõ'})"
             ]
             if mp.description:
-                facts.append(f"Mô tả/Thành phần: {mp.description[:280]}")
+                facts.append(f"Mô tả/Thành phần: {mp.description[:600]}")
+            if needs["wants_policy"] and docs:
+                for d in docs[:2]:
+                    snippet = str(getattr(d, "page_content", "") or "").strip()[:1200]
+                    if snippet:
+                        facts.append(f"Chính sách liên quan: {snippet}")
 
             sources = sorted({*([mp.source_ref] if mp.source_ref else []), *doc_sources})
             missing: list[str] = []

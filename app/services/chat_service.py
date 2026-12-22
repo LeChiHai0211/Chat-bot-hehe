@@ -207,6 +207,9 @@ class ChatService:
         "cua", "sieu", "thi", "dt", "dtfood", "food", "rat", "vui", "duoc",
         "ho", "tro", "a", "nhe", "nha", "oi", "cam", "on", "shop", "helo",
         "hello", "hi", "alo", "long", "kinh",
+        "tu", "van", "san", "pham", "va", "dat", "hang", "dang", "quan", "tam",
+        "den", "nao", "gi", "can", "thong", "tin", "quy", "khach", "sang",
+        "phuc", "vu", "hay", "giup",
     }
     _IDENTITY_QUERY_MARKERS = (
         "la ai", "ban la", "em la", "ten gi", "danh tinh", "bot a",
@@ -591,25 +594,21 @@ class ChatService:
     ) -> bool:
         """Detect whether the turn involves ordering, phone/address validation, or checkout."""
         ascii_lower = strip_vietnamese_accents(clean_question).lower()
-        order_markers = (
-            "dat hang", "dat don", "mua ", "ban ", "chot don", "giao hang", "dia chi",
-            "so dien thoai", "sdt", "thanh toan", "cod", "chuyen khoan", "tien mat",
-            "phuong ", "xa ", "quan ", "huyen ", "tinh ", "thanh pho",
-            "duong ", "thon ", "xom ", "ap ", "so nha",
-            "toi muon mua", "minh muon mua", "ten toi la", "ten em la", "ten anh la", "ten chi la",
-            "minh dat", "lay giup", "them cho toi", "them cho em", "them cho anh", "them cho chi",
+
+        # 1. Hard checkout/contact/slot signals always stay on the tool-calling order path.
+        hard_order_markers = (
+            "chot don", "len don", "xac nhan dat", "dat don", "lay giup",
+            "them cho toi", "them cho em", "them cho anh", "them cho chi",
+            "ten toi la", "ten em la", "ten anh la", "ten chi la",
         )
-        if any(m in ascii_lower for m in order_markers):
-            return True
-        if re.search(
-            r"\b(?:cho\s+(?:toi|em|anh|chi|minh)|(?:toi|minh|em|anh|chi)\s+(?:lay|dat))\s+\d+\b",
-            ascii_lower,
-        ):
+        if any(m in ascii_lower for m in hard_order_markers):
             return True
         if re.search(r"\b(?:0\d{8,10}|(?:dt|ql|tl)\s*\d+)\b", ascii_lower):
             return True
         if validate_address(clean_question).is_valid:
             return True
+
+        # 2. If recent AI turn is already in checkout/slot-filling flow, keep tool-calling active.
         for msg in history_messages[-4:]:
             if isinstance(msg, AIMessage):
                 txt = _extract_text(msg.content)
@@ -629,6 +628,41 @@ class ChatService:
                     )
                 ):
                     return True
+
+        # 3. Conditional/policy/info questions mentioning "mua"/"đặt"/"chuyển khoản"
+        # must NOT trigger the multi-step tool-calling order loop.
+        policy_or_info_markers = (
+            "co duoc", "co bi", "co dam bao", "co mat phi", "freeship",
+            "tinh ship", "phi ship", "chinh sach", "doi tra", "kiem hang",
+            "khuyen mai", "uu dai", "bao nhieu", "the nao", "tai sao",
+            "stk", "so tai khoan", "chuoi lanh", "da gel", "dai ly",
+            "chiet khau", "bao mat", "xoa thong tin", "xoa du lieu",
+            "ten phap nhan", "phap nhan",
+        )
+        has_explicit_slot = bool(
+            re.search(r"\b(?:sdt|so dien thoai|dia chi|so nha|thon|xom|ap)\b", ascii_lower)
+        )
+        if not has_explicit_slot and (
+            any(m in ascii_lower for m in policy_or_info_markers)
+            or "?" in clean_question
+        ):
+            return False
+
+        # 4. Remaining direct order/shipping/payment turns.
+        order_markers = (
+            "dat hang", "mua ", "ban ", "giao hang", "dia chi",
+            "so dien thoai", "sdt", "thanh toan", "cod", "chuyen khoan", "tien mat",
+            "phuong ", "xa ", "quan ", "huyen ", "tinh ", "thanh pho",
+            "thon ", "xom ", "ap ", "so nha",
+            "toi muon mua", "minh muon mua", "minh dat",
+        )
+        if any(m in ascii_lower for m in order_markers):
+            return True
+        if re.search(
+            r"\b(?:cho\s+(?:toi|em|anh|chi|minh)|(?:toi|minh|em|anh|chi)\s+(?:lay|dat))\s+\d+\b",
+            ascii_lower,
+        ):
+            return True
         return False
 
     @classmethod
@@ -1372,8 +1406,12 @@ class ChatService:
     def _is_pure_greeting_or_intro_block(cls, text: str) -> bool:
         """Return True when text contains only greeting/self-introduction phrases."""
         ascii_lower = strip_vietnamese_accents(text).lower()
+        if any(ch.isdigit() for ch in ascii_lower):
+            return False
         tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
-        return bool(tokens) and all(tok in cls._GREETING_INTRO_ONLY_TOKENS for tok in tokens)
+        if not tokens or len(tokens) > 45:
+            return False
+        return all(tok in cls._GREETING_INTRO_ONLY_TOKENS for tok in tokens)
 
     @classmethod
     def _strip_redundant_greeting_prefix(cls, text: str) -> str:
@@ -2637,11 +2675,17 @@ class ChatService:
 
             try:
                 if self.settings.llm_use_tool_calling and not use_single_pass_info:
+                    tool_budget_seconds = 20.0
+                    tool_deadline = time.monotonic() + tool_budget_seconds
+
                     @tool
                     def search_team_knowledge(query: str) -> str:
                         """Tra cứu thông tin sản phẩm, giá bán, quy cách, FAQ và chính sách từ kho kiến thức của đội ngũ."""
                         cleaned_tool_query = query.strip()
-                        if cleaned_tool_query.lower() in normalized_initial_queries:
+                        if (
+                            time.monotonic() >= tool_deadline
+                            or cleaned_tool_query.lower() in normalized_initial_queries
+                        ):
                             return (
                                 pre_retrieved_text
                                 or "Không tìm thấy thông tin phù hợp trong kho kiến thức."
@@ -2678,7 +2722,7 @@ class ChatService:
                         )
                         result = agent.invoke(
                             {"messages": hist + [HumanMessage(content=clean_question)]},
-                            config={"recursion_limit": 12},
+                            config={"recursion_limit": 6},
                         )
                         messages = result.get("messages", []) if isinstance(result, dict) else []
                         return _extract_text(messages[-1].content) if messages else ""
@@ -2688,6 +2732,7 @@ class ChatService:
                             _run_agent_candidate,
                             require_tools=True,
                             side_effect_committed=lambda: order_committed[0],
+                            max_total_seconds=tool_budget_seconds,
                         )
                         used_provider = route_res.provider_name
                         used_model = route_res.model_name
