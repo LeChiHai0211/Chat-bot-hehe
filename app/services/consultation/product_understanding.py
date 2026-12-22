@@ -175,7 +175,9 @@ class ProductEntityExtractor:
             weight_g = f"{num * 1000}g" if unit == "kg" else f"{num}g"
 
         target_audience: str | None = None
-        if any(k in ascii_lower for k in ("tre em", "cho be", "be ", "em be", "tre nho")):
+        if any(k in ascii_lower for k in ("tre em", "cho be", "em be", "tre nho")) or re.search(
+            r"\bbe\b(?!\s+(?:vo|nap|chai|hu|ly|chen|coc|hop)\b)", ascii_lower
+        ):
             target_audience = "trẻ em"
         elif any(k in ascii_lower for k in ("khong duong", "tieu duong", "an kieng")):
             target_audience = "không đường / ăn kiêng"
@@ -358,6 +360,9 @@ class AliasMatcher:
                         "them", "lai", "rat", "tot", "nhu", "lam", "xem", "can", "bi",
                         "hon", "nhieu", "thu", "thich", "dang", "hoc", "choi", "biet",
                         "nguoi", "dung", "moi", "ngay", "hom", "con", "khi", "tu",
+                        # Generic policy/commerce terms that appear incidentally in product descriptions
+                        "chinh", "sach", "hang", "giao", "kiem", "van", "chuyen",
+                        "doi", "tra", "thanh", "toan", "cod", "ship", "freeship", "bao", "hanh",
                     }
                     meaningful_d = {t for t in d_overlap if len(t) >= 3 and t not in desc_stopwords}
                     if not meaningful_d:
@@ -372,6 +377,12 @@ class AliasMatcher:
                 score += 0.25
                 reasons.append(f"line:{c.product_line}")
                 has_direct_match = True
+
+            # Slight boost when the product's primary name starts with the matched line/keyword
+            # (e.g. "rong nho" -> "Okinawa - Rong nho tách nước" over "Baby Joy - Nước trái cây yến sào rong nho").
+            if p_overlap and "rong" in p_overlap and "nho" in p_overlap:
+                if "rong nho" in strip_vietnamese_accents(c.name).lower() and "nuoc trai cay" not in strip_vietnamese_accents(c.name).lower():
+                    score += 0.08
 
             if score > 0.0:
                 c.score = round(score, 4)
@@ -587,10 +598,28 @@ class ProductContextResolver:
             )
             if any(m in entities.normalized_ascii for m in other_family_markers):
                 return [], False, None
-            pkg_match = [
-                p for p in unique_prior
-                if entities.package_form and p.attributes.get("package_form") == entities.package_form
-            ]
+            def _prior_matches_pkg(p: ProductCandidate) -> bool:
+                if not entities.package_form:
+                    return False
+                if p.attributes.get("package_form") == entities.package_form:
+                    return True
+                if entities.package_form == "hộp":
+                    p_norm = strip_vietnamese_accents(f"{p.name} {p.spec_unit}").lower()
+                    return "hop qua" in p_norm or "hop 2 " in p_norm or "hop 4 " in p_norm
+                return False
+
+            if "hop qua" in entities.normalized_ascii:
+                gift_prior = [
+                    p for p in unique_prior
+                    if _prior_matches_pkg(p) and "hop qua" in strip_vietnamese_accents(p.name).lower()
+                ]
+                if len(gift_prior) >= 2:
+                    return gift_prior, False, None
+                return [], False, None
+
+            if selected_id and selected_id in by_id and _prior_matches_pkg(by_id[selected_id]):
+                return [by_id[selected_id]], False, None
+            pkg_match = [p for p in unique_prior if _prior_matches_pkg(p)]
             is_qty_price_followup = bool(
                 re.search(
                     r"\b(?:bao nhieu|may\s+(?:tho|hu|chen|hop|loc)|can\s+(?:du\s+)?\d+|"
@@ -636,7 +665,21 @@ class ProductContextResolver:
             )
 
         if entities.package_form:
-            pkg_prior = [p for p in unique_prior if p.attributes.get("package_form") == entities.package_form]
+            def _ctx_matches_pkg(p: ProductCandidate) -> bool:
+                if p.attributes.get("package_form") == entities.package_form:
+                    return True
+                if entities.package_form == "hộp":
+                    p_norm = strip_vietnamese_accents(f"{p.name} {p.spec_unit}").lower()
+                    return "hop qua" in p_norm or "hop 2 " in p_norm or "hop 4 " in p_norm
+                return False
+
+            # If user explicitly refers to the previously selected product ("5 hộp đó", "hộp này")
+            # and that selected product matches the mentioned package form, keep it instead of
+            # widening back to all mentioned candidates.
+            if selected_id and selected_id in by_id and _ctx_matches_pkg(by_id[selected_id]):
+                return [by_id[selected_id]], False, None
+
+            pkg_prior = [p for p in unique_prior if _ctx_matches_pkg(p)]
             if pkg_prior:
                 return pkg_prior, False, None
 

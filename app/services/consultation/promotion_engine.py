@@ -528,6 +528,61 @@ class PriceCalculator:
         options.sort(key=lambda o: o.benefit_value_vnd, reverse=True)
         return options
 
+    @staticmethod
+    def calculate_for_target_total(
+        *,
+        product_id: str,
+        product_name: str,
+        unit_price_vnd: int,
+        target_total_quantity: int,
+        promotions: list[PromotionRule] | None = None,
+        shipping_fee_vnd: int = 0,
+        as_of_date: str | None = None,
+        customer_segment: str | None = None,
+    ) -> PriceBreakdown:
+        """Find minimum paid quantity whose delivered quantity (paid + gift) reaches target_total_quantity."""
+        target = max(1, int(target_total_quantity))
+        for paid_qty in range(1, target + 1):
+            bd = PriceCalculator.calculate(
+                items=[OrderLineItem(product_id, product_name, unit_price_vnd, paid_qty)],
+                promotions=promotions,
+                shipping_fee_vnd=shipping_fee_vnd,
+                as_of_date=as_of_date,
+                customer_segment=customer_segment,
+            )
+            if bd.total_delivered_quantity >= target:
+                return bd
+        return PriceCalculator.calculate(
+            items=[OrderLineItem(product_id, product_name, unit_price_vnd, target)],
+            promotions=promotions,
+            shipping_fee_vnd=shipping_fee_vnd,
+            as_of_date=as_of_date,
+            customer_segment=customer_segment,
+        )
+
+
+def is_target_total_quantity_query(query: str) -> bool:
+    """Return True when customer specifies desired total received quantity and asks how many to purchase."""
+    from app.services.rag_service import strip_vietnamese_accents
+
+    ascii_lower = strip_vietnamese_accents(query or "").lower()
+    has_target_total = bool(
+        re.search(
+            r"\b(?:chi\s+can[^\n?.]{0,20}?\d+|can\s+(?:du\s+)?\d+|"
+            r"muon\s+(?:nhan|co|duoc|lay)\s+(?:du\s+)?\d+|"
+            r"de\s+(?:nhan|duoc|co)\s+(?:du\s+)?\d+|nhan\s+du\s+\d+)\b",
+            ascii_lower,
+        )
+    )
+    asks_buy_qty = bool(
+        re.search(
+            r"\b(?:(?:can|phai|thi)\s+(?:mua|dat|tra|thanh\s+toan)\s+(?:bao\s+nhieu|may)|"
+            r"(?:mua|dat)\s+(?:bao\s+nhieu|may))\b",
+            ascii_lower,
+        )
+    )
+    return has_target_total and asks_buy_qty
+
 
 def extract_requested_quantity(query: str) -> int | None:
     """Extract requested item quantity (e.g. '7 thố', 'mua 7') ignoring weight/volume units."""

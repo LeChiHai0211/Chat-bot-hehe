@@ -68,6 +68,14 @@ class ResponseGuardrail:
         "bao hanh 10 nam",
         "hoan tien 100% moi truong hop",
     )
+    _HOLDING_FILLER_MARKERS = (
+        "em xin phep tra cuu",
+        "xin phep tra cuu chi tiet",
+        "de em tra cuu",
+        "em se tra cuu",
+        "de em kiem tra lai",
+        "xin phep kiem tra lai",
+    )
     _VI_FUNCTION_WORDS = {
         "da", "em", "anh", "chi", "quy", "khach", "san", "pham", "gia",
         "bao", "nhieu", "khong", "co", "duoc", "la", "cua", "cho", "xin",
@@ -270,14 +278,20 @@ class ResponseGuardrail:
         )
         for m in claim_re.finditer(normalized):
             # Inspect the immediately preceding segment within the same clause for negation.
+            # Keep sentence/semicolon/colon boundaries, but allow commas inside standard disclaimers
+            # like "khong co tac dung chua benh, dieu tri hay thay the thuoc chua benh".
             clause_start = max(
                 normalized.rfind(".", 0, m.start()),
-                normalized.rfind(",", 0, m.start()),
                 normalized.rfind(";", 0, m.start()),
                 normalized.rfind(":", 0, m.start()),
                 0,
             )
-            prefix = normalized[max(clause_start, m.start() - 45) : m.start()]
+            prefix = normalized[max(clause_start, m.start() - 75) : m.start()]
+            # If the phrase is literally part of "thuoc chua benh" / "thuoc dieu tri" after a negation
+            # or standard disclaimer ("tham khao y kien bac si"), do not flag it as a medical claim.
+            if m.group(0) in {"chua benh", "dieu tri"} and normalized[max(0, m.start() - 6) : m.start()] == "thuoc ":
+                if negation_re.search(prefix) or "tham khao" in prefix or "y kien bac si" in prefix:
+                    continue
             if not negation_re.search(prefix):
                 return (
                     "MEDICAL_CLAIM_FORBIDDEN",
@@ -348,6 +362,14 @@ class ResponseGuardrail:
         if any(p in ascii_lower for p in ("nhan vien da tiep nhan", "da xac nhan tiep nhan")):
             violations.append("FALSE_HUMAN_ACCEPTANCE")
             reasons.append("Không được khẳng định nhân viên đã tiếp nhận khi chưa có xác nhận.")
+
+        # Block dead-end holding filler messages when verified facts or controlled clarification already exist
+        if (
+            (decision.verified_facts or decision.controlled_fallback_reply)
+            and any(m in ascii_lower for m in cls._HOLDING_FILLER_MARKERS)
+        ):
+            violations.append("EMPTY_HOLDING_FILLER")
+            reasons.append("Không trả lời câu chờ 'xin phép tra cứu' khi đã có dữ liệu xác minh.")
 
         for check_res in (
             cls._check_prices(text, decision),

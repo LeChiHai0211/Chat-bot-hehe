@@ -247,6 +247,7 @@ class RAGService:
         rag_cache_enabled: bool = True,
         rag_cache_ttl: int = 600,
         rag_cache_maxsize: int = 512,
+        max_chunks_per_doc: int = 2,
     ) -> None:
         self.db = db
         self.faiss_dir = Path(faiss_dir)
@@ -258,6 +259,7 @@ class RAGService:
         self._rag_cache_enabled = rag_cache_enabled
         self._rag_cache_ttl = max(0, int(rag_cache_ttl))
         self._rag_cache_maxsize = max(1, int(rag_cache_maxsize))
+        self._max_chunks_per_doc = max(1, int(max_chunks_per_doc))
         self._embed_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._team_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -988,6 +990,7 @@ class RAGService:
         k: int = 8,
         *,
         typo_query: str | None = None,
+        max_chunks_per_doc: int | None = None,
     ) -> list[Document]:
         """Search a team's BM25 + vector indexes via Reciprocal Rank Fusion (RRF)."""
         if not query or not query.strip() or k <= 0:
@@ -1042,6 +1045,11 @@ class RAGService:
                     )
 
             index_version = int(loaded_meta.get("index_version", 0))
+            effective_cap = (
+                self._max_chunks_per_doc
+                if max_chunks_per_doc is None
+                else max(1, int(max_chunks_per_doc))
+            )
             cache_key = (
                 team_id,
                 knowledge_version,
@@ -1049,6 +1057,7 @@ class RAGService:
                 query.strip().lower(),
                 (typo_query or "").strip().lower(),
                 k,
+                effective_cap,
             )
             if self._rag_cache_enabled and self._rag_cache_ttl > 0:
                 now_mono = time.monotonic()
@@ -1161,11 +1170,25 @@ class RAGService:
                         from_corrected=False,
                     )
 
-            ranked_keys = sorted(
+            sorted_keys = sorted(
                 fused_scores.keys(),
                 key=lambda key: fused_scores[key],
                 reverse=True,
-            )[:k]
+            )
+            ranked_keys: list[tuple[str, str]] = []
+            overflow_keys: list[tuple[str, str]] = []
+            doc_counts: dict[str, int] = defaultdict(int)
+            for key in sorted_keys:
+                if len(ranked_keys) >= k:
+                    break
+                doc_id = key[0] or f"__chunk__:{key[1]}"
+                if doc_counts[doc_id] < effective_cap:
+                    ranked_keys.append(key)
+                    doc_counts[doc_id] += 1
+                else:
+                    overflow_keys.append(key)
+            if len(ranked_keys) < k and overflow_keys:
+                ranked_keys.extend(overflow_keys[: k - len(ranked_keys)])
 
             results: list[Document] = []
             for key in ranked_keys:

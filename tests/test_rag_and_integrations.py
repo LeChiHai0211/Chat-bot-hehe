@@ -610,6 +610,7 @@ def test_messenger_first_time_greeting_order_and_once_only(
         enable_messenger=True,
         page_access_token="page-token",
         verify_token="verify-token",
+        messenger_app_secret="",
         chat_history_ttl_hours=6.0,
         first_time_greeting_text=greeting_only,
         first_time_greeting_with_question_text=greeting_with_q,

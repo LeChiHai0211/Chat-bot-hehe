@@ -14,6 +14,7 @@ from app.services.consultation.promotion_engine import (
     PriceCalculator,
     PromotionRule,
     extract_requested_quantity,
+    is_target_total_quantity_query,
 )
 from app.services.consultation.response_guardrail import ResponseGuardrail
 from app.services.rag_service import strip_vietnamese_accents
@@ -69,16 +70,31 @@ class ResponseDecisionEngine:
         ascii_lower = strip_vietnamese_accents(query or "").lower().strip()
         cleaned_ascii = re.sub(r"[^\w\s]", "", ascii_lower).strip()
         is_small_talk = cleaned_ascii in cls._SMALL_TALK_PHRASES
+        wants_policy = any(
+            k in ascii_lower
+            for k in (
+                "doi tra", "hoan tra", "giao hang", "ship", "thanh toan",
+                "bao hanh", "kiem hang", "van chuyen", "freeship", "chinh sach",
+            )
+        )
+        # Distinguish hypothetical policy questions ("nếu bể vỡ khi ship thì đổi trả sao")
+        # from actual complaints ("đơn mình bị bể vỡ rồi", "khiếu nại").
+        has_complaint_marker = any(m in ascii_lower for m in cls._COMPLAINT_MARKERS)
+        is_hypothetical_policy = (
+            wants_policy
+            and not any(k in ascii_lower for k in ("khieu nai", "lua dao", "te qua", "that vong", "phan nan", "don minh", "don em", "vua nhan", "da nhan"))
+            and any(k in ascii_lower for k in ("neu", "thi doi tra", "doi tra sao", "doi tra the nao", "xu ly sao", "chinh sach"))
+        )
         return {
             "is_small_talk": is_small_talk,
             "wants_human": any(m in ascii_lower for m in cls._HANDOFF_HUMAN_MARKERS),
-            "is_complaint": any(m in ascii_lower for m in cls._COMPLAINT_MARKERS),
+            "is_complaint": has_complaint_marker and not is_hypothetical_policy,
             "wants_price": any(k in ascii_lower for k in ("gia", "bao nhieu", "nhieu tien", "menu")),
             "wants_wholesale": any(k in ascii_lower for k in ("gia si", "dai ly", "nha phan phoi", "chiet khau", "lay si")),
             "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
             "wants_promo": any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")),
             "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")),
-            "wants_policy": any(k in ascii_lower for k in ("doi tra", "hoan tra", "giao hang", "ship", "thanh toan", "bao hanh")),
+            "wants_policy": wants_policy,
             "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
         }
 
@@ -133,6 +149,33 @@ class ResponseDecisionEngine:
                 ),
             )
 
+        # 1b. Pure policy question grounded in RAG — prevent weak incidental desc_tokens product matches
+        # (e.g. "chính sách giao hàng" -> Okinawa Rong nho) from hijacking policy answers.
+        if (
+            needs["wants_policy"]
+            and docs
+            and pu_res is not None
+            and pu_res.status in {"ambiguous", "not_found_in_verified_catalog"}
+            and not pu_res.entities.product_line
+            and not pu_res.entities.package_form
+            and not pu_res.entities.volume_ml
+            and not pu_res.entities.weight_g
+            and (
+                pu_res.status == "not_found_in_verified_catalog"
+                or all(
+                    c.matched_reasons and all(r.startswith("desc_tokens:") for r in c.matched_reasons)
+                    for c in pu_res.candidates
+                )
+            )
+        ):
+            return DecisionResult(
+                decision="ANSWER",
+                reason="policy_grounded_in_rag",
+                confidence=0.85,
+                verified_facts=[str(d.page_content)[:320] for d in docs[:3]],
+                source_refs=doc_sources,
+            )
+
         # 2. ASK_CLARIFICATION: ambiguous product or missing referential context
         if pu_res is not None and pu_res.status in {"ambiguous", "missing_context"}:
             q = pu_res.clarification_question or (
@@ -162,6 +205,44 @@ class ResponseDecisionEngine:
                     + (f"Hiện đang có ưu đãi {proactive_promos[0]['title']} ({proactive_promos[0]['conditions']}). " if proactive_promos else "")
                     + q
                 )
+            elif pu_res.status == "ambiguous" and pu_res.candidates:
+                # Populate verified catalog facts (prices, packaging, active promos) for top candidates
+                # so the LLM can present real candidate options without triggering PRICE_UNVERIFIED.
+                summary_parts: list[str] = []
+                for cand in pu_res.candidates[:5]:
+                    detail = self.catalog.get_product_detail(
+                        team_id, cand.product_id, as_of_date=as_of_date
+                    )
+                    price_bits: list[str] = []
+                    for p in (detail or {}).get("prices", [])[:2]:
+                        price_str = f"{p['amount_vnd']:,}đ"
+                        label = f"Giá {p['price_type']} ({p['spec_unit']}): {price_str}"
+                        clarif_facts.append(f"{cand.name} — {label}")
+                        if p.get("price_type") == "retail_vat":
+                            price_bits.append(price_str)
+                    spec_txt = cand.spec_unit or ""
+                    part_desc = f"{cand.name}"
+                    if spec_txt:
+                        part_desc += f" ({spec_txt})"
+                    if price_bits:
+                        part_desc += f": {price_bits[0]}"
+                    summary_parts.append(part_desc)
+                    clarif_facts.append(
+                        f"Sản phẩm: {cand.name} (SKU: {cand.sku or 'Chưa có'}, Quy cách: {spec_txt or 'Chưa rõ'})"
+                    )
+                    cand_promos = list((detail or {}).get("active_promotions", []))
+                    for pr in cand_promos[:1]:
+                        clarif_facts.append(
+                            f"Khuyến mãi còn hiệu lực: {cand.name} — {pr['title']} — {pr['conditions']} ({pr['valid_from']} đến {pr['valid_to']})"
+                        )
+                        if not proactive_promos:
+                            proactive_promos.append(pr)
+                if summary_parts:
+                    q = (
+                        f"Dạ {BRAND_DISPLAY_NAME} hiện có một số sản phẩm phù hợp: "
+                        + "; ".join(summary_parts)
+                        + ". Anh/chị đang quan tâm cụ thể đến dòng nào để em tư vấn chi tiết hơn ạ?"
+                    )
             return DecisionResult(
                 decision="ASK_CLARIFICATION",
                 reason=f"product_understanding:{pu_res.status}",
@@ -320,33 +401,73 @@ class ResponseDecisionEngine:
             ]
             calc_fallback_reply = ""
             if qty and qty > 0 and retail_unit_price > 0 and not missing:
-                computed_bd = PriceCalculator.calculate(
-                    items=[OrderLineItem(mp.product_id, mp.name, retail_unit_price, qty)],
-                    promotions=promo_rules or None,
-                    as_of_date=as_of_date,
-                )
-                facts.append(
-                    f"Tính toán xác minh cho số lượng {qty}: "
-                    f"Mua {computed_bd.purchased_quantity}, Tặng {computed_bd.gift_quantity}, "
-                    f"Tổng thực nhận {computed_bd.total_delivered_quantity}, "
-                    f"Đơn giá {computed_bd.unit_price_vnd:,}đ, Tổng thanh toán {computed_bd.total_payable_vnd:,}đ."
-                )
+                is_reverse = is_target_total_quantity_query(query)
                 unit_label = mp.attributes.get("package_form") or mp.spec_unit or "sản phẩm"
-                if computed_bd.gift_quantity > 0:
+                if is_reverse:
+                    computed_bd = PriceCalculator.calculate_for_target_total(
+                        product_id=mp.product_id,
+                        product_name=mp.name,
+                        unit_price_vnd=retail_unit_price,
+                        target_total_quantity=qty,
+                        promotions=promo_rules or None,
+                        as_of_date=as_of_date,
+                    )
+                    facts.append(
+                        f"Tính toán ngược để nhận đủ {qty} {unit_label}: "
+                        f"Chỉ cần mua {computed_bd.purchased_quantity} {unit_label}, "
+                        f"Tặng {computed_bd.gift_quantity} {unit_label}, "
+                        f"Tổng thực nhận {computed_bd.total_delivered_quantity} {unit_label}, "
+                        f"Đơn giá {computed_bd.unit_price_vnd:,}đ, Tổng thanh toán {computed_bd.total_payable_vnd:,}đ."
+                    )
                     promo_desc = ", ".join(computed_bd.applied_promotion_names) or "CTKM hiện hành"
-                    calc_fallback_reply = (
-                        f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
-                        f"khi anh/chị mua {computed_bd.purchased_quantity} {unit_label} theo chương trình {promo_desc}, "
-                        f"anh/chị được tặng thêm {computed_bd.gift_quantity} {unit_label}, "
-                        f"tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
-                        f"(tổng tiền thanh toán cho {computed_bd.billable_quantity} {unit_label} mua là {computed_bd.total_payable_vnd:,}đ) ạ."
-                    )
+                    if computed_bd.gift_quantity > 0:
+                        extra_note = (
+                            f" (dư {computed_bd.total_delivered_quantity - qty} {unit_label} so với mức {qty} {unit_label} anh/chị cần)"
+                            if computed_bd.total_delivered_quantity > qty
+                            else ""
+                        )
+                        calc_fallback_reply = (
+                            f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
+                            f"để nhận đủ {qty} {unit_label} theo chương trình {promo_desc}, "
+                            f"anh/chị chỉ cần mua {computed_bd.purchased_quantity} {unit_label}, "
+                            f"được tặng thêm {computed_bd.gift_quantity} {unit_label}, "
+                            f"tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label}{extra_note} "
+                            f"và tổng tiền thanh toán là {computed_bd.total_payable_vnd:,}đ ạ."
+                        )
+                    else:
+                        calc_fallback_reply = (
+                            f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
+                            f"hiện chưa có khuyến mãi tặng thêm cho sản lượng này nên để nhận đủ {qty} {unit_label}, "
+                            f"anh/chị cần mua {computed_bd.purchased_quantity} {unit_label} "
+                            f"với tổng thanh toán là {computed_bd.total_payable_vnd:,}đ ạ."
+                        )
                 else:
-                    calc_fallback_reply = (
-                        f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
-                        f"khi mua {computed_bd.purchased_quantity} {unit_label}, tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
-                        f"và tổng thanh toán là {computed_bd.total_payable_vnd:,}đ ạ."
+                    computed_bd = PriceCalculator.calculate(
+                        items=[OrderLineItem(mp.product_id, mp.name, retail_unit_price, qty)],
+                        promotions=promo_rules or None,
+                        as_of_date=as_of_date,
                     )
+                    facts.append(
+                        f"Tính toán xác minh cho số lượng {qty}: "
+                        f"Mua {computed_bd.purchased_quantity}, Tặng {computed_bd.gift_quantity}, "
+                        f"Tổng thực nhận {computed_bd.total_delivered_quantity}, "
+                        f"Đơn giá {computed_bd.unit_price_vnd:,}đ, Tổng thanh toán {computed_bd.total_payable_vnd:,}đ."
+                    )
+                    if computed_bd.gift_quantity > 0:
+                        promo_desc = ", ".join(computed_bd.applied_promotion_names) or "CTKM hiện hành"
+                        calc_fallback_reply = (
+                            f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
+                            f"khi anh/chị mua {computed_bd.purchased_quantity} {unit_label} theo chương trình {promo_desc}, "
+                            f"anh/chị được tặng thêm {computed_bd.gift_quantity} {unit_label}, "
+                            f"tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
+                            f"(tổng tiền thanh toán cho {computed_bd.billable_quantity} {unit_label} mua là {computed_bd.total_payable_vnd:,}đ) ạ."
+                        )
+                    else:
+                        calc_fallback_reply = (
+                            f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
+                            f"khi mua {computed_bd.purchased_quantity} {unit_label}, tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
+                            f"và tổng thanh toán là {computed_bd.total_payable_vnd:,}đ ạ."
+                        )
 
             if missing:
                 return DecisionResult(
