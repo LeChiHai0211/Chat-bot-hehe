@@ -587,6 +587,61 @@ class ProductContextResolver:
                 seen.add(p.product_id)
                 unique_prior.append(p)
 
+        # Preserve hehe/main's active-product continuity for short follow-ups ("bao nhiêu", "được tặng mấy"),
+        # while avoiding hijacking pure policy questions, off-topic chatter, or explicit flavor/line switches.
+        selected_prod_early = by_id.get(selected_id) if selected_id else None
+        selected_name_ascii = (
+            strip_vietnamese_accents(selected_prod_early.name).lower()
+            if selected_prod_early is not None
+            else ""
+        )
+        msg_ascii = entities.normalized_ascii or ""
+        flavor_keywords = (
+            "dong trung", "tre em", "khong duong", "duong phen", "tu vi",
+            "che yen", "rong nho", "thach", "baby joy", "sua yen", "nhan sam",
+        )
+        switched_flavor = any(
+            kw in msg_ascii and kw not in selected_name_ascii
+            for kw in flavor_keywords
+        )
+        asked_general_menu = any(
+            w in msg_ascii
+            for w in (
+                "menu", "bang gia", "co nhung loai", "loai khac",
+                "dong khac", "san pham khac", "ban gi", "con loai nao",
+                "hop qua",
+            )
+        )
+        is_policy_query = any(
+            w in msg_ascii
+            for w in (
+                "chinh sach", "giao hang", "kiem hang", "doi tra", "hoan tra",
+                "van chuyen", "ship", "thanh toan", "cod", "freeship", "bao hanh",
+            )
+        )
+        is_topic_switch = bool(
+            entities.product_line
+            or entities.target_audience
+            or getattr(entities, "sku", None)
+            or switched_flavor
+            or asked_general_menu
+            or is_policy_query
+        )
+        is_followup_signal = bool(
+            re.search(
+                r"\b(?:gia|bao nhieu|nhieu tien|mua|tang|may\s+(?:tho|hu|chen|hop|loc)|"
+                r"can\s+(?:du\s+)?\d+|tong\s+(?:cong|tien|nhan)|khuyen mai|uu dai|"
+                r"thanh phan|cach dung|bao quan|quy cach|dat|chot|lay)\b",
+                msg_ascii,
+            )
+        )
+        keep_active_product = (
+            bool(selected_id)
+            and selected_prod_early is not None
+            and not is_topic_switch
+            and is_followup_signal
+        )
+
         if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
             if not unique_prior:
                 return [], False, None
@@ -633,6 +688,8 @@ class ProductContextResolver:
                 if selected_id and selected_id in by_id:
                     return [by_id[selected_id]], False, None
                 return unique_prior, False, None
+            if keep_active_product and selected_prod_early is not None:
+                return [selected_prod_early], False, None
             return [], False, None
 
         # If user explicitly named a new product line or full spec, treat as topic shift (don't force old product)

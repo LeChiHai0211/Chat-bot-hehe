@@ -402,7 +402,16 @@ class ResponseDecisionEngine:
             calc_fallback_reply = ""
             if qty and qty > 0 and retail_unit_price > 0 and not missing:
                 is_reverse = is_target_total_quantity_query(query)
-                unit_label = mp.attributes.get("package_form") or mp.spec_unit or "sản phẩm"
+                sku_u = (mp.sku or "").upper()
+                name_l = (mp.name or "").lower()
+                if "L6" in sku_u or "L4" in sku_u or "L10" in sku_u or "lốc" in name_l:
+                    unit_label = "lốc"
+                elif sku_u.endswith("HQ") or "hộp quà" in name_l:
+                    unit_label = "hộp"
+                elif "khay" in name_l:
+                    unit_label = "khay"
+                else:
+                    unit_label = mp.attributes.get("package_form") or mp.spec_unit or "sản phẩm"
                 if is_reverse:
                     computed_bd = PriceCalculator.calculate_for_target_total(
                         product_id=mp.product_id,

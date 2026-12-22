@@ -663,26 +663,42 @@ class ChatService:
             )
             or (len(ascii_lower) >= 8 and validate_address(clean_question).is_valid)
         )
-        if not has_slot_signal:
-            return False
-
-        if active_draft is not None and (active_draft.get("payload") or {}).get("product_name"):
-            return True
-        for msg in history_messages[-4:]:
+        last_ai_asked_name = False
+        last_ai_asked_slot = False
+        for msg in reversed(history_messages[-4:]):
             if isinstance(msg, AIMessage):
                 txt_ascii = strip_vietnamese_accents(_extract_text(msg.content)).lower()
+                if any(k in txt_ascii for k in ("ho ten", "ten nguoi nhan", "ten cua anh/chi", "cho em xin ten")):
+                    last_ai_asked_name = True
                 if any(
                     k in txt_ascii
                     for k in (
-                        "ho ten nguoi nhan",
+                        "ho ten",
+                        "ten nguoi nhan",
                         "so dien thoai",
                         "dia chi giao hang",
+                        "dia chi nhan hang",
                         "bo sung dia chi",
                         "phuong thuc thanh toan",
                     )
                 ):
-                    return True
-        return False
+                    last_ai_asked_slot = True
+                break
+
+        if not has_slot_signal:
+            # Chấp nhận tên ngắn gọn (1–4 từ, không dấu ?) khi bot vừa hỏi họ tên
+            if (
+                last_ai_asked_name
+                and "?" not in clean_question
+                and 1 <= len(ascii_lower.split()) <= 4
+                and not re.search(r"\d", ascii_lower)
+            ):
+                return True
+            return False
+
+        if active_draft is not None and (active_draft.get("payload") or {}).get("product_name"):
+            return True
+        return last_ai_asked_slot
 
     @staticmethod
     def _split_leading_name_and_address(
