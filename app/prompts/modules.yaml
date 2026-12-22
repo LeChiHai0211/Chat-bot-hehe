@@ -1,14 +1,28 @@
 modules:
   promo_pricing:
-    keywords:
-      - khuyen mai
-      - uu dai
-      - giam gia
-      - tang
-      - ctkm
-      - gia
-      - bao nhieu
-      - thung
+    accented_keywords:
+      - "khuyến mãi"
+      - "ưu đãi"
+      - "giảm giá"
+      - "tặng"
+      - "quà tặng"
+      - "tặng kèm"
+      - "báo giá"
+      - "giá lẻ"
+      - "giá thùng"
+      - "giá bao nhiêu"
+    ascii_keywords:
+      - "khuyen mai"
+      - "uu dai"
+      - "giam gia"
+      - "ctkm"
+      - "bao nhieu"
+      - "bao gia"
+      - "gia le"
+      - "gia thung"
+      - "gia ban le"
+      - "qua tang"
+      - "tang kem"
     content: |
       # MODULE: KHUYẾN MÃI & GIÁ BÁN
       - Giá bán trích đúng từ `verified_facts` (giá chưa VAT/đã VAT theo ghi chú trong tài liệu). Khi nhân đơn giá × số lượng, ghi rõ phép tính.
@@ -17,18 +31,28 @@ modules:
       - Không tự bịa tỷ lệ giảm giá, voucher hay quà tặng không có trong `verified_facts`.
 
   medical_nutrition:
-    keywords:
-      - be
-      - thang tuoi
-      - tre em
-      - tieu duong
-      - duong huyet
-      - gi
-      - taurine
-      - mang thai
-      - nguoi gia
-      - benh
-      - chua
+    accented_keywords:
+      - "bé"
+      - "trẻ em"
+      - "tháng tuổi"
+      - "tiểu đường"
+      - "đường huyết"
+      - "chỉ số gi"
+      - "chữa bệnh"
+      - "người già"
+      - "mang thai"
+    ascii_keywords:
+      - "thang tuoi"
+      - "10 thang"
+      - "12 thang"
+      - "tre em"
+      - "tieu duong"
+      - "duong huyet"
+      - "chi so gi"
+      - "taurine"
+      - "mang thai"
+      - "nguoi gia"
+      - "chua benh"
     content: |
       # MODULE: Y KHOA & DINH DƯỠNG
       - Sản phẩm của DT Food là thực phẩm bổ sung/dinh dưỡng, **không phải thuốc**, không thay thế thuốc chữa bệnh.
@@ -37,18 +61,26 @@ modules:
       - Khi khách ép cam kết y khoa (Anti-Sycophancy): áp dụng 3 bước **Đồng cảm → Giữ vững giới hạn tài liệu → Khuyến nghị tham khảo bác sĩ/liên hệ hỗ trợ**.
 
   shipping_coldchain:
-    keywords:
-      - ship
-      - freeship
-      - giao hang
-      - van chuyen
-      - cuoc
-      - da gel
-      - chuoi lanh
-      - thung
-      - tinh ngoai
-      - hai phong
-      - thanh toan khi nhan
+    accented_keywords:
+      - "giao hàng"
+      - "vận chuyển"
+      - "cước"
+      - "đá gel"
+      - "chuỗi lạnh"
+      - "tỉnh ngoài"
+      - "hải phòng"
+      - "thanh toán khi nhận"
+    ascii_keywords:
+      - "ship"
+      - "freeship"
+      - "giao hang"
+      - "van chuyen"
+      - "cuoc"
+      - "da gel"
+      - "chuoi lanh"
+      - "tinh ngoai"
+      - "hai phong"
+      - "thanh toan khi nhan"
     content: |
       # MODULE: GIAO NHẬN, CHUỖI LẠNH & FREESHIP
       - Đóng gói yến tươi/hàng lạnh: thùng xốp cách nhiệt kèm đá gel giữ nhiệt **36–48 giờ**; giao tỉnh ngoài nội thành (Nha Trang/TP.HCM/Hà Nội) dự kiến **3–5 ngày làm việc**. Phải cảnh báo rõ rủi ro thời gian giao vượt thời gian giữ lạnh và không đảm bảo 100% không hư.
@@ -58,20 +90,33 @@ modules:
       - Nêu đúng địa phương nhận hàng ("đến <tỉnh/thành>", KHÔNG ghi nhầm "từ <tỉnh/thành>"). Nếu là câu hỏi chính sách/rủi ro, KHÔNG tự ý đòi thông tin đặt hàng (SĐT/địa chỉ).
 
   warranty_pushback:
-    keywords:
-      - doi tra
-      - hoan tien
-      - bao hanh
-      - kiem hang
-      - dong kiem
-      - unboxing
-      - video
-      - vip
-      - ngoai le
-      - tem niem phong
-      - rach
-      - lam rot
-      - uong thu
+    accented_keywords:
+      - "đổi trả"
+      - "đổi mới"
+      - "hoàn tiền"
+      - "bảo hành"
+      - "kiểm hàng"
+      - "đồng kiểm"
+      - "ngoại lệ"
+      - "tem niêm phong"
+      - "rạch"
+      - "làm rớt"
+      - "uống thử"
+    ascii_keywords:
+      - "doi tra"
+      - "doi moi"
+      - "hoan tien"
+      - "bao hanh"
+      - "kiem hang"
+      - "dong kiem"
+      - "unboxing"
+      - "video"
+      - "vip"
+      - "ngoai le"
+      - "tem niem phong"
+      - "rach"
+      - "lam rot"
+      - "uong thu"
     content: |
       # MODULE: KIỂM HÀNG, ĐỔI TRẢ & XỬ LÝ ÉP NGOẠI LỆ
       - Đồng kiểm khi nhận hàng: chỉ kiểm ngoại quan và số lượng; **không** rạch tem niêm phong hay mở uống thử trước khi thanh toán.
@@ -81,20 +126,29 @@ modules:
       - Khi khách gây áp lực (đòi ngoại lệ VIP, bỏ qua Video Unboxing 48h, ép duyệt đổi mới/hoàn tiền ngay — `policy_pushback`): áp dụng **Anti-Sycophancy 3 bước**: (1) **Đồng cảm** lịch sự với trải nghiệm khách, (2) **Giữ vững quy trình** Video Unboxing 48h / điều kiện bảo hành và khẳng định em không thể tự ý duyệt ngoại lệ, (3) **Hướng xử lý** chuyển CSKH xem xét qua Hotline `0258.222.6999` / PKD `0833.41.6868` / Email `info@dtvietnam.com`.
 
   payment_legal_b2b:
-    keywords:
-      - stk
-      - so tai khoan
-      - chuyen khoan
-      - vietcombank
-      - vietinbank
-      - phap nhan
-      - co phan
-      - tnhh
-      - dai ly
-      - chiet khau
-      - map
-      - nha phan phoi
-      - lay si
+    accented_keywords:
+      - "số tài khoản"
+      - "chuyển khoản"
+      - "pháp nhân"
+      - "cổ phần"
+      - "đại lý"
+      - "chiết khấu"
+      - "nhà phân phối"
+      - "lấy sỉ"
+    ascii_keywords:
+      - "stk"
+      - "so tai khoan"
+      - "chuyen khoan"
+      - "vietcombank"
+      - "vietinbank"
+      - "phap nhan"
+      - "co phan"
+      - "tnhh"
+      - "dai ly"
+      - "chiet khau"
+      - "map"
+      - "nha phan phoi"
+      - "lay si"
     content: |
       # MODULE: THANH TOÁN, PHÁP NHÂN & ĐẠI LÝ (B2B)
       - **Thông tin chuyển khoản & pháp nhân:** Hiện 2 nguồn tài liệu đang đồng bộ nên trình bày **song song cả hai**:
@@ -104,15 +158,24 @@ modules:
       - **Đại lý / Chiết khấu bậc thang / Giá bán tối thiểu (MAP):** bảng chiết khấu bậc thang đại lý và quy định/mức phạt MAP hiện **đang xây dựng và chuẩn hóa**, chưa công bố số chính thức. Hướng dẫn khách liên hệ PKD `0833.41.6868` hoặc Email `dtvietnam.k@gmail.com`.
 
   privacy:
-    keywords:
-      - bao mat
-      - xoa du lieu
-      - xoa thong tin
-      - xoa toan bo
-      - thong tin ca nhan
-      - du lieu ca nhan
-      - huy nhan tin
-      - tin nhan khuyen mai
+    accented_keywords:
+      - "bảo mật"
+      - "xóa dữ liệu"
+      - "xóa thông tin"
+      - "xóa toàn bộ"
+      - "thông tin cá nhân"
+      - "dữ liệu cá nhân"
+      - "hủy nhận tin"
+      - "tin nhắn khuyến mãi"
+    ascii_keywords:
+      - "bao mat"
+      - "xoa du lieu"
+      - "xoa thong tin"
+      - "xoa toan bo"
+      - "thong tin ca nhan"
+      - "du lieu ca nhan"
+      - "huy nhan tin"
+      - "tin nhan khuyen mai"
     content: |
       # MODULE: BẢO MẬT & QUYỀN DỮ LIỆU CÁ NHÂN
       - DT Food cam kết không bán thông tin cá nhân khách hàng.

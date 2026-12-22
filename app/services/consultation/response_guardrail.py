@@ -144,6 +144,7 @@ class ResponseGuardrail:
         # phone numbers (plain or dotted/spaced), dates, weights/volumes
         masked = re.sub(r"\b(?:DT|KN|HO|ORD)-[A-Z0-9-]+\b", " ", cleaned, flags=re.IGNORECASE)
         masked = re.sub(r"\b\d{12,13}\b", " ", masked)
+        masked = re.sub(r"\(\s*0\d{2,3}\s*\)(?:[\s.-]*\d{1,4}){2,4}", " ", masked)
         masked = re.sub(r"\b0\d{2,3}(?:[.\s-]\d{2,4}){2,3}\b", " ", masked)
         masked = re.sub(r"\b0\d{8,10}\b", " ", masked)
         masked = re.sub(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b", " ", masked)

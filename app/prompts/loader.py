@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,26 @@ PROMPTS_DIR = Path(__file__).resolve().parent
 CORE_PROMPT_PATH = PROMPTS_DIR / "core.md"
 MODULES_PATH = PROMPTS_DIR / "modules.yaml"
 TAIL_CONSTRAINTS_PATH = PROMPTS_DIR / "tail_constraints.md"
+
+_WARRANTY_BOOST_RE = re.compile(
+    r"\b(?:doi tra|doi moi|hoan tien|bao hanh|unboxing|video|vip|ngoai le|tem niem phong|rach|lam rot|uong thu|vo)\b"
+)
+_GI_CONTEXT_RE = re.compile(r"\b(?:duong huyet|tieu duong|chi so)\b")
+_PROMO_BUY_GET_RE = re.compile(r"\bmua\s+\d+(?:\s+\w+){0,4}\s+tang\s+\d+\b")
+
+
+def _match_word_boundary_ascii(phrase: str, ascii_text: str) -> bool:
+    p = phrase.strip().lower()
+    if not p:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", ascii_text))
+
+
+def _match_word_boundary_unicode(phrase: str, lower_text: str) -> bool:
+    p = phrase.strip().lower()
+    if not p:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", lower_text, flags=re.UNICODE))
 
 
 @lru_cache(maxsize=1)
@@ -44,27 +65,58 @@ def select_prompt_modules(
     query: str = "",
     interaction_mode: str = "inquiry",
 ) -> list[str]:
-    """Select only relevant prompt module names for the current turn."""
+    """Select only relevant prompt module names using Vietnamese-aware word boundaries."""
     modules = load_prompt_modules()
     selected: list[str] = []
-    q_ascii = strip_vietnamese_accents(query or "").lower()
+    q_raw_lower = (query or "").lower()
+    q_ascii = strip_vietnamese_accents(q_raw_lower)
+    has_accents = q_ascii != q_raw_lower
 
     # 1. Explicit intent labels (from TurnAnalysis or DecisionEngine)
     for intent in intents:
         if intent in modules and intent not in selected:
             selected.append(intent)
 
-    # 2. Interaction mode boost
-    if interaction_mode in {"warranty_exclusion", "policy_pushback"}:
+    # 2. Interaction mode boost: avoid pulling warranty_pushback on pure medical/B2B pushback
+    if interaction_mode == "warranty_exclusion":
         if "warranty_pushback" not in selected and "warranty_pushback" in modules:
             selected.append("warranty_pushback")
+    elif interaction_mode == "policy_pushback":
+        has_warranty_signal = bool(_WARRANTY_BOOST_RE.search(q_ascii))
+        has_other_specialized = any(
+            m in selected for m in ("medical_nutrition", "payment_legal_b2b", "shipping_coldchain")
+        )
+        if (has_warranty_signal or not has_other_specialized) and (
+            "warranty_pushback" not in selected and "warranty_pushback" in modules
+        ):
+            selected.append("warranty_pushback")
 
-    # 3. Keyword fallback scan so USE_LLM_ROUTER=false still selects accurately
+    # 3. Context-aware & word-boundary keyword fallback scan
     for name, spec in modules.items():
         if name in selected:
             continue
-        keywords = spec.get("keywords") or []
-        if any(str(kw).lower() in q_ascii for kw in keywords):
+        accented_kws = spec.get("accented_keywords") or []
+        ascii_kws = spec.get("ascii_keywords") or spec.get("keywords") or []
+
+        matched = False
+        if has_accents and any(_match_word_boundary_unicode(str(kw), q_raw_lower) for kw in accented_kws):
+            matched = True
+        if not matched and any(_match_word_boundary_ascii(str(kw), q_ascii) for kw in ascii_kws):
+            # Avoid matching B2B minimum retail price ("giá bán tối thiểu (MAP)") or "tăng đường huyết" as promo
+            if name == "promo_pricing" and "gia ban toi thieu" in q_ascii and "khuyen mai" not in q_ascii and "tặng" not in q_raw_lower:
+                matched = False
+            else:
+                matched = True
+
+        # Extra disambiguated rules
+        if not matched and name == "medical_nutrition":
+            if re.search(r"\bgi\b", q_ascii) and _GI_CONTEXT_RE.search(q_ascii):
+                matched = True
+        if not matched and name == "promo_pricing":
+            if _PROMO_BUY_GET_RE.search(q_ascii):
+                matched = True
+
+        if matched:
             selected.append(name)
 
     return selected

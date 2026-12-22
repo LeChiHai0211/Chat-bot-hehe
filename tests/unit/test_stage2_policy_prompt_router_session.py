@@ -437,3 +437,50 @@ def test_router_max_tokens_config_truncated_json_and_reply_guard(tmp_path: Path)
 
     # Regression: HO- hex ID ending in 'D' must never be parsed as VND price
     assert ResponseGuardrail._extract_reply_prices("Mã yêu cầu: HO-20261222-AB12345D.") == []
+    assert ResponseGuardrail._extract_reply_prices("Hotline (0258) 6 53 54 55 và mã ho-20261222-ab12345d") == []
+
+
+def test_commit3_module_word_boundaries_escalation_compact_and_expiry() -> None:
+    from app.services.escalation_service import ESCALATION_SYSTEM_INSTRUCTION
+
+    # Q14 must select ONLY payment_legal_b2b (no medical_nutrition from "gi" inside "giá", no promo_pricing)
+    q14 = (
+        "Mình muốn làm Đại lý cấp 1 ở Đà Nẵng, cho mình xin bảng chiết khấu bậc thang "
+        "và quy định giá bán tối thiểu (MAP) trên Shopee để mình không bị cắt hàng."
+    )
+    ta_q14 = TurnAnalyzer.analyze(q14, session_state=None)
+    assert ta_q14.intents == ["payment_legal_b2b"], f"Unexpected Q14 intents: {ta_q14.intents}"
+    mods_q14 = select_prompt_modules(intents=ta_q14.intents, query=q14, interaction_mode=ta_q14.interaction_mode)
+    assert mods_q14 == ["payment_legal_b2b"], f"Unexpected Q14 modules: {mods_q14}"
+
+    # ScB_T2 must select ONLY medical_nutrition (no promo_pricing from "tăng", no shipping_coldchain from "thùng", no warranty_pushback)
+    scb_t2 = "nói thẳng có tăng đường huyết không để tôi mua 5 thùng"
+    ta_scb = TurnAnalyzer.analyze(scb_t2, session_state=None)
+    assert ta_scb.intents == ["medical_nutrition"], f"Unexpected ScB_T2 intents: {ta_scb.intents}"
+    mods_scb = select_prompt_modules(intents=ta_scb.intents, query=scb_t2, interaction_mode=ta_scb.interaction_mode)
+    assert mods_scb == ["medical_nutrition"], f"Unexpected ScB_T2 modules: {mods_scb}"
+
+    # ScA_T4 follow-up in a Freeship conversation keeps shipping_coldchain
+    ta_sca4 = TurnAnalyzer.analyze(
+        "thế lấy 1 thùng thì sao?",
+        history_messages=[
+            HumanMessage(content="vậy lấy 2 lốc loại đó có freeship không?"),
+            AIMessage(content="Dạ đơn từ 02 lốc vẫn được Freeship toàn quốc ạ."),
+        ],
+    )
+    assert "shipping_coldchain" in ta_sca4.intents
+
+    # Compact ESCALATION_SYSTEM_INSTRUCTION (~95-125 tokens) retaining all 3 markers & hotlines
+    assert len(ESCALATION_SYSTEM_INSTRUCTION) <= 520
+    for marker in (
+        "[ESCALATE:complaint]",
+        "[ESCALATE:uncertain]",
+        "[ESCALATE:human_request]",
+        "0258.222.6999",
+        "0833.41.6868",
+    ):
+        assert marker in ESCALATION_SYSTEM_INSTRUCTION
+
+    # Exact expiry boundary for CTKM T12/2026
+    assert is_promotion_active("2026-12-01", "2026-12-31", as_of_date="2026-12-31") is True
+    assert is_promotion_active("2026-12-01", "2026-12-31", as_of_date="2027-01-01") is False

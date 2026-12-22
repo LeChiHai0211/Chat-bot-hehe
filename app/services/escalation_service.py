@@ -110,22 +110,12 @@ _ESCALATION_MARKER_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-ESCALATION_SYSTEM_INSTRUCTION = """# QUY TẮC CHUYỂN NHÂN VIÊN HỖ TRỢ (ESCALATION)
-Chỉ gắn đúng MỘT mã đánh dấu ở dòng cuối cùng của câu trả lời trong 3 trường hợp sau:
-1. Khách phàn nàn / khiếu nại / không hài lòng (hàng lỗi, giao chậm, sai đơn, giá/chất lượng kém, bực bội, yêu cầu khiếu nại/hoàn tiền):
-   - Xin lỗi lịch sự, thể hiện thiện chí, thông báo rõ "Em đã chuyển cho nhân viên hỗ trợ..." và kết thúc câu trả lời bằng dòng riêng:
-     [ESCALATE:complaint]
-2. Câu hỏi liên quan đến Siêu Thị DT (sản phẩm, đơn hàng, giá, khuyến mãi, chính sách...) nhưng kho kiến thức KHÔNG có thông tin hoặc bạn KHÔNG CHẮC CHẮN:
-   - Nói thẳng chưa có đủ thông tin, thông báo rõ "Em đã chuyển cho nhân viên hỗ trợ..." và kết thúc câu trả lời bằng dòng riêng:
-     [ESCALATE:uncertain]
-3. Khách có yêu cầu gián tiếp muốn gặp người thật / nhân viên hỗ trợ:
-   - Thông báo rõ "Em đã chuyển cho nhân viên hỗ trợ..." và kết thúc câu trả lời bằng dòng riêng:
-     [ESCALATE:human_request]
-
-KHÔNG ĐƯỢC gắn [ESCALATE:...] khi:
-- Câu hỏi ngoài phạm vi Siêu Thị DT (thời tiết, tin tức, sản phẩm thương hiệu khác... -> từ chối lịch sự theo Quy tắc 2).
-- Câu hỏi về chữa bệnh / chẩn đoán / điều trị y tế (từ chối và khuyên hỏi bác sĩ theo Quy tắc 4).
-- Đã có đủ thông tin trong kho kiến thức để trả lời bình thường."""
+ESCALATION_SYSTEM_INSTRUCTION = """# ESCALATION
+Chỉ gắn 1 mã cuối câu khi cần chuyển nhân viên (nói rõ "Em đã chuyển cho nhân viên hỗ trợ..." kèm CSKH `0258.222.6999` / PKD `0833.41.6868` khi phù hợp):
+- `[ESCALATE:complaint]`: khiếu nại hàng lỗi/giao sai/chậm/bồi thường.
+- `[ESCALATE:uncertain]`: hỏi về DT Food nhưng thiếu dữ liệu xác minh.
+- `[ESCALATE:human_request]`: muốn gặp người thật.
+KHÔNG gắn mã nếu ngoài phạm vi, hỏi chữa bệnh, hoặc đã đủ dữ liệu trả lời."""
 
 
 def detect_direct_human_request(question: str) -> bool:

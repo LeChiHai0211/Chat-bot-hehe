@@ -64,19 +64,69 @@ def _extract_skus(text: str) -> list[str]:
     return list(dict.fromkeys(m.upper() for m in _KNOWN_SKU_REGEX.findall(text or "")))
 
 
-def _detect_intents_rule(ascii_low: str) -> list[str]:
+def _has_wb_ascii(pattern: str, ascii_low: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(pattern)}(?![a-z0-9])", ascii_low))
+
+
+def _detect_intents_rule(
+    raw_query: str,
+    ascii_low: str,
+    history_messages: list[HumanMessage | AIMessage] | None = None,
+) -> list[str]:
     intents: list[str] = []
-    if any(k in ascii_low for k in ("khuyen mai", "uu dai", "giam gia", "tang", "ctkm", "gia", "bao nhieu", "mua 7", "mua 3")):
+    raw_low = (raw_query or "").lower()
+    has_accents = ascii_low != raw_low
+
+    # promo_pricing: avoid matching "tăng đường huyết" ("tăng" != "tặng") or B2B "giá bán tối thiểu (MAP)"
+    promo_hit = (
+        any(_has_wb_ascii(k, ascii_low) for k in ("khuyen mai", "uu dai", "giam gia", "ctkm", "bao nhieu", "bao gia", "gia le", "gia thung", "qua tang", "tang kem"))
+        or bool(re.search(r"\bmua\s+\d+(?:\s+\w+){0,4}\s+tang\s+\d+\b", ascii_low))
+        or (has_accents and bool(re.search(r"(?<!\w)(?:tặng|khuyến mãi|ưu đãi|giảm giá|báo giá|giá lẻ|giá thùng)(?!\w)", raw_low)))
+        or (
+            _has_wb_ascii("gia", ascii_low)
+            and "gia ban toi thieu" not in ascii_low
+            and not _has_wb_ascii("map", ascii_low)
+            and not any(_has_wb_ascii(k, ascii_low) for k in ("dai ly", "chiet khau", "nha phan phoi"))
+        )
+    )
+    if promo_hit:
         intents.append("promo_pricing")
-    if any(k in ascii_low for k in ("tieu duong", "duong huyet", "gi ", "chi so gi", "taurine", "thang", "tre em", "be ", "nguoi gia", "chua benh", "uong duoc", "an duoc")):
+
+    # medical_nutrition: avoid matching "gi" inside "gia"/"giá" or bare "be" inside "bể vỡ"
+    med_hit = (
+        any(_has_wb_ascii(k, ascii_low) for k in ("tieu duong", "duong huyet", "chi so gi", "taurine", "thang tuoi", "10 thang", "12 thang", "tre em", "nguoi gia", "mang thai", "chua benh", "uong duoc", "an duoc"))
+        or (has_accents and bool(re.search(r"(?<!\w)(?:bé|tiểu đường|đường huyết|chữa bệnh|người già|trẻ em)(?!\w)", raw_low)))
+        or (bool(re.search(r"\bgi\b", ascii_low)) and any(_has_wb_ascii(k, ascii_low) for k in ("chi so", "duong huyet", "tieu duong")))
+    )
+    if med_hit:
         intents.append("medical_nutrition")
-    if any(k in ascii_low for k in ("ship", "freeship", "giao hang", "van chuyen", "da gel", "chuoi lanh", "cuoc", "thung")):
+
+    # shipping_coldchain: avoid bare "thung" on medical turns; allow continuation when recent history discusses freeship/shipping
+    hist_ascii = ""
+    if history_messages:
+        hist_ascii = strip_vietnamese_accents(
+            " ".join(str(getattr(m, "content", "") or "") for m in history_messages[-4:])
+        ).lower()
+    ship_hit = (
+        any(_has_wb_ascii(k, ascii_low) for k in ("ship", "freeship", "giao hang", "van chuyen", "da gel", "chuoi lanh", "cuoc", "tinh ngoai", "hai phong", "thanh toan khi nhan"))
+        or (
+            _has_wb_ascii("thung", ascii_low)
+            and any(k in hist_ascii for k in ("freeship", "van chuyen", "giao hang", "cuoc"))
+            and "medical_nutrition" not in intents
+        )
+    )
+    if ship_hit:
         intents.append("shipping_coldchain")
-    if any(k in ascii_low for k in ("doi tra", "hoan tien", "bao hanh", "kiem hang", "dong kiem", "unboxing", "video", "vip", "ngoai le", "tem niem phong", "rach", "lam rot", "uong thu", "3–5 ngay", "3-5 ngay", "7 ngay", "07 ngay")):
+
+    if any(_has_wb_ascii(k, ascii_low) for k in ("doi tra", "doi moi", "hoan tien", "bao hanh", "kiem hang", "dong kiem", "unboxing", "video", "vip", "ngoai le", "tem niem phong", "rach", "lam rot", "uong thu")) or bool(
+        re.search(r"\b(?:3\s*[\-–—]\s*5|0?7)\s*ngay\b", ascii_low)
+    ):
         intents.append("warranty_pushback")
-    if any(k in ascii_low for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan", "co phan", "tnhh", "dai ly", "chiet khau", "map", "nha phan phoi", "lay si")):
+
+    if any(_has_wb_ascii(k, ascii_low) for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan", "co phan", "tnhh", "dai ly", "chiet khau", "map", "nha phan phoi", "lay si")):
         intents.append("payment_legal_b2b")
-    if any(k in ascii_low for k in ("bao mat", "xoa du lieu", "xoa thong tin", "xoa toan bo", "thong tin ca nhan", "du lieu ca nhan", "tin nhan khuyen mai", "huy nhan tin")):
+
+    if any(_has_wb_ascii(k, ascii_low) for k in ("bao mat", "xoa du lieu", "xoa thong tin", "xoa toan bo", "thong tin ca nhan", "du lieu ca nhan", "tin nhan khuyen mai", "huy nhan tin")):
         intents.append("privacy")
     return intents
 
@@ -173,7 +223,7 @@ class TurnAnalyzer:
             else []
         )
         resolved_skus = explicit_skus if explicit_skus else inherited_skus
-        intents = _detect_intents_rule(ascii_low)
+        intents = _detect_intents_rule(normalized, ascii_low, history_messages)
         seg = _detect_customer_segment(ascii_low)
         if seg == "unknown" and session_state is not None and session_state.customer_segment in {"retail", "wholesale"}:
             seg = session_state.customer_segment
