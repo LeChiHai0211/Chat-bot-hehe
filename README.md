@@ -270,11 +270,11 @@ Create a **Web Service** with **Runtime: Docker**, **Instance Type: Free**, **He
 
 ### Keep-Alive (Preventing 15-Minute Free Tier Spin-Down)
 - **Dual keep-alive**:
-  - **In-app 10-minute self-pinger**: Enabled automatically on Render (`KEEPALIVE_ENABLED=auto`, `KEEPALIVE_INTERVAL_SECONDS=600`) whenever Render injects `RENDER_EXTERNAL_URL` (or you set `KEEPALIVE_URL`). It pings `KEEPALIVE_PATH` (`/health`) after the first interval so startup is never blocked.
-  - **External 30-minute GitHub Actions backup cron**: `.github/workflows/keepalive.yml` runs every 30 minutes (~1,440 min/month, safe under the 2,000 min/month private repo quota) to wake or keep the service alive even if the in-app loop stops.
-- **One-time GitHub setup**:
-  1. Open **Settings -> Secrets and variables -> Actions** in your repository and create a Repository Variable (or Secret) named `RENDER_SERVICE_URL` set to your Render URL (e.g. `https://dt-chatbot-api.onrender.com`). Optionally set `KEEPALIVE_PATH` (defaults to `/health`).
-  2. Test manually via **Actions -> Render Keep-Alive -> Run workflow** (with optional `service_url` override).
+  - **In-app 10-minute self-pinger**: Enabled automatically on Render (`KEEPALIVE_ENABLED=auto`, `KEEPALIVE_INTERVAL_SECONDS=600`) whenever Render injects `RENDER_EXTERNAL_URL` (or you set `KEEPALIVE_URL`). It pings `KEEPALIVE_PATH` (`/health`) after the first interval so startup is never blocked, logs each successful ping at `INFO` level, and exposes non-sensitive worker stats under `checks.keepalive` on `/health/ready` (alongside `checks.workers.keepalive_running`).
+  - **External 5-minute Cloudflare Worker Cron Trigger**: `workers/keepalive/` deploys the `chat-bot-dt-keepalive` Worker on a `*/5 * * * *` cron schedule to wake and keep the Render service warm independently of the in-app loop.
+- **Worker endpoints & manual check**:
+  - `GET /status` (or `GET /`): returns the worker metadata, configured `target_url`, cron `schedule` (`*/5 * * * *`), and available endpoints.
+  - `GET /ping` or `POST /ping`: triggers an immediate keep-alive GET to the target URL with retry and returns HTTP `200` on success (`502` on failure) with ping diagnostics.
 - **Important caveat**: Keep-alive prevents 15-minute idle spin-down (and fits within Render's 750 free hours/month for 1 web service), but Render may still periodically restart or redeploy free containers — its ephemeral disk still resets `/app/storage` on restart/redeploy.
 
 ### Render Runtime Notes

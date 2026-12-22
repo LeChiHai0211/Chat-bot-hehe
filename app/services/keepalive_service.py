@@ -133,10 +133,12 @@ class KeepAliveWorker:
                         self._last_error = None
                         self._consecutive_failures = 0
                         self._total_pings += 1
-                    logger.debug(
-                        "KeepAliveWorker ping succeeded: url=%s status=%s",
+                        total_pings = self._total_pings
+                    logger.info(
+                        "KeepAliveWorker ping succeeded: url=%s status=%s total_pings=%s",
                         self.target_url,
                         response.status_code,
+                        total_pings,
                     )
                     return True
                 last_error = f"HTTP {response.status_code}"

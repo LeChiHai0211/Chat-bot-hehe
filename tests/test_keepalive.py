@@ -161,7 +161,7 @@ def test_should_enable_keepalive():
     ).should_enable_keepalive()
 
 
-def test_worker_ping_success_updates_stats_and_logs_debug(caplog):
+def test_worker_ping_success_updates_stats_and_logs_info(caplog):
     seen_headers: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -176,7 +176,7 @@ def test_worker_ping_success_updates_stats_and_logs_debug(caplog):
         client=client,
     )
     try:
-        with caplog.at_level(logging.DEBUG, logger="app.services.keepalive_service"):
+        with caplog.at_level(logging.INFO, logger="app.services.keepalive_service"):
             assert worker.ping_once() is True
     finally:
         worker.stop()
@@ -189,7 +189,7 @@ def test_worker_ping_success_updates_stats_and_logs_debug(caplog):
     assert status["last_error"] is None
     assert status["last_ping_at"] is not None
     assert seen_headers[0]["user-agent"] == "dt-chatbot-keepalive/1.0"
-    assert any(r.levelno == logging.DEBUG for r in caplog.records)
+    assert any(r.levelno == logging.INFO for r in caplog.records)
     assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
@@ -313,6 +313,18 @@ def test_health_endpoints_and_readiness(client):
     assert ready_resp.status_code == 200
     body = ready_resp.json()
     assert body["checks"]["workers"]["keepalive_running"] is False
+    expected_keys = {
+        "running",
+        "configured",
+        "interval_seconds",
+        "last_ping_at",
+        "last_status_code",
+        "last_error",
+        "consecutive_failures",
+        "total_pings",
+    }
+    assert expected_keys.issubset(body["checks"]["keepalive"].keys())
+    assert body["checks"]["keepalive"]["running"] is False
 
 
 def test_lifespan_starts_and_stops_keepalive_worker(tmp_path: Path, fake_embeddings, fake_llm):
@@ -342,6 +354,21 @@ def test_lifespan_starts_and_stops_keepalive_worker(tmp_path: Path, fake_embeddi
         assert worker.status()["total_pings"] == 0
 
         ready_resp = test_client.get("/health/ready")
-        assert ready_resp.json()["checks"]["workers"]["keepalive_running"] is True
+        ready_body = ready_resp.json()
+        assert ready_body["checks"]["workers"]["keepalive_running"] is True
+        keepalive_check = ready_body["checks"]["keepalive"]
+        expected_keys = {
+            "running",
+            "configured",
+            "interval_seconds",
+            "last_ping_at",
+            "last_status_code",
+            "last_error",
+            "consecutive_failures",
+            "total_pings",
+        }
+        assert expected_keys.issubset(keepalive_check.keys())
+        assert keepalive_check["running"] is True
+        assert keepalive_check["configured"] is True
 
     assert app.state.keepalive_worker.is_running() is False
