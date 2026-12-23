@@ -27,6 +27,7 @@ RUN uv venv /app/.venv \
     && uv pip install --no-cache --python /app/.venv/bin/python -r pyproject.toml
 
 COPY --chown=appuser:appuser app ./app
+COPY --chown=appuser:appuser config ./config
 COPY --chown=appuser:appuser scripts/docker-entrypoint.sh /app/scripts/docker-entrypoint.sh
 RUN sed -i 's/\r$//' /app/scripts/docker-entrypoint.sh \
     && chmod +x /app/scripts/docker-entrypoint.sh

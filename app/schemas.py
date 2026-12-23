@@ -264,6 +264,8 @@ class ChatResponse(BaseModel):
     escalated: bool = False
     escalation_reason: EscalationReason | None = None
     handoff_id: str | None = None
+    handoff_status: str | None = None
+    handoff_taken_over: bool = False
 
 
 class ConversationMessage(BaseModel):

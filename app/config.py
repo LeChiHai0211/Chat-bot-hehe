@@ -146,10 +146,14 @@ class Settings(BaseSettings):
     llm_fallback_enabled: bool = True
     llm_fallback_models: str = ""
     llm_fallback_providers: str = ""
-    llm_timeout_seconds: float = 30.0
+    llm_timeout_seconds: float = 12.0
     llm_max_retries: int = 2
     llm_circuit_breaker_enabled: bool = True
-    llm_single_pass_info_rag: bool = False
+    llm_single_pass_info_rag: bool = True
+    use_llm_router: bool = False
+    llm_router_model: str = "openai/gpt-oss-20b"
+    llm_router_timeout_seconds: float = 4.5
+    llm_router_max_tokens: int = 550
 
     embedding_provider: str = "none"
     embedding_model: str = ""
@@ -198,6 +202,8 @@ class Settings(BaseSettings):
     page_access_token: str = ""
     verify_token: str = ""
     messenger_app_secret: str = ""
+    messenger_app_id: str = ""
+    staff_messenger_psids: str = ""
     messenger_queue_backend: str = "sqlite"
     messenger_debounce_seconds: float = 3.0
     messenger_max_wait_seconds: float = 8.0
@@ -227,6 +233,8 @@ class Settings(BaseSettings):
     google_credentials_json: str = ""
     google_support_sheet_name: str = "Cần hỗ trợ"
     escalation_cooldown_minutes: int = 30
+    handoff_max_per_hour: int = 3
+    handoff_duplicate_reply_cooldown_seconds: int = 120
 
     keepalive_enabled: str = "auto"
     keepalive_url: str = ""
