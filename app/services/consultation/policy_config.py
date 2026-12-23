@@ -151,21 +151,56 @@ def is_promotion_active(
 _SAFE_ABBREV_SKIP_KEYS = {"dt", "khong"}
 
 
+def normalize_ocr_sku_and_barcode(text: str) -> tuple[str, bool]:
+    """Normalize common OCR/typo confusions (O/o -> 0) strictly inside SKU and 893-barcode tokens."""
+    if not text:
+        return text, False
+    out = text
+    changed = False
+
+    def _fix_sku(match: re.Match[str]) -> str:
+        nonlocal changed
+        prefix = match.group(1)
+        sep = match.group(2)
+        suffix = match.group(3)
+        fixed_suffix = suffix
+        # Replace O/o adjacent to digits inside the SKU suffix (e.g. dt-ykd7o -> dt-ykd70, dt-yt8oo -> dt-yt800)
+        prev = None
+        while prev != fixed_suffix:
+            prev = fixed_suffix
+            fixed_suffix = re.sub(r"(?<=\d)[oO]|[oO](?=\d)", "0", fixed_suffix)
+        if fixed_suffix != suffix:
+            changed = True
+        return f"{prefix}{sep}{fixed_suffix}"
+
+    out = re.sub(r"\b(DT|KN)([-\s]?)([A-Za-z0-9]{2,12})\b", _fix_sku, out, flags=re.IGNORECASE)
+
+    def _fix_barcode(match: re.Match[str]) -> str:
+        nonlocal changed
+        raw_bc = match.group(0)
+        fixed_bc = re.sub(r"[oO]", "0", raw_bc)
+        if fixed_bc != raw_bc:
+            changed = True
+        return fixed_bc
+
+    out = re.sub(r"\b893[0-9oO]{10}\b", _fix_barcode, out)
+    return out, changed
+
+
 def normalize_query_abbreviations(text: str, rules: PolicyRules | None = None) -> tuple[str, bool]:
-    """Normalize SKU shorthands and common Vietnamese teencode using word boundaries.
+    """Normalize OCR SKU/barcodes, SKU shorthands, and common Vietnamese teencode using word boundaries.
 
     Returns ``(normalized_text, had_rewrite)``.
     """
     if not text or not text.strip():
         return text, False
     pol = rules or load_policy_rules()
-    out = text
-    changed = False
+    out, changed = normalize_ocr_sku_and_barcode(text)
 
     # 1. SKU aliases (longest first so "kn ydp70l6" replaces cleanly as a unit)
     for alias in sorted(pol.sku_aliases, key=len, reverse=True):
         canonical = pol.sku_aliases[alias]
-        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", flags=re.IGNORECASE)
+        pattern = re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)", flags=re.IGNORECASE)
         new_out, n = pattern.subn(canonical, out)
         if n and new_out != out:
             out = new_out
@@ -176,11 +211,11 @@ def normalize_query_abbreviations(text: str, rules: PolicyRules | None = None) -
     for short in sorted(pol.teencode_map, key=len, reverse=True):
         if short in _SAFE_ABBREV_SKIP_KEYS:
             continue
-        # Only rewrite single-letter "k" when clearly standalone Vietnamese negation (not inside SKUs)
+        # Only rewrite single-letter "k" when clearly standalone Vietnamese negation (not inside accented words like "Kết" or SKUs)
         if short == "k":
-            pattern = re.compile(r"(?<![A-Za-z0-9\-])k(?![A-Za-z0-9\-])", flags=re.IGNORECASE)
+            pattern = re.compile(r"(?<![\w\-])k(?![\w\-])", flags=re.IGNORECASE)
         else:
-            pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(short)}(?![A-Za-z0-9])", flags=re.IGNORECASE)
+            pattern = re.compile(rf"(?<!\w){re.escape(short)}(?!\w)", flags=re.IGNORECASE)
         full = pol.teencode_map[short]
         new_out, n = pattern.subn(full, out)
         if n and new_out != out:

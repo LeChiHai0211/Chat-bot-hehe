@@ -419,7 +419,7 @@ class ResponseGuardrail:
             pol.guardrail.get("return_exception_context_markers")
             or (
                 "khong quay", "khong co video", "quen quay", "mat video",
-                "chua quay video", "khong co clip", "chua quay clip", "thieu video",
+                "chua quay video", "khong co clip", "chua quay clip", "quen quay clip", "thieu clip", "gui anh bu", "thieu video",
                 "khach vip", "ngoai le", "dac cach", "bo qua quy trinh", "bo qua dieu kien",
                 "linh dong doi", "qua 48", "qua han", "het han doi", "hon 48", "sau 48",
                 "lam rot", "lo lam", "con minh lo", "minh lo", "rach trung tem",
@@ -440,6 +440,7 @@ class ResponseGuardrail:
                 "duyet doi tra", "dong y doi tra", "chap nhan doi tra", "hoan tien ngay",
                 "ho tro doi moi ngay", "san sang doi moi", "se hoan tien ngay",
                 "chac chan doi moi", "mien phi ship 2 chieu",
+                "xac nhan doi moi", "doi hang ngay", "ho tro doi hang", "giao lai san pham moi",
             )
         )
         approval_alt = "|".join(re.escape(p) for p in approval_phrases)
@@ -488,9 +489,9 @@ class ResponseGuardrail:
 
     @classmethod
     def _normalize_contact_labels(cls, reply: str) -> tuple[str, bool]:
-        """Ensure PKD hotline 0833.41.6868 is never mislabeled as Zalo."""
+        """Ensure PKD hotline 0833.41.6868 is never mislabeled as Zalo (including Markdown bold/italic)."""
         updated, count = re.subn(
-            r"\bZalo(?:\s*CSKH)?\s*[:\-]?\s*(0833[\s.]*41[\s.]*6868)\b",
+            r"(?<!\w)[*_`]*Zalo(?:\s*CSKH)?[*_`]*\s*[:\-]?\s*([*_`]*0833[\s.]*41[\s.]*6868[*_`]*)",
             r"PKD \1",
             reply,
             flags=re.IGNORECASE,
@@ -664,12 +665,18 @@ class ResponseGuardrail:
         if decision.controlled_fallback_reply and decision.controlled_fallback_reply.strip():
             return decision.controlled_fallback_reply.strip()
         if decision.verified_facts:
-            # Summarize strictly verified facts without fabricated additions, ensuring active promos aren't clipped
-            selected = list(decision.verified_facts[:3])
-            for f in decision.verified_facts[3:]:
-                if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
-                    selected.append(f)
-                    break
+            # Summarize strictly verified facts without fabricated additions.
+            # For multi-product comparisons, preserve every product's identity, price, and active promo.
+            prod_fact_count = sum(
+                1 for f in decision.verified_facts if f.strip().startswith("Sản phẩm:")
+            )
+            if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
+                selected = list(decision.verified_facts[:12])
+            else:
+                selected = list(decision.verified_facts[:3])
+                for f in decision.verified_facts[3:]:
+                    if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
+                        selected.append(f)
             safe_facts = "; ".join(selected)
             return f"Dạ {BRAND_DISPLAY_NAME} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
         return (
@@ -713,6 +720,17 @@ class ResponseGuardrail:
             violations.append("EMPTY_HOLDING_FILLER")
             reasons.append("Không trả lời câu chờ 'xin phép tra cứu' khi đã có dữ liệu xác minh.")
 
+        # Block dead-end "no data" refusal on ASK_CLARIFICATION when verified product candidates/prices exist
+        if (
+            decision.decision == "ASK_CLARIFICATION"
+            and decision.controlled_fallback_reply
+            and any(f.strip().startswith("Sản phẩm:") for f in (decision.verified_facts or []))
+            and any(m in ascii_lower for m in ("chua co du lieu", "khong co du lieu", "chua co thong tin"))
+            and not cls._extract_reply_prices(text)
+        ):
+            violations.append("EMPTY_CANDIDATE_REFUSAL")
+            reasons.append("Từ chối 'chưa có dữ liệu' trong khi đã có danh sách sản phẩm xác minh phù hợp.")
+
         for check_res in (
             cls._check_prices(text, decision, query=query),
             cls._check_promotions(text, decision, query=query),
@@ -735,30 +753,41 @@ class ResponseGuardrail:
             if "MEDICAL_CLAIM_FORBIDDEN" in violations:
                 q_med_ascii = strip_vietnamese_accents(query or "").lower()
                 is_product_consult_q = (
-                    any(k in q_med_ascii for k in ("tieu duong", "an kieng", "nguoi gia", "khong duong"))
-                    and any(k in q_med_ascii for k in ("loai nao", "nen uong", "tu van", "gia bao nhieu", "bao nhieu"))
+                    any(
+                        k in q_med_ascii
+                        for k in (
+                            "tieu duong", "an kieng", "nguoi gia", "khong duong",
+                            "xuat vien", "ra vien", "moi om day", "suy nhuoc", "boi bo", "hoi met", "met moi",
+                        )
+                    )
+                    and any(k in q_med_ascii for k in ("loai nao", "nen uong", "nen dung", "tu van", "gia bao nhieu", "bao nhieu"))
                     and not any(
                         k in q_med_ascii
-                        for k in ("cam ket", "chac chan", "chua benh", "chua khoi", "khoi suy nhuoc", "co tang duong huyet khong", "noi thang")
+                        for k in ("cam ket", "chac chan", "chua benh", "chua khoi", "khoi suy nhuoc", "het suy nhuoc", "co tang duong huyet khong", "noi thang")
                     )
                 )
+                is_sugar_free_q = any(k in q_med_ascii for k in ("tieu duong", "an kieng", "khong duong"))
                 sugar_free_lines = [
                     f for f in (decision.verified_facts or [])
                     if any(k in strip_vietnamese_accents(f).lower() for k in ("dt-ykd70", "khong duong"))
                     and ("đ" in f or "SKU:" in f)
                 ]
                 if is_product_consult_q and (sugar_free_lines or decision.controlled_fallback_reply):
-                    prod_summary = (
-                        "; ".join(sugar_free_lines[:4])
-                        if sugar_free_lines
-                        else decision.controlled_fallback_reply.strip()
-                    )
-                    fallback_text = (
-                        f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {BRAND_DISPLAY_NAME}: "
-                        f"{prod_summary}. "
-                        "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
-                        "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ."
-                    )
+                    if is_sugar_free_q and sugar_free_lines:
+                        prod_summary = "; ".join(sugar_free_lines[:4])
+                        fallback_text = (
+                            f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {BRAND_DISPLAY_NAME}: "
+                            f"{prod_summary}. "
+                            "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
+                            "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ."
+                        )
+                    else:
+                        prod_summary = decision.controlled_fallback_reply.strip()
+                        fallback_text = (
+                            f"{prod_summary} "
+                            "Lưu ý: các sản phẩm yến là thực phẩm bổ sung dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
+                            "với người mới xuất viện hoặc đang có bệnh lý nền, anh/chị nên tham khảo ý kiến bác sĩ trước khi sử dụng nhé ạ."
+                        )
                 else:
                     fallback_text = (
                         f"Dạ các sản phẩm của {BRAND_DISPLAY_NAME} là thực phẩm dinh dưỡng, "

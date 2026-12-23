@@ -75,7 +75,8 @@ _PUSHBACK_MARKERS = (
 )
 _GENERAL_POLICY_RESET_MARKERS = (
     "bao mat", "xoa du lieu", "xoa thong tin", "xoa toan bo",
-    "dai ly cap", "chiet khau bac thang", "map", "tin nhan khuyen mai",
+    "dai ly cap", "dai ly", "chiet khau", "chiet khau bac thang",
+    "gia map", "map", "tin nhan khuyen mai",
 )
 
 

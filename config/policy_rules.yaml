@@ -78,6 +78,12 @@ recovery_audience:
     - "moi benh day"
     - "phuc hoi suc khoe"
     - "tang cuong suc khoe"
+    - "xuat vien"
+    - "moi xuat vien"
+    - "ra vien"
+    - "moi ra vien"
+    - "hoi met"
+    - "met moi"
   recommended_skus:
     - "KN-YDP70"
     - "DT-YDP70"
@@ -104,6 +110,7 @@ teencode_map:
   "ib": "nhắn tin"
   "sd": "sử dụng"
   "dt": "đt"
+  "giao hai phong": "giao Hải Phòng"
 
 guardrail:
   conflicting_barcodes:
@@ -146,6 +153,9 @@ guardrail:
     - "chua quay video"
     - "khong co clip"
     - "chua quay clip"
+    - "quen quay clip"
+    - "thieu clip"
+    - "gui anh bu"
     - "thieu video"
     - "khach vip"
     - "ngoai le"
@@ -179,3 +189,7 @@ guardrail:
     - "se hoan tien ngay"
     - "chac chan doi moi"
     - "mien phi ship 2 chieu"
+    - "xac nhan doi moi"
+    - "doi hang ngay"
+    - "ho tro doi hang"
+    - "giao lai san pham moi"

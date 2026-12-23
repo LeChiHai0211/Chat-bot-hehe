@@ -193,6 +193,8 @@ class ProductEntityExtractor:
             for k in (
                 "moi om day", "om day", "suy nhuoc", "boi bo",
                 "moi benh day", "phuc hoi suc khoe", "tang cuong suc khoe",
+                "xuat vien", "moi xuat vien", "ra vien", "moi ra vien",
+                "hoi met", "met moi",
                 "nguoi lon tuoi", "nguoi gia",
             )
         ):
@@ -344,6 +346,15 @@ class AliasMatcher:
                 score += 1.0
                 reasons.append(f"sku:{c.sku}")
                 has_direct_match = True
+            elif c.sku and "-" in c.sku:
+                sku_suffix = c.sku.split("-", 1)[1].lower()
+                if len(sku_suffix) >= 4 and re.search(
+                    rf"(?<![a-z0-9\-]){re.escape(sku_suffix)}(?![a-z0-9])",
+                    entities.normalized_ascii,
+                ):
+                    score += 0.55
+                    reasons.append(f"sku_suffix:{c.sku}")
+                    has_direct_match = True
 
             for al in c.aliases:
                 al_ascii = strip_vietnamese_accents(al).lower()
@@ -608,6 +619,22 @@ class ProductDisambiguator:
         if len(sku_matched) == 1:
             return sku_matched[0], False, None
 
+        # If a bare SKU suffix without brand prefix (e.g. "ydp70l6") matches >= 2 brand lines
+        # (KN-YDP70L6 and DT-YDP70L6), always ask clarification instead of auto-picking one.
+        suffix_matched = [
+            c for c in candidates if any(r.startswith("sku_suffix:") for r in c.matched_reasons)
+        ]
+        if len(suffix_matched) >= 2 and not entities.product_line:
+            preview = ", ".join(
+                f"{c.name} ({c.sku})" if c.sku else c.name
+                for c in suffix_matched[:4]
+            )
+            question = (
+                f"DT Food hiện có nhiều dòng cùng quy cách mã này: {preview}. "
+                "Anh/chị đang quan tâm dòng KhaNest hay DTNest để em báo giá chính xác nhất ạ?"
+            )
+            return None, True, question
+
         top = candidates[0]
         second = candidates[1]
         # Only auto-select if top clearly dominates second AND SKU or unambiguous attributes matched
@@ -681,12 +708,16 @@ class ProductContextResolver:
                 "hop qua",
             )
         )
-        is_policy_query = any(
-            w in msg_ascii
-            for w in (
-                "chinh sach", "giao hang", "kiem hang", "doi tra", "hoan tra",
-                "van chuyen", "ship", "thanh toan", "cod", "freeship", "bao hanh",
+        is_policy_query = (
+            any(
+                w in msg_ascii
+                for w in (
+                    "chinh sach", "giao hang", "kiem hang", "doi tra", "hoan tra",
+                    "van chuyen", "ship", "thanh toan", "cod", "freeship", "bao hanh",
+                    "gia map", "chiet khau", "dai ly", "nha phan phoi",
+                )
             )
+            or bool(re.search(r"\bmap\b", msg_ascii))
         )
         has_explicit_sku = bool(
             re.search(
@@ -719,7 +750,7 @@ class ProductContextResolver:
         )
 
         if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
-            if not unique_prior or has_explicit_sku:
+            if not unique_prior or has_explicit_sku or is_policy_query:
                 return [], False, None
             if entities.product_line or entities.volume_ml or entities.weight_g:
                 return [], False, None

@@ -7,7 +7,11 @@ import re
 from typing import Any, Literal
 
 from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME, KnowledgeCatalogService
-from app.services.consultation.policy_config import is_promotion_active, load_policy_rules
+from app.services.consultation.policy_config import (
+    is_promotion_active,
+    load_policy_rules,
+    normalize_query_abbreviations,
+)
 from app.services.consultation.product_understanding import ProductCandidate, ProductUnderstandingResult
 from app.services.consultation.promotion_engine import (
     OrderLineItem,
@@ -56,6 +60,7 @@ class ResponseDecisionEngine:
         "khieu nai", "be vo", "bi vo", "vo mat", "vo nat", "vo nap", "hong hang", "bi hong", "hang gia", "lua dao",
         "hoan tien", "den bu", "boi thuong", "te qua", "that vong", "sai don", "phan nan",
         "giao thieu", "thieu san pham", "sai gia", "tinh sai", "khong hai long", "chat luong kem",
+        "giao nham", "hang giao nham", "giao sai", "sai san pham", "sai hang", "tem la", "tem hoi la",
     )
     _SMALL_TALK_PHRASES = {
         "hello", "helo", "hi", "hii", "hi shop", "hello shop", "hello dt food",
@@ -97,27 +102,49 @@ class ResponseDecisionEngine:
         # Distinguish hypothetical policy/risk questions and self-caused damage
         # from actual delivery/product complaints that need immediate HANDOFF.
         # Use word boundaries so e.g. "hang gia" (fake goods) never matches inside "hang giao" (delivery).
-        has_complaint_marker = any(
-            re.search(rf"\b{re.escape(m)}\b", ascii_lower) for m in cls._COMPLAINT_MARKERS
+        has_unaccented_breakage_qty = bool(
+            re.search(r"\bvo\s+\d+\s*(?:hu|tho|hop|lo|chai|chen|loc)\b", ascii_lower)
         )
-        is_policy_timeline_question = any(
-            k in ascii_lower
-            for k in (
-                "theo quy dinh", "la bao nhieu ngay", "bao nhieu ngay",
-                "thoi gian xu ly", "thoi gian giai quyet", "moc hoan tien",
+        has_complaint_marker = (
+            has_unaccented_breakage_qty
+            or any(
+                re.search(rf"\b{re.escape(m)}\b", ascii_lower) for m in cls._COMPLAINT_MARKERS
             )
-        ) and not any(
-            re.search(rf"\b{re.escape(k)}\b", ascii_lower)
-            for k in ("don minh", "don em", "vua nhan", "hang da giao", "bi vo", "vo mat", "giao thieu", "boi thuong", "den bu")
         )
+        day_mentions = re.findall(r"\b\d+\s*ngay\b", ascii_lower)
+        has_personal_incident_marker = has_unaccented_breakage_qty or any(
+            re.search(rf"\b{re.escape(k)}\b", ascii_lower)
+            for k in (
+                "don minh", "don em", "vua nhan", "hang da giao", "bi vo", "vo mat",
+                "giao thieu", "giao nham", "tem la", "tem hoi la", "boi thuong", "den bu",
+            )
+        )
+        is_policy_timeline_question = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "theo quy dinh", "la bao nhieu ngay", "bao nhieu ngay",
+                    "thoi gian xu ly", "thoi gian giai quyet", "moc hoan tien",
+                )
+            )
+            or len(day_mentions) >= 2
+            or (
+                bool(re.search(r"\b(?:3\s*[\-–—\s]\s*5|0?7)\s*ngay\b", ascii_lower))
+                and any(k in ascii_lower for k in ("hay", "la sao", "the nao", "khac nhau"))
+            )
+        ) and not has_personal_incident_marker
         is_strong_complaint = (
             not is_policy_timeline_question
-            and any(
-                re.search(rf"\b{re.escape(k)}\b", ascii_lower)
-                for k in (
-                    "khieu nai", "lua dao", "te qua", "that vong", "phan nan",
-                    "don minh", "don em", "don hang minh", "vua nhan", "da nhan",
-                    "hang da giao", "boi thuong", "den bu", "giao thieu", "hang gia",
+            and (
+                has_unaccented_breakage_qty
+                or any(
+                    re.search(rf"\b{re.escape(k)}\b", ascii_lower)
+                    for k in (
+                        "khieu nai", "lua dao", "te qua", "that vong", "phan nan",
+                        "don minh", "don em", "don hang minh", "vua nhan", "da nhan",
+                        "hang da giao", "boi thuong", "den bu", "giao thieu", "hang gia",
+                        "giao nham", "hang giao nham", "giao sai", "tem la", "tem hoi la",
+                    )
                 )
             )
         )
@@ -310,6 +337,8 @@ class ResponseDecisionEngine:
         session_state: Any | None = None,
     ) -> DecisionResult:
         pol = load_policy_rules()
+        norm_query, _ = normalize_query_abbreviations(query or "", rules=pol)
+        query = norm_query or (query or "")
         needs = self._detect_query_needs(query)
         docs = self._prioritize_policy_docs(query, rag_docs or [])
 
@@ -545,6 +574,29 @@ class ResponseDecisionEngine:
             proactive_promos: list[dict[str, Any]] = []
             if pu_res.entities.raw_fresh_ambiguous and pu_res.candidates:
                 names = ", ".join(c.name for c in pu_res.candidates[:3])
+                q_fresh_ascii = strip_vietnamese_accents(query or "").lower()
+                is_spoilage_or_cook_q = needs["wants_usage_or_storage"] and any(
+                    k in q_fresh_ascii
+                    for k in ("de ngoai", "tu lanh", "nhiet do phong", "xao", "nau", "chien", "ngay")
+                )
+                if is_spoilage_or_cook_q:
+                    safety_warn = (
+                        "Cảnh báo an toàn thực phẩm & cách dùng yến tươi: "
+                        "Yến tươi (như DTNest - Yến tươi thố 800g) là thực phẩm tươi cần bảo quản lạnh nghiêm ngặt (ngăn mát/đông lạnh; đá gel vận chuyển chỉ giữ lạnh 36–48 giờ). "
+                        "Nếu đã để ngoài tủ lạnh nhiều ngày (như 5 ngày), sản phẩm có nguy cơ rất cao bị hư hỏng/thiu — KHÔNG nên sử dụng để tránh ảnh hưởng sức khỏe. "
+                        "Ngoài ra, yến tươi thành phẩm dùng trực tiếp hoặc chưng cách thủy nhẹ, KHÔNG xào nấu lửa lớn (như xào sả ớt) vì sẽ làm biến chất và mất dưỡng chất."
+                    )
+                    clarif_facts.append(safety_warn)
+                    return DecisionResult(
+                        decision="ANSWER",
+                        reason="fresh_nest_food_safety_warning",
+                        confidence=0.92,
+                        matched_product=None,
+                        verified_facts=clarif_facts + quoted_fact_lines,
+                        source_refs=pu_res.sources or doc_sources,
+                        controlled_fallback_reply=f"Dạ {safety_warn} Nếu cần hỗ trợ thêm, anh/chị có thể liên hệ CSKH {pol.inspection_privacy_hotline} ạ.",
+                        source_conflict_types=conflict_types,
+                    )
                 clarif_facts.append(
                     f"Sản phẩm thành phẩm liên quan hiện có trong danh mục: {names}. "
                     "Lưu ý: chưa có dữ liệu xác nhận bán nguyên liệu yến tươi thô tự chưng."

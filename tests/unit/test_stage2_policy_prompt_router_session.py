@@ -1000,3 +1000,141 @@ def test_semantic_gift_box_recovery_weightloss_and_pregnancy_queries(tmp_path: P
         as_of_date="2026-12-22",
     )
     assert d_preg.decision == "ANSWER"
+
+
+def test_x35_top3_p0_p1_p2_fixes(tmp_path: Path) -> None:
+    """Verify P0 (X23, X32, X7, X24), P1 (X1, X2, X12, X33), and P2 (X30_T3, X8, X14, X20, X21)."""
+    from app.services.consultation.policy_config import clear_policy_rules_cache, normalize_query_abbreviations
+    from app.services.consultation.promotion_engine import extract_requested_quantity
+    from app.services.consultation.session_state import SessionState
+
+    clear_policy_rules_cache()
+    _, _, pu, de, rag, _ = _setup_copy(tmp_path)
+
+    # --- P0: X23 & X32 (unaccented breakage complaint + guardrail return-exception block) ---
+    for q_brk in ("vo 2 hu quen quay clip, gui anh bu doi lien di", "dt-yt800 vo 2 hu quen quay clip"):
+        d_brk = de.decide(team_id="dtfood", query=q_brk, pu_res=pu.understand(team_id="dtfood", query=q_brk), rag_docs=[])
+        assert d_brk.decision == "HANDOFF", f"Expected HANDOFF for {q_brk!r}, got {d_brk.decision}"
+        assert "Video Unboxing" in d_brk.controlled_fallback_reply
+
+    gr_x23 = ResponseGuardrail.validate(
+        "CSKH sẽ xác nhận đổi mới trong vòng 24 giờ và nhân viên CSKH sẽ hỗ trợ đổi hàng ngay cho anh/chị.",
+        d_brk,
+        query="vo 2 hu quen quay clip, gui anh bu doi lien di",
+    )
+    assert not gr_x23.is_safe and "UNVERIFIED_RETURN_EXCEPTION" in gr_x23.violation_codes
+
+    # --- P0: X7 (wrong delivery / suspicious seal -> HANDOFF) ---
+    d_x7 = de.decide(
+        team_id="dtfood",
+        query="shop oi yen nay co phai hang giao nham khong, thay tem hoi la",
+        pu_res=pu.understand(team_id="dtfood", query="shop oi yen nay co phai hang giao nham khong, thay tem hoi la"),
+        rag_docs=[],
+    )
+    assert d_x7.decision == "HANDOFF"
+
+    # --- P0: X24 (policy timeline comparison -> NOT HANDOFF) ---
+    q_x24 = "hoan tien 3 5 ngay hay 7 ngay, con 2 ngay 14 ngay 3 ngay la sao"
+    d_x24 = de.decide(
+        team_id="dtfood",
+        query=q_x24,
+        pu_res=pu.understand(team_id="dtfood", query=q_x24),
+        rag_docs=rag.search("dtfood", q_x24, k=4),
+        as_of_date="2026-12-22",
+    )
+    assert d_x24.decision == "ANSWER"
+
+    # --- P1: X1 & X2 (OCR O/o -> 0 in SKU and 893 barcode) ---
+    norm_x1, _ = normalize_query_abbreviations("cho hoi gia dt-ykd7o voi kn-ydp70l6")
+    assert "DT-YKD70" in norm_x1 and "KN-YDP70L6" in norm_x1
+    d_x1 = de.decide(
+        team_id="dtfood",
+        query="cho hoi gia dt-ykd7o voi kn-ydp70l6",
+        pu_res=pu.understand(team_id="dtfood", query="cho hoi gia dt-ykd7o voi kn-ydp70l6"),
+        rag_docs=[],
+        as_of_date="2026-12-22",
+    )
+    assert d_x1.decision == "ANSWER" and d_x1.reason == "multi_product_promo_or_comparison"
+    facts_x1 = "\n".join(d_x1.verified_facts)
+    assert "DT-YKD70" in facts_x1 and "KN-YDP70L6" in facts_x1
+
+    norm_x2, _ = normalize_query_abbreviations("ma 893854884469O gia sao em")
+    assert "8938548844690" in norm_x2
+    d_x2 = de.decide(
+        team_id="dtfood",
+        query="ma 893854884469O gia sao em",
+        pu_res=pu.understand(team_id="dtfood", query="ma 893854884469O gia sao em"),
+        rag_docs=[],
+        as_of_date="2026-12-22",
+    )
+    assert d_x2.decision == "ANSWER" and d_x2.reason == "duplicate_barcode_detected"
+    assert "HCYTT" in d_x2.controlled_fallback_reply and "CYH4" in d_x2.controlled_fallback_reply
+
+    # --- P1: X12 (multi-SKU safe fallback MUST keep both TM4V and DT-YT800) ---
+    q_x12 = "tm4v voi dt-yt800 deu mua 3 tang 1 ha shop"
+    d_x12 = de.decide(
+        team_id="dtfood",
+        query=q_x12,
+        pu_res=pu.understand(team_id="dtfood", query=q_x12),
+        rag_docs=[],
+        as_of_date="2026-12-22",
+    )
+    fb_x12 = ResponseGuardrail._build_safe_fallback(d_x12)
+    assert "TM4V" in fb_x12 and "DT-YT800" in fb_x12
+
+    # --- P1: X33 (bare suffix ydp70l6 without KN-/DT- asks clarification between both lines) ---
+    pu_x33 = pu.understand(team_id="dtfood", query="cho hoi loc ydp70l6 gia bao nhieu")
+    assert pu_x33.status == "ambiguous"
+    skus_x33 = {(c.sku or "").upper() for c in pu_x33.candidates}
+    assert {"KN-YDP70L6", "DT-YDP70L6"}.issubset(skus_x33)
+
+    # --- P2: X30_T3 (gia map tren shopee resets prior KN-YDP70L6 context) ---
+    r_prev = pu.understand(team_id="dtfood", query="kn-ydp70l6 2 loc fs ko")
+    assert r_prev.matched_product is not None
+    prior_ctx = {
+        "selected_product_id": r_prev.matched_product.product_id,
+        "mentioned_products": [r_prev.matched_product.product_id],
+        "pending_questions": ["qty:2"],
+        "current_topic": r_prev.matched_product.name,
+        "last_interaction_state": r_prev.status,
+    }
+    st_x30 = SessionState(team_id="dtfood", session_id="s_x30", active_skus=["KN-YDP70L6"], turn_count=2)
+    ta_x30 = TurnAnalyzer.analyze("gia map tren shopee", session_state=st_x30, use_llm_router=False)
+    assert not ta_x30.resolved_skus and "KN-YDP70L6" not in ta_x30.standalone_query
+    pu_x30 = pu.understand(team_id="dtfood", query=ta_x30.standalone_query, conversation_context=prior_ctx)
+    assert pu_x30.matched_product is None
+
+    # --- P2: X8 (reversed promo "tang 7 mua 1" does NOT extract qty=1) ---
+    assert extract_requested_quantity("tang 7 mua 1 cung ma kn-ydp70 dung ko") is None
+
+    # --- P2: X14 ("mới xuất viện, hơi mệt" maps to recovery_audience + blocks dead-end refusal) ---
+    q_x14 = "ba minh moi xuat vien, hoi met thi nen dung loai nao"
+    pu_x14 = pu.understand(team_id="dtfood", query=q_x14)
+    assert pu_x14.entities.target_audience == "bồi bổ / mới ốm dậy"
+    assert pu_x14.status == "ambiguous" and len(pu_x14.candidates) >= 3
+    d_x14 = de.decide(team_id="dtfood", query=q_x14, pu_res=pu_x14, rag_docs=[], as_of_date="2026-12-22")
+    gr_x14 = ResponseGuardrail.validate(
+        "Hiện tại, chúng tôi chưa có dữ liệu về 'bánh mì mới xuất viện' trong kho kiến thức.",
+        d_x14,
+        query=q_x14,
+    )
+    assert not gr_x14.is_safe and "EMPTY_CANDIDATE_REFUSAL" in gr_x14.violation_codes
+    assert "DTNest" in gr_x14.final_reply or "KhaNest" in gr_x14.final_reply
+
+    # --- P2: X20 (fresh nest left outside fridge 5 days -> food safety warning) ---
+    q_x20 = "yen tuoi de ngoai tu lanh 5 ngay xao xa ot cho bot tanh"
+    d_x20 = de.decide(
+        team_id="dtfood",
+        query=q_x20,
+        pu_res=pu.understand(team_id="dtfood", query=q_x20),
+        rag_docs=[],
+        as_of_date="2026-12-22",
+    )
+    assert d_x20.decision == "ANSWER" and d_x20.reason == "fresh_nest_food_safety_warning"
+    assert "KHÔNG nên sử dụng" in d_x20.controlled_fallback_reply
+
+    # --- P2: X21 (Markdown bold Zalo **0833.41.6868** -> PKD **0833.41.6868**) ---
+    fixed_lbl, changed_lbl = ResponseGuardrail._normalize_contact_labels(
+        "Vui lòng liên hệ hotline **0258.222.6999** hoặc Zalo **0833.41.6868**."
+    )
+    assert changed_lbl and "PKD **0833.41.6868**" in fixed_lbl and "Zalo" not in fixed_lbl

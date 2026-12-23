@@ -589,6 +589,9 @@ def extract_requested_quantity(query: str) -> int | None:
     from app.services.rag_service import strip_vietnamese_accents
 
     ascii_lower = strip_vietnamese_accents(query or "").lower()
+    # Do not treat reversed promo verification phrasing (e.g. "tang 7 mua 1 dung ko") as a purchase quantity.
+    if re.search(r"\btang\s+\d{1,3}\s+mua\s+\d{1,3}\b", ascii_lower):
+        return None
     m_unit = re.search(
         r"\b(\d{1,4})\s*(?:tho|hu|chen|loc|log|hop|goi|tui|chai|thung|sp|san pham|phan|combo)\b",
         ascii_lower,
