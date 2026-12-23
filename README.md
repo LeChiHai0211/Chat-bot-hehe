@@ -56,7 +56,7 @@ The service supports both **Groq** (`LLM_PROVIDER=groq`, default) and any **Open
 | `LITESTREAM_ENABLED` | `auto` | SQLite R2 replication mode: `auto` (enables when all required vars are set), `true`, or `false` |
 | `LITESTREAM_BUCKET` | `""` | Cloudflare R2 / S3-compatible bucket name for Litestream backups |
 | `LITESTREAM_ENDPOINT` | `""` | S3-compatible endpoint URL (optional if `R2_ACCOUNT_ID` is set) |
-| `R2_ACCOUNT_ID` | `""` | Cloudflare Account ID (auto-builds `https://<id>.r2.cloudflarestorage.com` when `LITESTREAM_ENDPOINT` is empty) |
+| `R2_ACCOUNT_ID` | `""` | Raw Cloudflare Account ID only (not the full `https://...r2.cloudflarestorage.com` URL; use `LITESTREAM_ENDPOINT` for a full URL, though full R2 URLs are auto-normalized) |
 | `LITESTREAM_REGION` | `auto` | S3 region (`auto` for Cloudflare R2) |
 | `LITESTREAM_PATH` | `chatbot.db` | Replica object path inside the bucket |
 | `LITESTREAM_ACCESS_KEY_ID` | `""` | R2 / S3 API Access Key ID (Object Read & Write) |
@@ -291,7 +291,7 @@ Create a **Web Service** with **Runtime: Docker**, **Instance Type: Free**, **He
 2. Create an **R2 API Token** with **Object Read & Write** permission scoped to that bucket.
 3. Set these Render environment variables (`LITESTREAM_ENABLED=auto` is already configured in `render.yaml`, along with `LITESTREAM_REGION=auto`, `LITESTREAM_PATH=chatbot.db`, and `LITESTREAM_SYNC_INTERVAL=1s`):
    - `LITESTREAM_BUCKET`
-   - `R2_ACCOUNT_ID` (or explicit `LITESTREAM_ENDPOINT`)
+   - `R2_ACCOUNT_ID` (raw Cloudflare Account ID only, not the full `https://...r2.cloudflarestorage.com` URL; use `LITESTREAM_ENDPOINT` for a full URL, though full R2 URLs in `R2_ACCOUNT_ID` are auto-normalized)
    - `LITESTREAM_ACCESS_KEY_ID`
    - `LITESTREAM_SECRET_ACCESS_KEY`
 4. Verify persistence in Render deploy logs and by calling `GET /health/ready` (`checks.litestream.active: true`).

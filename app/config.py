@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -11,6 +12,47 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _normalize_litestream_endpoint(raw: str, bucket: str = "") -> str:
+    """Normalize an S3/R2 endpoint URL without query/fragment, trailing slash, or redundant bucket path."""
+    value = raw.strip()
+    if not value:
+        return ""
+
+    scheme_match = re.match(r"^(https?)://", value, flags=re.IGNORECASE)
+    if scheme_match:
+        scheme = scheme_match.group(1).lower()
+        rest = value[scheme_match.end() :]
+    else:
+        scheme = "https"
+        rest = value
+
+    rest = re.sub(r"^(?:https?://|/)+", "", rest, flags=re.IGNORECASE)
+    no_query = re.split(r"[?#]", rest, maxsplit=1)[0]
+    if "/" in no_query:
+        authority, path_tail = no_query.split("/", 1)
+        path = f"/{path_tail}"
+    else:
+        authority = no_query
+        path = ""
+
+    if not authority:
+        return ""
+
+    path = path.rstrip("/")
+    if authority.startswith("[") and "]" in authority:
+        host = authority[: authority.index("]") + 1].lower()
+    else:
+        host = authority.split(":", 1)[0].lower()
+
+    trimmed_bucket = bucket.strip()
+    if host.endswith(".r2.cloudflarestorage.com"):
+        path = ""
+    elif trimmed_bucket and path == f"/{trimmed_bucket}":
+        path = ""
+
+    return f"{scheme}://{authority}{path}"
 
 
 def _is_litestream_replicator_running(
@@ -222,11 +264,14 @@ class Settings(BaseSettings):
 
     def resolved_litestream_endpoint(self) -> str:
         """Return the effective S3-compatible Litestream endpoint URL."""
+        bucket = self.litestream_bucket.strip()
         explicit = self.litestream_endpoint.strip()
         if explicit:
-            return explicit
+            return _normalize_litestream_endpoint(explicit, bucket)
         account_id = self.r2_account_id.strip()
         if account_id:
+            if "://" in account_id or "." in account_id or "/" in account_id:
+                return _normalize_litestream_endpoint(account_id, bucket)
             return f"https://{account_id}.r2.cloudflarestorage.com"
         return ""
 
