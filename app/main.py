@@ -160,6 +160,7 @@ def create_app(
             order_sinks["google_sheet"] = GoogleSheetOrderSink(
                 sheet_id=resolved_settings.google_sheet_id,
                 credentials_path=resolved_settings.google_credentials_path,
+                credentials_json=resolved_settings.google_credentials_json,
             )
         if resolved_settings.order_webhook_url.strip():
             order_sinks["webhook"] = WebhookOrderSink(

@@ -7,6 +7,8 @@ from typing import Any
 
 from fastapi import APIRouter, Request, Response
 
+from app.services.integrations.google_sheet import get_google_sheet_credentials_status
+
 router = APIRouter(tags=["Health"])
 
 
@@ -116,12 +118,15 @@ def providers_health(request: Request) -> dict[str, Any]:
     if chat_service is not None and getattr(chat_service, "_cached_router", None) is not None:
         circuit_status = chat_service._cached_router.circuit_status()
 
+    sheet_cred_status = get_google_sheet_credentials_status(settings)
+
     return {
         "providers": {
             "llm": {
                 "provider": settings.llm_provider,
                 "model": llm_model,
                 "configured": llm_configured,
+                "tool_calling_enabled": settings.llm_use_tool_calling,
                 "fallback_enabled": settings.llm_fallback_enabled,
                 "circuit_breakers": circuit_status,
             },
@@ -149,6 +154,10 @@ def providers_health(request: Request) -> dict[str, Any]:
                 "provider": settings.order_sink_provider,
                 "sync_enabled": settings.order_sync_enabled,
                 "google_sheet_enabled": settings.enable_google_sheet,
+                "google_sheet_id_configured": sheet_cred_status["sheet_id_configured"],
+                "google_credentials_configured": sheet_cred_status["configured"],
+                "google_credentials_source": sheet_cred_status["source"],
+                "google_credentials_error": sheet_cred_status["error"],
                 "webhook_configured": bool(settings.order_webhook_url.strip()),
             },
         }
