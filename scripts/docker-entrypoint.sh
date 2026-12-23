@@ -26,6 +26,123 @@ build_cmd_string() {
     printf '%s' "$cmd"
 }
 
+trim_ws() {
+    _tw_val="$1"
+    _tw_tab="$(printf '\t')"
+    _tw_cr="$(printf '\r')"
+    while :; do
+        case "$_tw_val" in
+            " "*|"${_tw_tab}"*|"${_tw_cr}"*)
+                _tw_val="${_tw_val#?}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    while :; do
+        case "$_tw_val" in
+            *" "|*"${_tw_tab}"|*"${_tw_cr}")
+                _tw_val="${_tw_val%?}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    printf '%s' "$_tw_val"
+}
+
+normalize_endpoint_url() {
+    _norm_raw="$(trim_ws "${1:-}")"
+    _norm_bucket="$(trim_ws "${2:-}")"
+    if [ -z "$_norm_raw" ]; then
+        return 0
+    fi
+
+    _norm_scheme="https"
+    _norm_rest="$_norm_raw"
+    _norm_lower="$(printf '%s' "$_norm_rest" | tr '[:upper:]' '[:lower:]')"
+    case "$_norm_lower" in
+        https://*)
+            _norm_scheme="https"
+            _norm_rest="${_norm_rest#????????}"
+            ;;
+        http://*)
+            _norm_scheme="http"
+            _norm_rest="${_norm_rest#???????}"
+            ;;
+    esac
+
+    while :; do
+        _norm_rest_lower="$(printf '%s' "$_norm_rest" | tr '[:upper:]' '[:lower:]')"
+        case "$_norm_rest_lower" in
+            https://*)
+                _norm_rest="${_norm_rest#????????}"
+                ;;
+            http://*)
+                _norm_rest="${_norm_rest#???????}"
+                ;;
+            /*)
+                _norm_rest="${_norm_rest#/}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    _norm_no_qf="${_norm_rest%%[?#]*}"
+    case "$_norm_no_qf" in
+        */*)
+            _norm_authority="${_norm_no_qf%%/*}"
+            _norm_path="/${_norm_no_qf#*/}"
+            ;;
+        *)
+            _norm_authority="$_norm_no_qf"
+            _norm_path=""
+            ;;
+    esac
+
+    if [ -z "$_norm_authority" ]; then
+        return 0
+    fi
+
+    while :; do
+        case "$_norm_path" in
+            */)
+                _norm_path="${_norm_path%/}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    case "$_norm_authority" in
+        \[*\]*)
+            _norm_host="${_norm_authority%%\]*}]"
+            ;;
+        *)
+            _norm_host="${_norm_authority%%:*}"
+            ;;
+    esac
+    _norm_host_lower="$(printf '%s' "$_norm_host" | tr '[:upper:]' '[:lower:]')"
+
+    case "$_norm_host_lower" in
+        *.r2.cloudflarestorage.com)
+            _norm_path=""
+            ;;
+        *)
+            if [ -n "$_norm_bucket" ] && [ "$_norm_path" = "/${_norm_bucket}" ]; then
+                _norm_path=""
+            fi
+            ;;
+    esac
+
+    printf '%s://%s%s' "$_norm_scheme" "$_norm_authority" "$_norm_path"
+}
+
 run_app() {
     if [ "$#" -gt 0 ]; then
         exec "$@"
@@ -52,9 +169,34 @@ case "$RESOLVED_DB_PATH" in
 esac
 mkdir -p "$(dirname "$RESOLVED_DB_PATH")"
 
-# Resolve Cloudflare R2 endpoint from R2_ACCOUNT_ID if LITESTREAM_ENDPOINT is unset.
-if [ -z "${LITESTREAM_ENDPOINT:-}" ] && [ -n "${R2_ACCOUNT_ID:-}" ]; then
-    LITESTREAM_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+# Trim Litestream/R2 environment values so whitespace-only values count as unset
+# and exported values for litestream.yml are clean.
+RAW_LITESTREAM_ENDPOINT="$(trim_ws "${LITESTREAM_ENDPOINT:-}")"
+RAW_R2_ACCOUNT_ID="$(trim_ws "${R2_ACCOUNT_ID:-}")"
+LITESTREAM_BUCKET="$(trim_ws "${LITESTREAM_BUCKET:-}")"
+LITESTREAM_ACCESS_KEY_ID="$(trim_ws "${LITESTREAM_ACCESS_KEY_ID:-}")"
+LITESTREAM_SECRET_ACCESS_KEY="$(trim_ws "${LITESTREAM_SECRET_ACCESS_KEY:-}")"
+LITESTREAM_PATH="$(trim_ws "${LITESTREAM_PATH:-}")"
+LITESTREAM_REGION="$(trim_ws "${LITESTREAM_REGION:-}")"
+LITESTREAM_SYNC_INTERVAL="$(trim_ws "${LITESTREAM_SYNC_INTERVAL:-}")"
+
+# Resolve Litestream endpoint (explicit URL/host or Cloudflare R2 account ID).
+if [ -n "$RAW_LITESTREAM_ENDPOINT" ]; then
+    LITESTREAM_ENDPOINT="$(normalize_endpoint_url "$RAW_LITESTREAM_ENDPOINT" "$LITESTREAM_BUCKET")"
+elif [ -n "$RAW_R2_ACCOUNT_ID" ]; then
+    case "$RAW_R2_ACCOUNT_ID" in
+        *"://"*|*.*|*/*)
+            LITESTREAM_ENDPOINT="$(normalize_endpoint_url "$RAW_R2_ACCOUNT_ID" "$LITESTREAM_BUCKET")"
+            if [ -n "$LITESTREAM_ENDPOINT" ]; then
+                echo "INFO: Normalized R2_ACCOUNT_ID URL/host into Litestream endpoint."
+            fi
+            ;;
+        *)
+            LITESTREAM_ENDPOINT="https://${RAW_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+            ;;
+    esac
+else
+    LITESTREAM_ENDPOINT=""
 fi
 
 # Normalize LITESTREAM_ENABLED (default: auto).
@@ -109,6 +251,9 @@ if [ -n "$MISSING_VARS" ]; then
 fi
 
 export LITESTREAM_DB_PATH="$RESOLVED_DB_PATH"
+export LITESTREAM_BUCKET
+export LITESTREAM_ACCESS_KEY_ID
+export LITESTREAM_SECRET_ACCESS_KEY
 export LITESTREAM_PATH="${LITESTREAM_PATH:-chatbot.db}"
 export LITESTREAM_REGION="${LITESTREAM_REGION:-auto}"
 export LITESTREAM_SYNC_INTERVAL="${LITESTREAM_SYNC_INTERVAL:-1s}"
