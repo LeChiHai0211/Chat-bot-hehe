@@ -96,7 +96,6 @@ PORT_VALUE="${PORT:-8000}"
 
 if [ "$LITESTREAM_MODE" = "false" ]; then
     echo "INFO: Litestream disabled (LITESTREAM_ENABLED=${RAW_ENABLED}). Running with local SQLite at ${RESOLVED_DB_PATH}."
-    export LITESTREAM_ACTIVE=false
     run_app "$@"
 fi
 
@@ -106,7 +105,6 @@ if [ -n "$MISSING_VARS" ]; then
         exit 1
     fi
     echo "INFO: Litestream inactive (missing: ${MISSING_VARS}). Running with local/ephemeral SQLite at ${RESOLVED_DB_PATH}."
-    export LITESTREAM_ACTIVE=false
     run_app "$@"
 fi
 
@@ -125,6 +123,5 @@ fi
 echo "INFO: Restoring SQLite database from Litestream replica if not present locally (${LITESTREAM_DB_PATH})."
 litestream restore -config /etc/litestream.yml -if-db-not-exists -if-replica-exists "$LITESTREAM_DB_PATH"
 
-export LITESTREAM_ACTIVE=true
 echo "INFO: Starting application under Litestream replication (PID 1)."
 exec litestream replicate -config /etc/litestream.yml -exec "$APP_CMD"

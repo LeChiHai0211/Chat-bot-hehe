@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get clean
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-COPY --from=litestream/litestream:0.5 /usr/local/bin/litestream /usr/local/bin/litestream
+COPY --from=litestream/litestream:0.5.21 /usr/local/bin/litestream /usr/local/bin/litestream
 
 COPY litestream.yml /etc/litestream.yml
 RUN chmod 644 /etc/litestream.yml

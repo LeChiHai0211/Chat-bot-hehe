@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from app import config as app_config
 from app.config import Settings
 from app.main import create_app
 
@@ -144,13 +145,14 @@ def test_litestream_configured_logic():
         assert _make_settings(**incomplete).litestream_configured() is False
 
 
-def test_litestream_status_non_sensitive_and_defaults():
+def test_litestream_status_non_sensitive_and_defaults(monkeypatch):
     secret_bucket = "super-private-bucket-name"
     secret_account = "9999abcdef00001111"
     secret_endpoint = "https://private-r2-endpoint.example.com"
     secret_key_id = "R2ACCESSKEYIDSECRET"
     secret_access_key = "R2SECRETACCESSKEYVALUE"
 
+    monkeypatch.setattr(app_config, "_is_litestream_replicator_running", lambda: True)
     settings = _make_settings(
         litestream_enabled="true",
         litestream_bucket=secret_bucket,
@@ -161,7 +163,6 @@ def test_litestream_status_non_sensitive_and_defaults():
         litestream_region="   ",
         litestream_path="",
         litestream_sync_interval=" ",
-        litestream_active=True,
     )
     status = settings.litestream_status()
     assert set(status.keys()) == EXPECTED_STATUS_KEYS
@@ -206,14 +207,114 @@ def test_health_ready_includes_litestream_without_failing_when_unconfigured(clie
     }
 
 
+def test_litestream_active_ignores_env_var_and_requires_running_replicator(monkeypatch):
+    monkeypatch.setenv("LITESTREAM_ACTIVE", "true")
+    monkeypatch.setattr(app_config, "_is_litestream_replicator_running", lambda: False)
+
+    configured_kwargs = {
+        "litestream_bucket": "my-bucket",
+        "r2_account_id": "acct123",
+        "litestream_access_key_id": "ak-123",
+        "litestream_secret_access_key": "sk-123",
+    }
+
+    unconfigured = _make_settings()
+    assert unconfigured.litestream_configured() is False
+    assert unconfigured.litestream_active is False
+
+    configured_not_running = _make_settings(**configured_kwargs)
+    assert configured_not_running.litestream_configured() is True
+    assert configured_not_running.litestream_active is False
+
+    monkeypatch.setattr(app_config, "_is_litestream_replicator_running", lambda: True)
+
+    assert _make_settings().litestream_active is False
+    assert _make_settings(litestream_enabled="false", **configured_kwargs).litestream_active is False
+    assert _make_settings(litestream_enabled="auto", **configured_kwargs).litestream_active is True
+    assert _make_settings(litestream_enabled="true", **configured_kwargs).litestream_active is True
+
+
+def _write_proc_entry(
+    proc_root: Path,
+    pid: int,
+    comm: str,
+    state: str,
+    ppid: int,
+    cmdline: list[str],
+) -> None:
+    proc_dir = proc_root / str(pid)
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    (proc_dir / "stat").write_text(
+        f"{pid} ({comm}) {state} {ppid} 1 1 0 -1 0\n",
+        encoding="utf-8",
+    )
+    (proc_dir / "cmdline").write_bytes(
+        b"\x00".join(arg.encode("utf-8") for arg in cmdline) + b"\x00"
+    )
+
+
+def test_detect_litestream_replicator_process_via_proc(tmp_path):
+    assert app_config._is_litestream_replicator_running(
+        proc_root=tmp_path / "missing",
+        start_pid=42,
+    ) is False
+
+    # Live ancestor running `litestream replicate`, including spaces/parens in comm.
+    live_root = tmp_path / "live"
+    _write_proc_entry(
+        live_root,
+        1,
+        "litestream (v0.5)",
+        "S",
+        0,
+        ["/usr/local/bin/litestream", "replicate", "-config", "/etc/litestream.yml"],
+    )
+    _write_proc_entry(live_root, 42, "python (uvicorn)", "S", 1, ["uvicorn", "app.main:app"])
+    assert app_config._is_litestream_replicator_running(proc_root=live_root, start_pid=42) is True
+
+    # `litestream restore` is not replication.
+    restore_root = tmp_path / "restore"
+    _write_proc_entry(
+        restore_root,
+        1,
+        "litestream",
+        "S",
+        0,
+        ["/usr/local/bin/litestream", "restore", "/app/storage/chatbot.db"],
+    )
+    _write_proc_entry(restore_root, 42, "python", "S", 1, ["uvicorn", "app.main:app"])
+    assert app_config._is_litestream_replicator_running(proc_root=restore_root, start_pid=42) is False
+
+    # Zombie `litestream replicate` ancestor does not count as running.
+    zombie_root = tmp_path / "zombie"
+    _write_proc_entry(
+        zombie_root,
+        1,
+        "litestream",
+        "Z",
+        0,
+        ["/usr/local/bin/litestream", "replicate"],
+    )
+    _write_proc_entry(zombie_root, 42, "python", "S", 1, ["uvicorn", "app.main:app"])
+    assert app_config._is_litestream_replicator_running(proc_root=zombie_root, start_pid=42) is False
+
+    # Non-litestream ancestor.
+    plain_root = tmp_path / "plain"
+    _write_proc_entry(plain_root, 1, "uvicorn", "S", 0, ["uvicorn", "app.main:app"])
+    assert app_config._is_litestream_replicator_running(proc_root=plain_root, start_pid=1) is False
+
+
 def test_health_ready_does_not_leak_secrets_and_allows_disabled_mode(
-    make_settings, fake_embeddings, fake_llm
+    monkeypatch, make_settings, fake_embeddings, fake_llm
 ):
     secret_bucket = "dt-prod-r2-bucket-xyz"
     secret_account = "acct-secret-xyz987"
     secret_endpoint = "https://acct-secret-xyz987.r2.cloudflarestorage.com"
     secret_key_id = "AKIA-TEST-SECRET-ID"
     secret_access_key = "SUPER-SECRET-KEY-987654"
+
+    monkeypatch.setenv("LITESTREAM_ACTIVE", "true")
+    monkeypatch.setattr(app_config, "_is_litestream_replicator_running", lambda: True)
 
     settings = make_settings(
         litestream_enabled="false",
@@ -225,7 +326,6 @@ def test_health_ready_does_not_leak_secrets_and_allows_disabled_mode(
         litestream_region="auto",
         litestream_path="prod/chatbot.db",
         litestream_sync_interval="2s",
-        litestream_active=True,
     )
     app = create_app(settings=settings, embeddings=fake_embeddings, llm=fake_llm)
     with TestClient(app) as test_client:
@@ -237,7 +337,7 @@ def test_health_ready_does_not_leak_secrets_and_allows_disabled_mode(
         assert set(litestream.keys()) == EXPECTED_STATUS_KEYS
         assert litestream["enabled_mode"] == "false"
         assert litestream["configured"] is True
-        assert litestream["active"] is True
+        assert litestream["active"] is False
         assert litestream["bucket_configured"] is True
         assert litestream["endpoint_configured"] is True
         assert litestream["path"] == "prod/chatbot.db"
@@ -252,6 +352,51 @@ def test_health_ready_does_not_leak_secrets_and_allows_disabled_mode(
             secret_access_key,
         ):
             assert sensitive not in raw_body
+
+
+def test_health_ready_reports_active_from_runtime_state(
+    monkeypatch, make_settings, fake_embeddings, fake_llm
+):
+    monkeypatch.setenv("LITESTREAM_ACTIVE", "true")
+    monkeypatch.setattr(app_config, "_is_litestream_replicator_running", lambda: False)
+
+    unconfigured_app = create_app(
+        settings=make_settings(),
+        embeddings=fake_embeddings,
+        llm=fake_llm,
+    )
+    with TestClient(unconfigured_app) as test_client:
+        resp = test_client.get("/health/ready")
+        assert resp.status_code == 200
+        litestream = resp.json()["checks"]["litestream"]
+        assert litestream["configured"] is False
+        assert litestream["active"] is False
+
+    secret_bucket = "dt-prod-r2-bucket-xyz"
+    secret_account = "acct-secret-xyz987"
+    secret_key_id = "AKIA-TEST-SECRET-ID"
+    secret_access_key = "SUPER-SECRET-KEY-987654"
+
+    monkeypatch.setattr(app_config, "_is_litestream_replicator_running", lambda: True)
+    active_app = create_app(
+        settings=make_settings(
+            litestream_enabled="auto",
+            litestream_bucket=secret_bucket,
+            r2_account_id=secret_account,
+            litestream_access_key_id=secret_key_id,
+            litestream_secret_access_key=secret_access_key,
+        ),
+        embeddings=fake_embeddings,
+        llm=fake_llm,
+    )
+    with TestClient(active_app) as test_client:
+        resp = test_client.get("/health/ready")
+        assert resp.status_code == 200
+        litestream = resp.json()["checks"]["litestream"]
+        assert litestream["configured"] is True
+        assert litestream["active"] is True
+        for sensitive in (secret_bucket, secret_account, secret_key_id, secret_access_key):
+            assert sensitive not in resp.text
 
 
 def test_litestream_yml_contract():
@@ -277,7 +422,7 @@ def test_docker_entrypoint_contract():
 
     assert "-if-db-not-exists" in text
     assert "-if-replica-exists" in text
-    assert "LITESTREAM_ACTIVE" in text
+    assert "LITESTREAM_ACTIVE" not in text
     assert "exec litestream replicate" in text
 
 
@@ -286,7 +431,11 @@ def test_dockerfile_contract():
     assert dockerfile_path.is_file()
     text = dockerfile_path.read_text(encoding="utf-8")
 
-    assert "litestream/litestream:0.5" in text
+    assert re.search(
+        r"COPY\s+--from=litestream/litestream:0\.5\.\d+(?:@sha256:[0-9a-f]{64})?\s+",
+        text,
+    )
+    assert not re.search(r"litestream/litestream:0\.5(?:\s|$)", text)
     assert r"\r" in text
     assert 'ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]' in text
 

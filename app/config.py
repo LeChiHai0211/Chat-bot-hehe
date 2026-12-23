@@ -3,13 +3,71 @@
 from __future__ import annotations
 
 import json
+import os
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _is_litestream_replicator_running(
+    *,
+    proc_root: Path = Path("/proc"),
+    start_pid: int | None = None,
+) -> bool:
+    """Return True if a live ancestor process is running `litestream replicate`."""
+    if not proc_root.is_dir():
+        return False
+
+    pid = os.getpid() if start_pid is None else start_pid
+    visited: set[int] = set()
+
+    while pid > 0 and pid not in visited and len(visited) < 64:
+        visited.add(pid)
+        proc_dir = proc_root / str(pid)
+        try:
+            stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+
+        rparen = stat_text.rfind(")")
+        if rparen == -1:
+            return False
+        after = stat_text[rparen + 1 :].strip().split()
+        if len(after) < 2:
+            return False
+
+        state = after[0]
+        try:
+            ppid = int(after[1])
+        except ValueError:
+            return False
+
+        if state != "Z":
+            try:
+                cmdline_raw = (proc_dir / "cmdline").read_bytes()
+            except OSError:
+                cmdline_raw = b""
+            args = [
+                arg
+                for arg in cmdline_raw.decode("utf-8", errors="ignore").split("\x00")
+                if arg
+            ]
+            if (
+                args
+                and PurePosixPath(args[0]).name == "litestream"
+                and "replicate" in args[1:]
+            ):
+                return True
+
+        if pid == 1 or ppid <= 0 or ppid == pid:
+            break
+        pid = ppid
+
+    return False
 
 
 class Settings(BaseSettings):
@@ -145,7 +203,6 @@ class Settings(BaseSettings):
     litestream_access_key_id: str = ""
     litestream_secret_access_key: str = ""
     litestream_sync_interval: str = "1s"
-    litestream_active: bool = False
 
     @field_validator("litestream_enabled", mode="before")
     @classmethod
@@ -182,12 +239,19 @@ class Settings(BaseSettings):
             and self.litestream_secret_access_key.strip()
         )
 
+    @property
+    def litestream_active(self) -> bool:
+        """Return True only when Litestream is enabled, configured, and actively replicating."""
+        if self.litestream_enabled == "false" or not self.litestream_configured():
+            return False
+        return _is_litestream_replicator_running()
+
     def litestream_status(self) -> dict[str, Any]:
         """Return non-sensitive Litestream configuration and runtime status."""
         return {
             "enabled_mode": self.litestream_enabled,
             "configured": self.litestream_configured(),
-            "active": bool(self.litestream_active),
+            "active": self.litestream_active,
             "bucket_configured": bool(self.litestream_bucket.strip()),
             "endpoint_configured": bool(self.resolved_litestream_endpoint()),
             "region": self.litestream_region.strip() or "auto",
