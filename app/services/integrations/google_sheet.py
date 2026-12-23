@@ -268,8 +268,17 @@ def parse_google_credentials_json(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
+    if cleaned.startswith("{"):
+        try:
+            parsed = json.loads(cleaned, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
     try:
-        decoded = base64.b64decode(cleaned, validate=True).decode("utf-8")
+        b64_compact = "".join(cleaned.split())
+        decoded = base64.b64decode(b64_compact, validate=True).decode("utf-8")
         parsed = json.loads(decoded)
         if isinstance(parsed, dict):
             return parsed
@@ -301,6 +310,23 @@ def _resolve_gspread_credentials(
         return (None, None, "credentials_not_found")
 
     return (None, credentials_path, None)
+
+
+def get_google_sheet_credentials_status(settings: Settings) -> dict[str, Any]:
+    """Return non-sensitive Google Sheet configuration and credentials status."""
+    cred_dict, credentials_path, err = _resolve_gspread_credentials(settings)
+    if cred_dict is not None:
+        source = "env_json"
+    elif credentials_path is not None:
+        source = "file"
+    else:
+        source = "none"
+    return {
+        "sheet_id_configured": bool((settings.google_sheet_id or "").strip()),
+        "configured": bool(err is None),
+        "source": source,
+        "error": err,
+    }
 
 
 def _open_gspread_client(
