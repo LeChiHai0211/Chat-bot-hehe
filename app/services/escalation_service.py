@@ -214,11 +214,25 @@ def parse_escalation_marker(text: str) -> tuple[str, EscalationReason | None]:
 
 
 def ensure_escalation_notice(answer: str, reason: EscalationReason) -> str:
-    """Guarantee that an escalated reply informs the customer of the staff handoff."""
+    """Guarantee that an escalated reply informs the customer of the staff handoff without duplicating notices."""
     if reason == REASON_HUMAN_REQUEST and not answer.strip():
         return DIRECT_HUMAN_HANDOFF_REPLY
     lowered = answer.lower()
-    if "chuyển cho nhân viên" not in lowered and "chuyển sang nhân viên" not in lowered:
+    already_notified = any(
+        phrase in lowered
+        for phrase in (
+            "chuyển cho nhân viên",
+            "chuyển sang nhân viên",
+            "chuyển thông tin cho nhân viên",
+            "chuyển thông tin để nhân viên",
+            "chuyển yêu cầu của anh/chị cho nhân viên",
+            "chuyển yêu cầu của quý khách",
+            "chuyển yêu cầu của bạn",
+            "chuyển sang bộ phận cskh",
+            "chuyển cho bộ phận cskh",
+        )
+    )
+    if not already_notified:
         if not answer.strip():
             if reason == REASON_COMPLAINT:
                 return (

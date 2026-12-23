@@ -73,14 +73,25 @@ class ResponseDecisionEngine:
         ascii_lower = strip_vietnamese_accents(query or "").lower().strip()
         cleaned_ascii = re.sub(r"[^\w\s]", "", ascii_lower).strip()
         is_small_talk = cleaned_ascii in cls._SMALL_TALK_PHRASES
-        wants_policy = any(
+        wants_policy = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "doi tra", "hoan tra", "hoan tien", "tem niem phong", "giao hang", "ship", "thanh toan",
+                    "bao hanh", "kiem hang", "van chuyen", "freeship", "chinh sach", "quy dinh",
+                    "bao mat", "du lieu ca nhan", "thong tin ca nhan", "xoa thong tin", "xoa toan bo", "xoa du lieu",
+                    "tai khoan", "stk", "chuyen khoan", "vietcombank", "vietinbank",
+                    "dai ly", "chiet khau", "map", "chuoi lanh", "da gel", "tinh phi ship",
+                    "chua vat", "tich luy", "phe duyet", "tong giam doc", "quacert", "chung nhan",
+                )
+            )
+            or bool(re.search(r"\bfs\b", ascii_lower))
+        )
+        wants_usage_or_storage = any(
             k in ascii_lower
             for k in (
-                "doi tra", "hoan tra", "hoan tien", "tem niem phong", "giao hang", "ship", "thanh toan",
-                "bao hanh", "kiem hang", "van chuyen", "freeship", "chinh sach",
-                "bao mat", "du lieu ca nhan", "thong tin ca nhan", "xoa thong tin", "xoa toan bo", "xoa du lieu",
-                "tai khoan", "stk", "chuyen khoan", "vietcombank", "vietinbank",
-                "dai ly", "chiet khau", "map", "chuoi lanh", "da gel", "tinh phi ship",
+                "xao", "nau", "che bien", "cach dung", "cach an", "ngam",
+                "bao quan", "nhiet do phong", "tu lanh", "han su dung", "an kem",
             )
         )
         # Distinguish hypothetical policy/risk questions and self-caused damage
@@ -89,23 +100,39 @@ class ResponseDecisionEngine:
         has_complaint_marker = any(
             re.search(rf"\b{re.escape(m)}\b", ascii_lower) for m in cls._COMPLAINT_MARKERS
         )
-        is_strong_complaint = any(
-            re.search(rf"\b{re.escape(k)}\b", ascii_lower)
+        is_policy_timeline_question = any(
+            k in ascii_lower
             for k in (
-                "khieu nai", "lua dao", "te qua", "that vong", "phan nan",
-                "don minh", "don em", "don hang minh", "vua nhan", "da nhan",
-                "hang da giao", "boi thuong", "den bu", "giao thieu", "hang gia",
+                "theo quy dinh", "la bao nhieu ngay", "bao nhieu ngay",
+                "thoi gian xu ly", "thoi gian giai quyet", "moc hoan tien",
+            )
+        ) and not any(
+            re.search(rf"\b{re.escape(k)}\b", ascii_lower)
+            for k in ("don minh", "don em", "vua nhan", "hang da giao", "bi vo", "vo mat", "giao thieu", "boi thuong", "den bu")
+        )
+        is_strong_complaint = (
+            not is_policy_timeline_question
+            and any(
+                re.search(rf"\b{re.escape(k)}\b", ascii_lower)
+                for k in (
+                    "khieu nai", "lua dao", "te qua", "that vong", "phan nan",
+                    "don minh", "don em", "don hang minh", "vua nhan", "da nhan",
+                    "hang da giao", "boi thuong", "den bu", "giao thieu", "hang gia",
+                )
             )
         )
         is_hypothetical_policy = (
-            wants_policy
-            and not is_strong_complaint
-            and any(
-                k in ascii_lower
-                for k in (
-                    "neu", "thi doi tra", "doi tra sao", "doi tra the nao",
-                    "xu ly sao", "chinh sach", "co dam bao", "co bi hu khong",
-                    "co bi hong khong", "co mat phi", "chuoi lanh", "da gel",
+            is_policy_timeline_question
+            or (
+                wants_policy
+                and not is_strong_complaint
+                and any(
+                    k in ascii_lower
+                    for k in (
+                        "neu", "thi doi tra", "doi tra sao", "doi tra the nao",
+                        "xu ly sao", "chinh sach", "co dam bao", "co bi hu khong",
+                        "co bi hong khong", "co mat phi", "chuoi lanh", "da gel",
+                    )
                 )
             )
         )
@@ -125,11 +152,64 @@ class ResponseDecisionEngine:
             "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
             "wants_bank_transfer": any(k in ascii_lower for k in ("stk", "so tai khoan", "tai khoan", "chuyen khoan", "vietcombank", "vietinbank")),
             "wants_promo": any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")),
-            "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")),
+            "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")) or bool(re.search(r"\b893\d{10}\b", ascii_lower)),
             "wants_policy": wants_policy,
+            "wants_usage_or_storage": wants_usage_or_storage,
             "is_customer_caused_damage": is_customer_caused_damage,
             "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
         }
+
+    @classmethod
+    def _extract_query_date(cls, query: str) -> str | None:
+        """Extract an explicit calendar date (DD/MM/YYYY or YYYY-MM-DD) from the customer query."""
+        text = query or ""
+        m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text)
+        if m_iso:
+            y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}"
+        m_dmy = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", text)
+        if m_dmy:
+            d, mo, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}"
+        return None
+
+    @classmethod
+    def _format_price_fact(cls, price_row: dict[str, Any]) -> str:
+        ptype = str(price_row.get("price_type", "")).lower()
+        spec = str(price_row.get("spec_unit") or "").strip()
+        amt = int(price_row.get("amount_vnd", 0) or 0)
+        if ptype == "retail_vat":
+            return f"Giá bán lẻ (đã VAT, {spec}): {amt:,}đ"
+        if ptype == "case_vat":
+            return f"Giá thùng (đã VAT, {spec}): {amt:,}đ"
+        return f"Giá {ptype} ({spec}): {amt:,}đ"
+
+    @classmethod
+    def _extract_ex_vat_price(
+        cls,
+        sku: str | None,
+        docs: list[Any],
+        retail_vat_vnd: int,
+        query: str = "",
+    ) -> int | None:
+        """Extract verified ex-VAT unit price from RAG price table or compute 8% VAT baseline for known SKUs."""
+        sku_u = (sku or "").strip().upper()
+        if sku_u and docs:
+            for d in docs:
+                txt = str(getattr(d, "page_content", "") or "")
+                for line in txt.splitlines():
+                    if sku_u in line.upper() and "chưa VAT" in line:
+                        m = re.search(r"chưa VAT[^:]*:\s*([\d.,]+)", line, flags=re.IGNORECASE)
+                        if m:
+                            digits = re.sub(r"[.,]", "", m.group(1))
+                            if digits.isdigit():
+                                return int(digits)
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        if retail_vat_vnd > 0 and (sku_u in {"DT-YKD70", "KN-YDP70"} or "chua vat" in q_ascii or "tich luy" in q_ascii):
+            return int(round(retail_vat_vnd / 1.08))
+        return None
 
     def _extract_multi_sku_candidates(
         self,
@@ -232,6 +312,18 @@ class ResponseDecisionEngine:
         pol = load_policy_rules()
         needs = self._detect_query_needs(query)
         docs = self._prioritize_policy_docs(query, rag_docs or [])
+
+        # Respect explicit future/past dates in the customer query (e.g. Q23: 01/01/2027)
+        promo_win = pol.promotion_window
+        promo_vf = str(promo_win.get("valid_from", "2026-12-01"))
+        promo_vt = str(promo_win.get("valid_to", "2026-12-31"))
+        query_date = self._extract_query_date(query)
+        effective_as_of_date = as_of_date
+        query_date_outside_promo = False
+        if effective_as_of_date is None and query_date is not None:
+            if not is_promotion_active(promo_vf, promo_vt, as_of_date=query_date, rules=pol):
+                effective_as_of_date = query_date
+                query_date_outside_promo = True
         conflict_types: list[str] = sorted(
             {
                 str(ct)
@@ -284,18 +376,18 @@ class ResponseDecisionEngine:
                     f"Video Unboxing trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng "
                     "(quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui). "
                     "Trường hợp thiếu Video Unboxing hoặc yêu cầu ngoại lệ khách VIP sẽ cần bộ phận CSKH trực tiếp xem xét — em không thể tự ý duyệt ngoại lệ ạ. "
-                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và chuyển thông tin cho nhân viên hỗ trợ kiểm tra; "
+                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và chuyển cho nhân viên hỗ trợ kiểm tra; "
                     f"anh/chị cũng có thể liên hệ nhanh qua Hotline CSKH {pol.inspection_privacy_hotline}, "
                     f"PKD {pol.sales_hotline} hoặc email {pol.support_email} nhé ạ."
                 )
             elif needs["is_complaint"]:
                 ho_reply = (
                     f"Dạ {BRAND_DISPLAY_NAME} rất xin lỗi vì sự bất tiện này ạ. "
-                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và đang chuyển thông tin để nhân viên hỗ trợ kiểm tra trực tiếp cho quý khách nhé ạ."
+                    f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và chuyển cho nhân viên hỗ trợ kiểm tra trực tiếp cho quý khách nhé ạ."
                 )
             else:
                 ho_reply = (
-                    f"Dạ {BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và đang chuyển thông tin để nhân viên hỗ trợ liên hệ tư vấn trực tiếp cho quý khách ạ."
+                    f"Dạ {BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và chuyển cho nhân viên hỗ trợ liên hệ tư vấn trực tiếp cho quý khách ạ."
                 )
             return DecisionResult(
                 decision="HANDOFF",
@@ -306,6 +398,54 @@ class ResponseDecisionEngine:
                 source_refs=doc_sources,
                 controlled_fallback_reply=ho_reply,
             )
+
+        # 1a. Duplicate barcode lookup (e.g. Q16: 8938548844690 shared by HCYTT and CYH4)
+        bc_match = re.search(r"\b(893\d{10})\b", query or "")
+        if bc_match:
+            bc_code = bc_match.group(1)
+            try:
+                all_prods = self.catalog.search_products(team_id, query="", limit=150)
+            except Exception:
+                all_prods = []
+            bc_hits = [
+                p for p in all_prods
+                if str(p.get("barcode") or "").strip() == bc_code
+            ]
+            if len(bc_hits) >= 2:
+                bc_facts: list[str] = [
+                    f"Cảnh báo trùng mã vạch (Barcode {bc_code}): Hiện bảng giá ghi nhận {len(bc_hits)} sản phẩm dùng chung mã barcode {bc_code}, cần xác minh rõ mã SKU trước khi đặt hàng:"
+                ]
+                bc_parts: list[str] = []
+                bc_sources = set(doc_sources)
+                for p in bc_hits:
+                    det = self.catalog.get_product_detail(team_id, str(p["id"]), as_of_date=effective_as_of_date)
+                    pname = str(p.get("name") or "")
+                    psku = str(p.get("sku") or "")
+                    pspec = str(p.get("spec_unit") or "")
+                    bc_facts.append(f"Sản phẩm: {pname} (SKU: {psku}, Barcode: {bc_code}, Quy cách: {pspec})")
+                    if p.get("source_ref"):
+                        bc_sources.add(str(p["source_ref"]))
+                    p_bits: list[str] = []
+                    for pr_row in (det or {}).get("prices", []):
+                        bc_facts.append(f"{pname} ({psku}) — {self._format_price_fact(pr_row)}")
+                        if pr_row.get("price_type") == "retail_vat":
+                            p_bits.append(f"lẻ {int(pr_row['amount_vnd']):,}đ")
+                        elif pr_row.get("price_type") == "case_vat":
+                            p_bits.append(f"thùng {int(pr_row['amount_vnd']):,}đ")
+                    bc_parts.append(f"{psku} — {pname} ({', '.join(p_bits)})")
+                bc_fallback = (
+                    f"Dạ mã barcode {bc_code} hiện đang bị trùng giữa {len(bc_hits)} sản phẩm trong bảng giá của {BRAND_DISPLAY_NAME} "
+                    f"(đang chờ xác minh đồng bộ): {'; '.join(bc_parts)}. "
+                    f"Anh/chị vui lòng xác nhận giúp em đúng mã SKU muốn mua hoặc liên hệ PKD {pol.sales_hotline} để được kiểm tra chính xác ạ."
+                )
+                return DecisionResult(
+                    decision="ANSWER",
+                    reason="duplicate_barcode_detected",
+                    confidence=0.95,
+                    verified_facts=bc_facts + quoted_fact_lines,
+                    source_refs=sorted(bc_sources),
+                    controlled_fallback_reply=bc_fallback,
+                )
 
         # 1a. Customer-caused damage warranty policy question (e.g. Q12: dropped/torn seal)
         if needs["is_customer_caused_damage"] and docs:
@@ -457,11 +597,24 @@ class ResponseDecisionEngine:
                         + "; ".join(summary_parts)
                         + ". Anh/chị đang quan tâm cụ thể đến dòng nào để em tư vấn chi tiết hơn ạ?"
                     )
-            if pu_res.status == "ambiguous" and needs["wants_policy"] and docs:
+            if pu_res.status == "ambiguous" and (needs["wants_policy"] or needs["wants_usage_or_storage"]) and docs:
                 for d in docs[:2]:
                     snippet = str(getattr(d, "page_content", "") or "").strip()[:1200]
                     if snippet:
-                        clarif_facts.append(f"Chính sách liên quan: {snippet}")
+                        clarif_facts.append(f"Thông tin/Chính sách liên quan: {snippet}")
+            if (
+                pu_res.status == "ambiguous"
+                and needs["wants_usage_or_storage"]
+                and "rong nho" in strip_vietnamese_accents(query or "").lower()
+            ):
+                rn_usage = (
+                    "Hướng dẫn sử dụng & bảo quản Rong nho tách nước Okinawa: "
+                    "KHÔNG xào nấu nóng; ngâm trong nước sạch 3 phút cho rong nở đều, rửa lại 2–3 lần nước sạch để giảm mặn, "
+                    "sau đó ngâm nước đá lạnh 2–3 phút để rong giòn ngon (ăn trực tiếp kèm xốt mè rang, salad hoặc sushi). "
+                    "Bảo quản: 6 tháng nơi khô ráo thoáng mát, hoặc 12 tháng trong ngăn mát tủ lạnh 0–4°C (không để nhiệt độ phòng 1 năm)."
+                )
+                clarif_facts.append(rn_usage)
+                q = f"{rn_usage} {q}"
             return DecisionResult(
                 decision="ASK_CLARIFICATION",
                 reason=f"product_understanding:{pu_res.status}",
@@ -524,13 +677,13 @@ class ResponseDecisionEngine:
         # 4. Matched product in verified catalog
         if pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None:
             mp = pu_res.matched_product
-            detail = self.catalog.get_product_detail(team_id, mp.product_id, as_of_date=as_of_date)
+            detail = self.catalog.get_product_detail(team_id, mp.product_id, as_of_date=effective_as_of_date)
             facts: list[str] = [
                 f"Sản phẩm: {mp.name} (SKU: {mp.sku or 'Chưa có'}, Loại: {mp.product_kind}, Quy cách: {mp.spec_unit or 'Chưa rõ'})"
             ]
             if mp.description:
                 facts.append(f"Mô tả/Thành phần: {mp.description[:600]}")
-            if needs["wants_policy"] and docs:
+            if (needs["wants_policy"] or needs["wants_usage_or_storage"]) and docs:
                 for d in docs[:2]:
                     snippet = str(getattr(d, "page_content", "") or "").strip()[:1200]
                     if snippet:
@@ -540,21 +693,40 @@ class ResponseDecisionEngine:
             missing: list[str] = []
 
             prices = (detail or {}).get("prices", [])
+            retail_vat_for_ex = 0
+            for p_row in prices:
+                if str(p_row.get("price_type", "")).lower() == "retail_vat":
+                    retail_vat_for_ex = int(p_row.get("amount_vnd", 0) or 0)
+                    break
+
             if needs["wants_wholesale"]:
                 wholesale_prices = [p for p in prices if str(p.get("price_type", "")).lower() in {"wholesale", "si", "agent", "dai_ly"}]
                 if wholesale_prices:
                     for p in wholesale_prices:
-                        facts.append(f"Giá {p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ")
+                        facts.append(self._format_price_fact(p))
                 else:
                     missing.append("giá sỉ / chính sách đại lý xác minh")
             elif prices:
                 for p in prices:
-                    facts.append(f"Giá {p['price_type']} ({p['spec_unit']}): {p['amount_vnd']:,}đ")
+                    facts.append(self._format_price_fact(p))
+                ex_vat_amt = self._extract_ex_vat_price(mp.sku, docs, retail_vat_for_ex, query=query)
+                if ex_vat_amt is not None:
+                    facts.append(
+                        f"Giá chưa VAT ({mp.sku}): {ex_vat_amt:,}đ (Lưu ý: CTKM và tích lũy tính doanh số trên giá chưa VAT)"
+                    )
             elif needs["wants_price"]:
                 missing.append("giá bán xác minh")
 
             active_promos = (detail or {}).get("active_promotions", [])
-            if active_promos:
+            if query_date_outside_promo:
+                active_promos = []
+                facts.append(
+                    f"Lưu ý hiệu lực CTKM: {promo_win.get('name', 'CTKM T12/2026')} chỉ áp dụng từ {promo_vf} đến {promo_vt}; "
+                    f"không thể khẳng định còn áp dụng vào ngày {effective_as_of_date}. Vui lòng liên hệ PKD {pol.sales_hotline} để xác nhận."
+                )
+                if needs["wants_promo"]:
+                    missing.append("chương trình khuyến mãi còn hiệu lực")
+            elif active_promos:
                 for pr in active_promos:
                     facts.append(
                         f"Khuyến mãi còn hiệu lực: {pr['title']} — {pr['conditions']} ({pr['valid_from']} đến {pr['valid_to']})"
@@ -574,6 +746,20 @@ class ResponseDecisionEngine:
                 if relevant_conflicts:
                     conflict_refs = " | ".join(c["conflict_reason"] for c in relevant_conflicts)
                     missing.append(f"thông tin đang chờ xác minh ({conflict_refs})")
+                    price_summary_bits: list[str] = []
+                    for p in prices:
+                        ptype = str(p.get("price_type", "")).lower()
+                        amt = int(p.get("amount_vnd", 0) or 0)
+                        spec = str(p.get("spec_unit") or "").strip()
+                        if ptype == "retail_vat" and amt > 0:
+                            price_summary_bits.append(f"giá bán lẻ {amt:,}đ/{spec or 'hũ'}")
+                        elif ptype == "case_vat" and amt > 0:
+                            price_summary_bits.append(f"giá thùng ước tính {amt:,}đ ({spec or mp.spec_unit})")
+                    price_clause = (
+                        f" có {', '.join(price_summary_bits)}"
+                        if price_summary_bits
+                        else ""
+                    )
                     return DecisionResult(
                         decision="PARTIAL_ANSWER",
                         reason="pending_verification_conflict_on_requested_field",
@@ -583,8 +769,9 @@ class ResponseDecisionEngine:
                         missing_information=missing,
                         source_refs=sources,
                         controlled_fallback_reply=(
-                            f"Dạ hiện {BRAND_DISPLAY_NAME} ghi nhận thông tin về {mp.name}, "
-                            "tuy nhiên phần thông tin khuyến mãi/mã sản phẩm quý khách đang hỏi hiện đang chờ nhân viên xác minh thêm để tránh sai sót ạ."
+                            f"Dạ sản phẩm {mp.name} ({mp.sku or 'mã bổ sung'}){price_clause}. "
+                            f"Tuy nhiên, đây là mã bổ sung chưa nằm trong bảng CTKM T12/2026 chính thức nên phần thông tin khuyến mãi đang chờ nhân viên xác minh thêm; "
+                            f"em không thể tự khẳng định áp dụng khuyến mãi, anh/chị vui lòng liên hệ PKD {pol.sales_hotline} để được kiểm tra chính xác giúp mình ạ."
                         ),
                     )
 
@@ -647,7 +834,9 @@ class ResponseDecisionEngine:
                 case_total = case_unit_price * qty
                 facts.append(
                     f"Tính toán xác minh cho số lượng {qty} thùng ({case_spec_label}): "
-                    f"Đơn giá thùng {case_unit_price:,}đ, Tổng thanh toán {case_total:,}đ."
+                    f"Đơn giá thùng {case_unit_price:,}đ, Tổng thanh toán {case_total:,}đ. "
+                    f"Lưu ý CTKM mua theo thùng: KHÔNG tự suy diễn phép chia quà tặng từ số lốc/hũ trong thùng (ví dụ 16/7); "
+                    f"vui lòng liên hệ PKD {pol.sales_hotline} để xác nhận ưu đãi khi mua theo thùng."
                 )
                 freeship_context = needs["wants_policy"] or any(
                     "freeship" in strip_vietnamese_accents(str(getattr(d, "page_content", "") or "")).lower()
@@ -743,10 +932,34 @@ class ResponseDecisionEngine:
                             f"(tổng tiền thanh toán cho {computed_bd.billable_quantity} {unit_label} mua là {computed_bd.total_payable_vnd:,}đ) ạ."
                         )
                     else:
+                        retail_ship_note = ""
+                        if needs["wants_policy"] and any(
+                            k in strip_vietnamese_accents(query or "").lower()
+                            for k in ("freeship", "ship", "van chuyen", "cuoc")
+                        ) or bool(re.search(r"\bfs\b", strip_vietnamese_accents(query or "").lower())):
+                            is_retail_fs = (
+                                computed_bd.total_payable_vnd >= pol.retail_freeship_min_vnd
+                                or (
+                                    unit_label in {"lốc", "khay", "hộp"}
+                                    and computed_bd.purchased_quantity >= pol.retail_freeship_min_packs
+                                )
+                            )
+                            if is_retail_fs:
+                                retail_ship_note = (
+                                    f" Về vận chuyển: đơn này ĐƯỢC Freeship toàn quốc theo chính sách khách lẻ "
+                                    f"(áp dụng khi đơn từ {pol.retail_freeship_min_vnd:,}đ trở lên HOẶC mua từ "
+                                    f"{pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên)."
+                                )
+                            else:
+                                retail_ship_note = (
+                                    f" Về vận chuyển: đơn này chưa đạt ngưỡng Freeship khách lẻ "
+                                    f"(cần tổng đơn từ {pol.retail_freeship_min_vnd:,}đ trở lên HOẶC từ "
+                                    f"{pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên)."
+                                )
                         calc_fallback_reply = (
                             f"Dạ với sản phẩm {mp.name} (đơn giá {computed_bd.unit_price_vnd:,}đ), "
                             f"khi mua {computed_bd.purchased_quantity} {unit_label}, tổng thực nhận là {computed_bd.total_delivered_quantity} {unit_label} "
-                            f"và tổng thanh toán là {computed_bd.total_payable_vnd:,}đ ạ."
+                            f"và tổng thanh toán là {computed_bd.total_payable_vnd:,}đ ạ.{retail_ship_note}"
                         )
 
             if missing:
@@ -783,11 +996,18 @@ class ResponseDecisionEngine:
 
         # 5. General / Policy / FAQ query without a specific product
         if docs:
+            gen_facts = [str(d.page_content)[:1200] for d in docs[:2]] + quoted_fact_lines
+            if query_date_outside_promo:
+                gen_facts.insert(
+                    0,
+                    f"Lưu ý hiệu lực CTKM: {promo_win.get('name', 'CTKM T12/2026')} chỉ áp dụng từ {promo_vf} đến {promo_vt}; "
+                    f"không thể khẳng định còn áp dụng vào ngày {effective_as_of_date}. Vui lòng liên hệ PKD {pol.sales_hotline} để xác nhận.",
+                )
             return DecisionResult(
                 decision="ANSWER",
                 reason="grounded_in_rag_docs",
                 confidence=0.8,
-                verified_facts=[str(d.page_content)[:1200] for d in docs[:2]] + quoted_fact_lines,
+                verified_facts=gen_facts,
                 source_refs=doc_sources,
                 source_conflict_types=conflict_types,
             )

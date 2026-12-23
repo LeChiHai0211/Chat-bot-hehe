@@ -60,6 +60,14 @@ sku_aliases:
   "dt-ydt70": "DT-YDT70"
   "dtydt70": "DT-YDT70"
   "tm4v": "TM4V"
+  "hcytt": "HCYTT"
+  "cyh4": "CYH4"
+  "kn ydp70": "KN-YDP70"
+  "kn-ydp70": "KN-YDP70"
+  "knydp70": "KN-YDP70"
+  "dt stk70": "DT-STK70"
+  "dt-stk70": "DT-STK70"
+  "dtstk70": "DT-STK70"
 
 teencode_map:
   "uong dc k": "uống được không"

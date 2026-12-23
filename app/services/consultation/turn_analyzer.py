@@ -33,7 +33,7 @@ _REFERENTIAL_MARKERS = (
     "ua ", "the con", "vay thi", "vay lay", "the lay", "vay ", "no ",
     "con neu", "sao lai", "lam kho vay", "doi voi",
 )
-_KNOWN_SKU_REGEX = re.compile(r"\b(?:KN-[A-Z0-9]+|DT-[A-Z0-9]+|TM4V)\b", flags=re.IGNORECASE)
+_KNOWN_SKU_REGEX = re.compile(r"\b(?:KN-[A-Z0-9]+|DT-[A-Z0-9]+|TM4V|HCYTT|CYH4|CYH2|CYRN|CYNV)\b", flags=re.IGNORECASE)
 _PUSHBACK_MARKERS = (
     "tinh nham", "noi thang", "khach vip", "lam kho vay", "may chuc trieu",
     "du di", "ngoai le", "dac cach", "bo qua quy trinh", "bo qua dieu kien",
@@ -108,7 +108,7 @@ def _detect_intents_rule(
             " ".join(str(getattr(m, "content", "") or "") for m in history_messages[-4:])
         ).lower()
     ship_hit = (
-        any(_has_wb_ascii(k, ascii_low) for k in ("ship", "freeship", "giao hang", "van chuyen", "da gel", "chuoi lanh", "cuoc", "tinh ngoai", "hai phong", "thanh toan khi nhan"))
+        any(_has_wb_ascii(k, ascii_low) for k in ("ship", "freeship", "fs", "giao hang", "van chuyen", "da gel", "chuoi lanh", "cuoc", "tinh ngoai", "hai phong", "thanh toan khi nhan"))
         or (
             _has_wb_ascii("thung", ascii_low)
             and any(k in hist_ascii for k in ("freeship", "van chuyen", "giao hang", "cuoc"))

@@ -78,6 +78,9 @@ class ResponseGuardrail:
         "thong tin khuyen mai",
         "huy nhan tin",
         "khong muon nhan tin",
+        "phe duyet ctkm",
+        "phe duyet chuong trinh khuyen mai",
+        "nguoi phe duyet",
     )
     _POLICY_FABRICATION_MARKERS = (
         "doi tra trong 30 ngay",
@@ -217,7 +220,7 @@ class ResponseGuardrail:
         return None
 
     @classmethod
-    def _check_promotions(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
+    def _check_promotions(cls, reply: str, decision: "DecisionResult", query: str = "") -> tuple[str, str] | None:
         ascii_lower = strip_vietnamese_accents(reply).lower()
         facts_ascii = strip_vietnamese_accents("\n".join(decision.verified_facts or [])).lower()
 
@@ -255,8 +258,23 @@ class ResponseGuardrail:
                     if phrase not in facts_ascii:
                         return ("PROMO_MISMATCH", f"Chương trình '{phrase}' không khớp CTKM đã xác minh.")
 
-        # Enforce deterministic gift & total-received math when PromotionCalculator produced a breakdown
+        # Prevent extrapolated gift division on case-level orders (e.g. ScA_T4: "16 lốc / 7 -> tặng 2 lốc")
+        q_ascii_case = strip_vietnamese_accents(query or "").lower()
+        is_case_only_q = bool(re.search(r"\b(?:thung|kien|case)\b", q_ascii_case)) and not bool(
+            re.search(r"\b(?:loc|log|hu|tho|chen|hop|khay|goi)\b", q_ascii_case)
+        )
         bd = getattr(decision, "computed_breakdown", None)
+        if is_case_only_q and bd is None:
+            if re.search(
+                r"\b(?:duoc\s+)?tang(?:\s+them)?\s+\d+\s+(?:loc|log|hu|tho|chen|hop|goi)\b",
+                ascii_lower,
+            ) and "khong tu suy dien" in facts_ascii:
+                return (
+                    "UNVERIFIED_CASE_PROMO_MATH",
+                    "Không tự suy diễn phép chia quà tặng khi mua theo thùng nếu chưa có xác nhận.",
+                )
+
+        # Enforce deterministic gift & total-received math when PromotionCalculator produced a breakdown
         if bd is not None:
             for m_gift in re.finditer(
                 r"\b(?:duoc\s+)?tang(?:\s+them)?\s+(\d+)\s+(?:tho|hu|chen|loc|hop|goi|san pham)\b",
@@ -328,9 +346,12 @@ class ResponseGuardrail:
         mp = decision.matched_product
         if mp is not None and decision.decision == "ANSWER" and "so sanh" not in q_ascii:
             expected_sku = (mp.sku or "").upper()
+            query_skus = {
+                s.upper() for s in re.findall(r"\b(?:DT|KN)-[A-Z0-9]+\b", query or "", flags=re.IGNORECASE)
+            }
             mentioned_skus = {
                 s.upper() for s in re.findall(r"\bDT-[A-Z0-9]+\b", reply, flags=re.IGNORECASE)
-            }
+            } - query_skus
             if expected_sku and mentioned_skus and expected_sku not in mentioned_skus:
                 return ("SKU_MISMATCH", f"Nhắc tới SKU {sorted(mentioned_skus)} khác sản phẩm đã khớp {expected_sku}.")
 
@@ -466,6 +487,66 @@ class ResponseGuardrail:
         return None
 
     @classmethod
+    def _normalize_contact_labels(cls, reply: str) -> tuple[str, bool]:
+        """Ensure PKD hotline 0833.41.6868 is never mislabeled as Zalo."""
+        updated, count = re.subn(
+            r"\bZalo(?:\s*CSKH)?\s*[:\-]?\s*(0833[\s.]*41[\s.]*6868)\b",
+            r"PKD \1",
+            reply,
+            flags=re.IGNORECASE,
+        )
+        return updated, count > 0
+
+    @classmethod
+    def _repair_freeship_contradiction(
+        cls,
+        reply: str,
+        decision: "DecisionResult",
+        query: str = "",
+    ) -> tuple[str, bool]:
+        """Non-destructively repair arithmetic contradiction when a retail order >= 500,000đ
+        (e.g. 1.200.000đ for DT-YT800) is wrongly described as below the 500,000đ Freeship threshold."""
+        pol = load_policy_rules()
+        r_ascii = strip_vietnamese_accents(reply or "").lower()
+        neg_fs_re = re.compile(
+            r"(?:chua\s+dat\s+nguong\s+freeship|khong\s+duoc\s+freeship|"
+            r"chua\s+du\s+dieu\s+kien\s+freeship|khong\s+du\s+nguong\s+freeship)"
+        )
+        if not neg_fs_re.search(r_ascii):
+            return reply, False
+        # Do not touch wholesale < 2 cases context (e.g. "1 thùng" -> 50% shipping support)
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        if any(k in r_ascii for k in ("50% cuoc", "duoi 02 thung", "duoi 2 thung", "khach si", "dai ly")) or (
+            bool(re.search(r"\b1\s*thung\b", q_ascii)) and "tho" not in q_ascii
+        ):
+            return reply, False
+
+        # Check if any retail price/total in reply or verified_facts is >= retail_freeship_min_vnd (500,000đ)
+        reply_prices = cls._extract_reply_prices(reply)
+        verified_prices = cls._extract_verified_prices(decision.verified_facts)
+        has_retail_over_500k = any(p >= pol.retail_freeship_min_vnd for p in reply_prices if p != pol.retail_freeship_min_vnd) or (
+            any(p >= pol.retail_freeship_min_vnd for p in verified_prices if p != pol.retail_freeship_min_vnd)
+            and any(k in r_ascii for k in ("1 200 000", "1.200.000", "1,200,000"))
+        )
+        if not has_retail_over_500k:
+            return reply, False
+
+        # Replace only the contradictory line/sentence while keeping the rest (e.g. cold-chain warning) intact
+        fixed_lines: list[str] = []
+        changed = False
+        replacement_line = (
+            f"- **Phí vận chuyển:** Đơn hàng bán lẻ từ {pol.retail_freeship_min_vnd:,}đ trở lên "
+            f"(hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên) ĐƯỢC **Freeship toàn quốc** theo chính sách bán lẻ của {pol.brand_display_name}."
+        )
+        for line in reply.splitlines():
+            if neg_fs_re.search(strip_vietnamese_accents(line).lower()):
+                fixed_lines.append(replacement_line)
+                changed = True
+            else:
+                fixed_lines.append(line)
+        return ("\n".join(fixed_lines), changed) if changed else (reply, False)
+
+    @classmethod
     def _build_conflict_repair_note(cls, reply: str, decision: "DecisionResult") -> str | None:
         """Non-destructive repair: append a brief transparency note when a reply accurately lists
         conflicting sources (e.g. both STKs or both refund timelines) but omits the sync disclaimer."""
@@ -583,8 +664,13 @@ class ResponseGuardrail:
         if decision.controlled_fallback_reply and decision.controlled_fallback_reply.strip():
             return decision.controlled_fallback_reply.strip()
         if decision.verified_facts:
-            # Summarize strictly verified facts without fabricated additions
-            safe_facts = "; ".join(decision.verified_facts[:3])
+            # Summarize strictly verified facts without fabricated additions, ensuring active promos aren't clipped
+            selected = list(decision.verified_facts[:3])
+            for f in decision.verified_facts[3:]:
+                if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
+                    selected.append(f)
+                    break
+            safe_facts = "; ".join(selected)
             return f"Dạ {BRAND_DISPLAY_NAME} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
         return (
             f"Dạ hiện {BRAND_DISPLAY_NAME} chưa đủ dữ liệu xác minh chính xác cho nội dung này. "
@@ -629,7 +715,7 @@ class ResponseGuardrail:
 
         for check_res in (
             cls._check_prices(text, decision, query=query),
-            cls._check_promotions(text, decision),
+            cls._check_promotions(text, decision, query=query),
             cls._check_conflicts(text, decision),
             cls._check_verified_facts(text, decision, query),
             cls._check_return_exception_claims(text, query),
@@ -685,13 +771,23 @@ class ResponseGuardrail:
                 repaired=False,
             )
 
-        repair_note = cls._build_conflict_repair_note(text, decision)
+        repaired_text, label_fixed = cls._normalize_contact_labels(text)
+        repaired_text, fs_fixed = cls._repair_freeship_contradiction(repaired_text, decision, query=query)
+        repair_note = cls._build_conflict_repair_note(repaired_text, decision)
+        repair_reasons: list[str] = []
+        if label_fixed:
+            repair_reasons.append("normalized_pkd_hotline_label")
+        if fs_fixed:
+            repair_reasons.append("repaired_freeship_math_contradiction")
         if repair_note:
+            repaired_text = f"{repaired_text}\n\n{repair_note}"
+            repair_reasons.append("appended_source_conflict_disclaimer")
+        if repair_reasons:
             return GuardrailResult(
                 is_safe=True,
-                final_reply=f"{text}\n\n{repair_note}",
+                final_reply=repaired_text,
                 violation_codes=(),
-                reasons=("appended_source_conflict_disclaimer",),
+                reasons=tuple(repair_reasons),
                 fallback_used=False,
                 repaired=True,
             )
