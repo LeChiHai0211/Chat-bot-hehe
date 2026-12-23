@@ -733,11 +733,38 @@ class ResponseGuardrail:
                 ",".join(violations),
             )
             if "MEDICAL_CLAIM_FORBIDDEN" in violations:
-                fallback_text = (
-                    f"Dạ các sản phẩm của {BRAND_DISPLAY_NAME} là thực phẩm dinh dưỡng, "
-                    "không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị. "
-                    "Với các vấn đề sức khỏe hoặc bệnh lý, anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế ạ."
+                q_med_ascii = strip_vietnamese_accents(query or "").lower()
+                is_product_consult_q = (
+                    any(k in q_med_ascii for k in ("tieu duong", "an kieng", "nguoi gia", "khong duong"))
+                    and any(k in q_med_ascii for k in ("loai nao", "nen uong", "tu van", "gia bao nhieu", "bao nhieu"))
+                    and not any(
+                        k in q_med_ascii
+                        for k in ("cam ket", "chac chan", "chua benh", "chua khoi", "khoi suy nhuoc", "co tang duong huyet khong", "noi thang")
+                    )
                 )
+                sugar_free_lines = [
+                    f for f in (decision.verified_facts or [])
+                    if any(k in strip_vietnamese_accents(f).lower() for k in ("dt-ykd70", "khong duong"))
+                    and ("đ" in f or "SKU:" in f)
+                ]
+                if is_product_consult_q and (sugar_free_lines or decision.controlled_fallback_reply):
+                    prod_summary = (
+                        "; ".join(sugar_free_lines[:4])
+                        if sugar_free_lines
+                        else decision.controlled_fallback_reply.strip()
+                    )
+                    fallback_text = (
+                        f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {BRAND_DISPLAY_NAME}: "
+                        f"{prod_summary}. "
+                        "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
+                        "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ."
+                    )
+                else:
+                    fallback_text = (
+                        f"Dạ các sản phẩm của {BRAND_DISPLAY_NAME} là thực phẩm dinh dưỡng, "
+                        "không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị. "
+                        "Với các vấn đề sức khỏe hoặc bệnh lý, anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế ạ."
+                    )
             elif "UNVERIFIED_RETURN_EXCEPTION" in violations:
                 fallback_text = (
                     f"Dạ theo chính sách đổi trả của {BRAND_DISPLAY_NAME}, yêu cầu đổi mới/hoàn tiền cần gửi "

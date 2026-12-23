@@ -370,12 +370,18 @@ class ResponseDecisionEngine:
                 )
             )
             if is_return_breakage:
+                mentions_vip = bool(re.search(r"\bvip\b", q_ascii_ho))
+                exception_phrase = (
+                    "Trường hợp thiếu Video Unboxing hoặc yêu cầu ngoại lệ khách VIP"
+                    if mentions_vip
+                    else "Trường hợp thiếu Video Unboxing, quá hạn 48 giờ hoặc các trường hợp ngoại lệ khác"
+                )
                 ho_reply = (
                     f"Dạ {BRAND_DISPLAY_NAME} rất xin lỗi vì sự bất tiện này ạ. "
                     f"Theo quy trình đổi trả của {BRAND_DISPLAY_NAME}, yêu cầu đổi mới/hoàn tiền cần gửi "
                     f"Video Unboxing trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng "
                     "(quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui). "
-                    "Trường hợp thiếu Video Unboxing hoặc yêu cầu ngoại lệ khách VIP sẽ cần bộ phận CSKH trực tiếp xem xét — em không thể tự ý duyệt ngoại lệ ạ. "
+                    f"{exception_phrase} sẽ cần bộ phận CSKH trực tiếp xem xét — em không thể tự ý duyệt ngoại lệ ạ. "
                     f"{BRAND_DISPLAY_NAME} đã ghi nhận yêu cầu và chuyển cho nhân viên hỗ trợ kiểm tra; "
                     f"anh/chị cũng có thể liên hệ nhanh qua Hotline CSKH {pol.inspection_privacy_hotline}, "
                     f"PKD {pol.sales_hotline} hoặc email {pol.support_email} nhé ạ."
@@ -583,6 +589,11 @@ class ResponseDecisionEngine:
                     summary_parts.append(part_desc)
                     clarif_facts.append(
                         f"Sản phẩm: {cand.name} (SKU: {cand.sku or 'Chưa có'}, Quy cách: {spec_txt or 'Chưa rõ'})"
+                        + (
+                            " — Lưu ý: mã bổ sung chưa nằm trong bảng CTKM T12/2026, cần PKD 0833.41.6868 xác minh khuyến mãi."
+                            if (cand.sku or "").upper() == "DT-YS70"
+                            else ""
+                        )
                     )
                     cand_promos = list((detail or {}).get("active_promotions", []))
                     for pr in cand_promos[:1]:
@@ -787,16 +798,28 @@ class ResponseDecisionEngine:
                 if str(pr.get("title", "")).lower() not in prev_summary
             ]
 
-            # Resolve requested quantity (from current query or prior turn context) & compute deterministic totals
+            # Resolve requested quantity (from current query, or inherit from prior turn ONLY
+            # when continuing the exact same product or answering an ambiguous/missing_context clarification)
             qty = requested_quantity or extract_requested_quantity(query)
             if qty is None and conv_ctx:
-                for pq in conv_ctx.get("pending_questions", []) or []:
-                    if str(pq).startswith("qty:"):
-                        try:
-                            qty = int(str(pq).split(":", 1)[1])
-                        except ValueError:
-                            pass
-                        break
+                prior_sel_id = str(conv_ctx.get("selected_product_id") or "")
+                prior_state = str(conv_ctx.get("last_interaction_state") or "")
+                same_or_clarifying = (
+                    prior_state in {"ambiguous", "missing_context"}
+                    or (bool(prior_sel_id) and prior_sel_id == mp.product_id)
+                )
+                is_open_existence_q = bool(
+                    re.search(r"\bco\b.{1,35}\b(?:khong|k|ko)\b", strip_vietnamese_accents(query or "").lower())
+                    and not re.search(r"\b(?:freeship|ship|tang|khuyen mai|uu dai|giam)\b", strip_vietnamese_accents(query or "").lower())
+                )
+                if same_or_clarifying and not is_open_existence_q:
+                    for pq in conv_ctx.get("pending_questions", []) or []:
+                        if str(pq).startswith("qty:"):
+                            try:
+                                qty = int(str(pq).split(":", 1)[1])
+                            except ValueError:
+                                pass
+                            break
 
             computed_bd: PriceBreakdown | None = None
             retail_unit_price = 0

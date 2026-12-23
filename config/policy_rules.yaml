@@ -69,6 +69,21 @@ sku_aliases:
   "dt-stk70": "DT-STK70"
   "dtstk70": "DT-STK70"
 
+recovery_audience:
+  keywords:
+    - "moi om day"
+    - "om day"
+    - "suy nhuoc"
+    - "boi bo"
+    - "moi benh day"
+    - "phuc hoi suc khoe"
+    - "tang cuong suc khoe"
+  recommended_skus:
+    - "KN-YDP70"
+    - "DT-YDP70"
+    - "DT-YDT70"
+    - "DT-YS70"
+
 teencode_map:
   "uong dc k": "uống được không"
   "an dc k": "ăn được không"

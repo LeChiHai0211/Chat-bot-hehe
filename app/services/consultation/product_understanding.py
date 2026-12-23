@@ -185,6 +185,14 @@ class ProductEntityExtractor:
             target_audience = "không đường / ăn kiêng"
         elif any(k in ascii_lower for k in ("qua bieu", "lam qua", "bieu tang", "hop qua")):
             target_audience = "quà biếu"
+        elif any(
+            k in ascii_lower
+            for k in (
+                "moi om day", "om day", "suy nhuoc", "boi bo",
+                "moi benh day", "phuc hoi suc khoe", "tang cuong suc khoe",
+            )
+        ):
+            target_audience = "bồi bổ / mới ốm dậy"
 
         upgrade_hint: str | None = None
         if any(k in ascii_lower for k in ("cao cap", "thuong hang", "tot hon", "xin hon")):
@@ -514,24 +522,36 @@ class AttributeMatcher:
 
         # Audience / dietary filtering
         if entities.target_audience and filtered:
-            aud_map = {
-                "trẻ em": ("tre em", "sua yen", "baby"),
-                "không đường / ăn kiêng": ("khong duong", "isomalt"),
-                "quà biếu": ("hop qua", "hop 2", "hop 4", "qua bieu"),
-            }
-            markers = aud_map.get(entities.target_audience, ())
-            aud_matches = [
-                c for c in filtered
-                if any(
-                    m in strip_vietnamese_accents(f"{c.name} {c.description} {c.spec_unit}").lower()
-                    for m in markers
-                )
-            ]
-            if aud_matches:
-                for c in aud_matches:
-                    c.score += 0.30
-                    c.matched_reasons.append(f"audience:{entities.target_audience}")
-                filtered = aud_matches
+            if entities.target_audience == "bồi bổ / mới ốm dậy":
+                recovery_skus = {"KN-YDP70", "DT-YDP70", "DT-YDT70", "DT-YS70"}
+                aud_matches = [
+                    c for c in filtered
+                    if (c.sku or "").upper() in recovery_skus
+                ]
+                if aud_matches:
+                    for c in aud_matches:
+                        c.score += 0.35
+                        c.matched_reasons.append(f"audience:{entities.target_audience}")
+                    filtered = aud_matches
+            else:
+                aud_map = {
+                    "trẻ em": ("tre em", "sua yen", "baby"),
+                    "không đường / ăn kiêng": ("khong duong", "isomalt"),
+                    "quà biếu": ("hop qua", "hop 2", "hop 4", "qua bieu"),
+                }
+                markers = aud_map.get(entities.target_audience, ())
+                aud_matches = [
+                    c for c in filtered
+                    if any(
+                        m in strip_vietnamese_accents(f"{c.name} {c.description} {c.spec_unit}").lower()
+                        for m in markers
+                    )
+                ]
+                if aud_matches:
+                    for c in aud_matches:
+                        c.score += 0.30
+                        c.matched_reasons.append(f"audience:{entities.target_audience}")
+                    filtered = aud_matches
 
         # Upgrade hint ("cao cấp hơn")
         if entities.upgrade_hint == "cao_cap" and filtered:
@@ -650,10 +670,17 @@ class ProductContextResolver:
                 "van chuyen", "ship", "thanh toan", "cod", "freeship", "bao hanh",
             )
         )
+        has_explicit_sku = bool(
+            re.search(
+                r"\b(?:kn-[a-z0-9]+|dt-[a-z0-9]+|tm4v|hcytt|cyh4|cyh2|cyrn|cynv|ttrn\d*|bj5v)\b",
+                msg_ascii,
+            )
+        )
         is_topic_switch = bool(
             entities.product_line
             or entities.target_audience
             or getattr(entities, "sku", None)
+            or has_explicit_sku
             or switched_flavor
             or asked_general_menu
             or is_policy_query
@@ -674,15 +701,22 @@ class ProductContextResolver:
         )
 
         if not entities.referential_markers and entities.upgrade_hint != "cao_cap":
-            if not unique_prior:
+            if not unique_prior or has_explicit_sku:
                 return [], False, None
             if entities.product_line or entities.volume_ml or entities.weight_g:
                 return [], False, None
             other_family_markers = (
-                "rong nho", "thach", "che yen", "nuoc yen", "khanest",
-                "okinawa", "kids", "yem", "saffron", "dong trung", "nhan sam",
+                "rong nho", "thach", "che yen", "nuoc yen", "khanest", "dtnest",
+                "okinawa", "kids", "baby joy", "yem", "saffron", "dong trung",
+                "nhan sam", "sua yen", "yen tuoi", "yen tho", "yen to",
+                "tre em", "tu vi", "canxi", "taurine",
             )
             if any(m in entities.normalized_ascii for m in other_family_markers):
+                return [], False, None
+            if re.search(r"\bco\b.{1,40}\b(?:khong|k|ko)\b", entities.normalized_ascii) and not re.search(
+                r"\b(?:freeship|ship|giao|khuyen mai|uu dai|tang|con hang|ton kho|bao hanh|doi tra)\b",
+                entities.normalized_ascii,
+            ):
                 return [], False, None
             def _prior_matches_pkg(p: ProductCandidate) -> bool:
                 if not entities.package_form:

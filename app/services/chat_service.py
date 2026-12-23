@@ -378,6 +378,26 @@ class ChatService:
         return not self.db.has_any_messages(team_id, clean_user_id, clean_conv_id)
 
     @classmethod
+    def _is_order_draft_cancel_request(cls, question: str) -> bool:
+        """Detect explicit customer requests to cancel an in-progress OrderDraft (0-token fast-path)."""
+        ascii_low = " ".join(strip_vietnamese_accents(question or "").lower().split())
+        if not ascii_low:
+            return False
+        cancel_markers = (
+            "huy don",
+            "dung len don",
+            "khong len don",
+            "khong dat nua",
+            "thoi khong dat",
+            "thoi khong mua",
+            "khong mua nua",
+            "bo don",
+            "huy bo don",
+            "chua can gap",
+        )
+        return any(m in ascii_low for m in cancel_markers)
+
+    @classmethod
     def is_pure_greeting(cls, question: str) -> bool:
         """Return True when the message is purely a greeting without a product query."""
         return cls._classify_small_talk(question.strip()) == "greeting"
@@ -1634,8 +1654,31 @@ class ChatService:
             return clean_question
 
         lower_q = clean_question.lower()
+        ascii_q = strip_vietnamese_accents(lower_q)
+        explicit_ref_markers = (
+            "loại đó", "loại này", "sản phẩm này", "sản phẩm đó",
+            "hũ đó", "hộp đó", "cái đó", "cái này", "nó",
+        )
+        has_explicit_ref = any(
+            re.search(rf"(?<!\w){re.escape(m)}(?!\w)", lower_q)
+            for m in explicit_ref_markers
+        )
+        has_self_contained_product = bool(
+            re.search(
+                r"\b(?:kn-[a-z0-9]+|dt-[a-z0-9]+|tm4v|hcytt|cyh4|cyh2|cyrn|cynv|"
+                r"rong nho|thach|che yen|hop qua|qua tet|sua yen|yen tuoi|yen tho|"
+                r"dtnest|khanest|okinawa|baby joy)\b",
+                ascii_q,
+            )
+        )
+        if has_self_contained_product and not has_explicit_ref:
+            return clean_question
+
         tokens = re.findall(r"[^\W_]+", lower_q, flags=re.UNICODE)
-        has_marker = any(marker in lower_q for marker in cls._FOLLOWUP_MARKERS)
+        has_marker = any(
+            re.search(rf"(?<!\w){re.escape(marker)}(?!\w)", lower_q)
+            for marker in cls._FOLLOWUP_MARKERS
+        )
         is_elliptical_question = len(tokens) <= 4 and (
             "?" in clean_question
             or any(tok in cls._ELLIPTICAL_INTERROGATIVES for tok in tokens)
@@ -2575,8 +2618,44 @@ class ChatService:
                 pre_retrieved_text = ""
                 normalized_initial_queries: set[str] = set()
             else:
-                # Check active order draft & resolve short contextual replies before overwriting product context
+                # Check active order draft & fast-path explicit order cancellation (0 LLM call, < 1s)
                 active_draft = self.order_draft_service.get_draft(team_id, clean_user_id, clean_conv_id)
+                if active_draft is not None and self._is_order_draft_cancel_request(clean_question):
+                    self.order_draft_service.close_draft(
+                        team_id, clean_user_id, clean_conv_id, status="cancelled"
+                    )
+                    cancel_reply = (
+                        "Dạ vâng, em đã hủy đơn hàng nháp này và không lên đơn cho anh/chị ạ. "
+                        "Khi nào anh/chị cần đặt lại hoặc cần tư vấn thêm sản phẩm khác, cứ nhắn em nhé!"
+                    )
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_cancel = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=cancel_reply,
+                    )
+                    _record_metric(
+                        provider="none",
+                        model_name="order_draft_cancel_fastpath",
+                        order_status="cancelled",
+                        calls_per_turn=0,
+                    )
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        answer=cancel_reply,
+                        sources=[],
+                        created_at=saved_cancel["created_at"],
+                    )
                 short_reply_res = (
                     OrderDraftService.resolve_short_reply(
                         clean_question,
@@ -2606,20 +2685,35 @@ class ChatService:
                         conv_ctx = self.context_manager.get_context(
                             team_id, clean_user_id, clean_conv_id
                         )
-                        if requested_qty is None and conv_ctx:
-                            for pq in conv_ctx.get("pending_questions", []) or []:
-                                if str(pq).startswith("qty:"):
-                                    try:
-                                        requested_qty = int(str(pq).split(":", 1)[1])
-                                    except ValueError:
-                                        pass
-                                    break
+                        explicit_turn_qty = requested_qty
                         if not short_reply_res.get("matched") and not is_slot_filling:
                             pu_res = self.product_understanding.understand(
                                 team_id=team_id,
                                 query=effective_query,
                                 conversation_context=conv_ctx,
                             )
+                            # Inherit prior turn qty ONLY when clarifying an ambiguous/missing_context turn
+                            # or continuing the exact same product (never bleed qty across a product switch).
+                            if requested_qty is None and conv_ctx:
+                                prior_sel_id = str(conv_ctx.get("selected_product_id") or "")
+                                prior_state = str(conv_ctx.get("last_interaction_state") or "")
+                                cur_matched_id = (
+                                    pu_res.matched_product.product_id
+                                    if (pu_res is not None and pu_res.matched_product is not None)
+                                    else ""
+                                )
+                                can_inherit_qty = (
+                                    prior_state in {"ambiguous", "missing_context"}
+                                    or (bool(prior_sel_id) and prior_sel_id == cur_matched_id)
+                                )
+                                if can_inherit_qty:
+                                    for pq in conv_ctx.get("pending_questions", []) or []:
+                                        if str(pq).startswith("qty:"):
+                                            try:
+                                                requested_qty = int(str(pq).split(":", 1)[1])
+                                            except ValueError:
+                                                pass
+                                            break
                             new_intent = ConversationContextManager.detect_intent(clean_question)
                             new_topic = (
                                 pu_res.matched_product.name
@@ -2652,7 +2746,13 @@ class ChatService:
                             pending_q_list: list[str] = []
                             if pu_res.clarification_question:
                                 pending_q_list.append(pu_res.clarification_question)
-                            if requested_qty is not None and requested_qty > 0:
+                            if explicit_turn_qty is not None and explicit_turn_qty > 0:
+                                pending_q_list.append(f"qty:{explicit_turn_qty}")
+                            elif (
+                                requested_qty is not None
+                                and requested_qty > 0
+                                and pu_res.status in {"ambiguous", "missing_context"}
+                            ):
                                 pending_q_list.append(f"qty:{requested_qty}")
                             self.context_manager.update_context(
                                 team_id,
@@ -2890,11 +2990,14 @@ class ChatService:
                     retrieval_query.lower(),
                 }
 
+            # When LLM_SINGLE_PASS_INFO_RAG is enabled, non-confirmation slot-filling turns already have
+            # deterministic OrderDraft + phone/address validation notes in grounded_prompt, so direct RAG
+            # avoids slow multi-hop tool_calling timeouts (e.g. 61.8s on invalid sample phone S3_T2).
             use_single_pass_info = (
                 self.settings.llm_single_pass_info_rag
                 and not is_phone_only
                 and not is_order_confirm
-                and not turn_analysis.requires_order_tool
+                and (not turn_analysis.requires_order_tool or bool(active_draft))
             )
 
             used_provider = self.settings.llm_provider
@@ -3368,9 +3471,17 @@ class ChatService:
             # Update lightweight Stage 2 SessionState (TTL 45m)
             try:
                 is_general_reset = (
-                    not turn_analysis.resolved_skus
-                    and any(
-                        it in {"privacy", "payment_legal_b2b"} for it in turn_analysis.intents
+                    (
+                        not turn_analysis.resolved_skus
+                        and any(
+                            it in {"privacy", "payment_legal_b2b"} for it in turn_analysis.intents
+                        )
+                    )
+                    or (
+                        decision_res is not None
+                        and decision_res.decision == "ASK_CLARIFICATION"
+                        and decision_res.matched_product is None
+                        and not turn_analysis.resolved_skus
                     )
                 )
                 quoted_fact: dict[str, Any] | None = None

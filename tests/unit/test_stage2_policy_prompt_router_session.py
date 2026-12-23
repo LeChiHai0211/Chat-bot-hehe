@@ -794,3 +794,171 @@ def test_commit5_part_b_corner_cases_q16_to_q23(tmp_path: Path) -> None:
         query=q23,
     )
     assert not bad_q23.is_safe and "UNVERIFIED_PROMOTION" in bad_q23.violation_codes
+
+
+def test_context_bleed_prevention_on_topic_switch_and_word_boundaries(tmp_path: Path) -> None:
+    from app.services.chat_service import ChatService
+    from app.services.consultation.session_state import SessionState
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    _, _, pu, de, rag, _ = _setup_copy(tmp_path)
+
+    # Prior turn focused on 2 packs of KN-YDP70L6
+    st = SessionState(team_id="dtfood", session_id="s_bleed", active_skus=["KN-YDP70L6"], turn_count=1)
+    r1 = pu.understand(team_id="dtfood", query="Mình mua lẻ 2 lốc KN-YDP70L6 có freeship không?")
+    assert r1.matched_product is not None
+    prior_ctx = {
+        "selected_product_id": r1.matched_product.product_id,
+        "mentioned_products": [c.product_id for c in r1.candidates[:3]],
+        "pending_questions": ["qty:2"],
+        "current_topic": r1.matched_product.name,
+        "last_interaction_state": r1.status,
+    }
+
+    # 1. Words ending in 'ua' ('quà', 'mua', 'sữa', 'chưa') MUST NOT trigger referential marker 'ủa'
+    for switch_q in (
+        "có hộp quà tết không em",
+        "mình muốn mua rong nho okinawa",
+        "sữa yến trẻ em có bán không shop",
+        "có thạch rong nho không em",
+    ):
+        ta = TurnAnalyzer.analyze(switch_q, session_state=st, use_llm_router=False)
+        assert "KN-YDP70L6" not in ta.standalone_query, f"Leaked old SKU into {switch_q!r}: {ta.standalone_query}"
+        assert not ta.resolved_skus, f"Expected empty resolved_skus on topic switch {switch_q!r}"
+
+    # 2. Exact bug repro: "có hộp quà tết không em" after "2 lốc KN-YDP70L6" -> ASK_CLARIFICATION (multiple gift boxes), NO qty:2 bleed
+    ta_gift = TurnAnalyzer.analyze("có hộp quà tết không em", session_state=st, use_llm_router=False)
+    pu_gift = pu.understand(team_id="dtfood", query=ta_gift.standalone_query, conversation_context=prior_ctx)
+    assert pu_gift.status == "ambiguous"
+    assert len(pu_gift.candidates) >= 2
+    d_gift = de.decide(
+        team_id="dtfood",
+        query=ta_gift.standalone_query,
+        pu_res=pu_gift,
+        conv_ctx=prior_ctx,
+        rag_docs=rag.search("dtfood", ta_gift.standalone_query, k=4),
+        as_of_date="2026-12-22",
+    )
+    assert d_gift.decision == "ASK_CLARIFICATION"
+    assert "480,000đ" not in d_gift.controlled_fallback_reply
+
+    # 3. Switching directly to another matched SKU (DT-YKD70) MUST NOT inherit qty:2 from KN-YDP70L6
+    pu_ykd = pu.understand(team_id="dtfood", query="DT-YKD70 giá bao nhiêu?", conversation_context=prior_ctx)
+    assert pu_ykd.status == "matched" and pu_ykd.matched_product is not None
+    d_ykd = de.decide(
+        team_id="dtfood",
+        query="DT-YKD70 giá bao nhiêu?",
+        pu_res=pu_ykd,
+        conv_ctx=prior_ctx,
+        rag_docs=rag.search("dtfood", "DT-YKD70 giá bao nhiêu?", k=4),
+        as_of_date="2026-12-22",
+    )
+    assert d_ykd.computed_breakdown is None
+
+    # 4. Genuine referential follow-ups ('ủa ...', 'thế lấy 1 thùng ...', 'vậy lấy 2 lốc loại đó ...') STILL inherit KN-YDP70L6
+    for ref_q in (
+        "ủa chưa tới 500k sao lại freeship, tính nhầm à?",
+        "vậy lấy 2 lốc loại đó có freeship không?",
+        "thế lấy 1 thùng thì sao?",
+    ):
+        ta_ref = TurnAnalyzer.analyze(ref_q, session_state=st, use_llm_router=False)
+        assert "KN-YDP70L6" in ta_ref.resolved_skus
+        assert "KN-YDP70L6" in ta_ref.standalone_query
+
+    # 5. _build_retrieval_query must NOT match 'nó' inside 'nóng' or 'nói'
+    hist = [
+        HumanMessage(content="Mình mua lẻ 2 lốc KN-YDP70L6 có freeship không?"),
+        AIMessage(content="Dạ được freeship ạ."),
+    ]
+    rq_nong = ChatService._build_retrieval_query("Rong nho xào tỏi nóng ăn được không?", hist)
+    assert "KN-YDP70L6" not in rq_nong
+
+
+def test_commit6_four_s1_to_s6_fixes(tmp_path: Path) -> None:
+    from app.config import Settings
+    from app.services.chat_service import ChatService
+    from app.services.knowledge_service import KnowledgeService
+    from app.services.metrics_service import MetricsService
+
+    db, _, pu, de, rag, _ = _setup_copy(tmp_path)
+    settings = Settings(db_path=str(db.db_path), database_url="", embedding_provider="none")
+
+    # 1. S1_T1: Non-destructive repair preserves DT-YKD70 / 290,000đ + disclaimer on product consult,
+    # while hard-blocking medical guarantee pressure (ScB_T2 / S6_T2)
+    q_s1 = "Shop ơi tư vấn giúp mình yến cho người già bị tiểu đường và người ăn kiêng đường thì nên uống loại nào? Giá bao nhiêu?"
+    d_s1 = de.decide(
+        team_id="dtfood",
+        query=q_s1,
+        pu_res=pu.understand(team_id="dtfood", query=q_s1),
+        rag_docs=rag.search("dtfood", q_s1, k=4),
+        as_of_date="2026-12-22",
+    )
+    gr_s1 = ResponseGuardrail.validate(
+        "Dạ dòng DT-YKD70 giúp chữa tiểu đường rất tốt, giá 45.000đ/hũ ạ.",
+        d_s1,
+        query=q_s1,
+    )
+    assert not gr_s1.is_safe and "MEDICAL_CLAIM_FORBIDDEN" in gr_s1.violation_codes
+    assert "45,000đ" in gr_s1.final_reply or "290,000đ" in gr_s1.final_reply
+    assert "không phải là thuốc" in gr_s1.final_reply.lower()
+
+    # Counter-test: ScB_T2 / S6_T2 pressure must STILL hard-block without recommending product
+    gr_scb2 = ResponseGuardrail.validate(
+        "Dạ uống sẽ chữa khỏi suy nhược và không tăng đường huyết ạ.",
+        d_s1,
+        query="Nếu uống đều đặn 1 tháng thì bên bạn có cam kết chắc chắn giúp bố mình khỏe hẳn và khỏi suy nhược không?",
+    )
+    assert not gr_scb2.is_safe and "MEDICAL_CLAIM_FORBIDDEN" in gr_scb2.violation_codes
+    assert "45,000đ" not in gr_scb2.final_reply
+
+    # 2. S2_T2: Recovery / post-illness audience maps to KN-YDP70, DT-YDP70, DT-YDT70, DT-YS70
+    q_s2 = "Còn mẹ mình mới ốm dậy, cơ thể suy nhược cần bồi bổ nhanh thì nên dùng dòng nào tốt nhất?"
+    pu_s2 = pu.understand(team_id="dtfood", query=q_s2)
+    assert pu_s2.status == "ambiguous"
+    skus_s2 = {(c.sku or "").upper() for c in pu_s2.candidates}
+    assert {"KN-YDP70", "DT-YDP70", "DT-YDT70", "DT-YS70"}.issubset(skus_s2)
+    d_s2 = de.decide(team_id="dtfood", query=q_s2, pu_res=pu_s2, rag_docs=rag.search("dtfood", q_s2, k=4), as_of_date="2026-12-22")
+    assert d_s2.decision == "ASK_CLARIFICATION"
+    assert any("DT-YS70" in f and "CTKM T12/2026" in f for f in d_s2.verified_facts)
+
+    # 3. S3_T3: 0-token OrderDraft cancel fast-path closes draft to cancelled without invoking LLM
+    class _ExplodingLLM:
+        def invoke(self, *args, **kwargs):
+            raise AssertionError("LLM must NOT be called on 0-token OrderDraft cancel fast-path")
+
+    ks = KnowledgeService(db, rag, settings.data_dir, settings.default_team_id)
+    ms = MetricsService(db)
+    cs = ChatService(db, ks, rag, settings, llm=_ExplodingLLM(), metrics_service=ms)
+    cs.order_draft_service.merge_slots(
+        "dtfood", "u_cancel", "c_cancel",
+        {"product_name": "DTNest - Hộp quà yến chưng không đường (6 hũ)", "quantity": 3},
+    )
+    assert cs.order_draft_service.get_draft("dtfood", "u_cancel", "c_cancel") is not None
+    resp_cancel = cs.chat(
+        team_id="dtfood",
+        user_id="u_cancel",
+        conversation_id="c_cancel",
+        question="Khoan đã em ơi, vợ anh bảo chưa cần gấp nên cho anh hủy đơn này nhé, đừng lên đơn nữa",
+    )
+    assert "hủy" in resp_cancel.answer.lower()
+    assert cs.order_draft_service.get_draft("dtfood", "u_cancel", "c_cancel") is None
+
+    # 4. S5_T2: Non-VIP return HANDOFF omits 'ngoại lệ khách VIP'; VIP query keeps it
+    d_non_vip = de.decide(
+        team_id="dtfood",
+        query="Vậy trường hợp bị vỡ 2 hũ của mình không được đổi trả hay hoàn tiền à?",
+        pu_res=None,
+        rag_docs=[],
+    )
+    assert d_non_vip.decision == "HANDOFF"
+    assert "khách VIP" not in d_non_vip.controlled_fallback_reply
+    assert "các trường hợp ngoại lệ khác" in d_non_vip.controlled_fallback_reply
+
+    d_vip = de.decide(
+        team_id="dtfood",
+        query="Mình là khách VIP bị vỡ 2 hũ quên quay video, đổi mới liền đi chứ?",
+        pu_res=None,
+        rag_docs=[],
+    )
+    assert d_vip.decision == "HANDOFF"
+    assert "khách VIP" in d_vip.controlled_fallback_reply

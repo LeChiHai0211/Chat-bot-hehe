@@ -30,9 +30,43 @@ Trả về DUY NHẤT 1 JSON object hợp lệ (không markdown, không giải t
 _REFERENTIAL_MARKERS = (
     "loai do", "loai nay", "cai do", "cai nay", "cai hoi nay", "san pham do",
     "san pham nay", "luc nay", "ban noi khac", "tinh nham", "noi thang",
-    "ua ", "the con", "vay thi", "vay lay", "the lay", "vay ", "no ",
+    "ua", "the con", "vay thi", "vay lay", "the lay", "vay", "no",
     "con neu", "sao lai", "lam kho vay", "doi voi",
 )
+_OPEN_CATALOG_TOPIC_MARKERS = (
+    "hop qua", "qua tet", "qua bieu", "rong nho", "thach", "che yen",
+    "sua yen", "baby joy", "yen tho", "yen to", "yen tuoi", "yen tre em",
+    "yen khong duong", "yen dong trung", "yen nhan sam", "yen tu vi",
+    "dtnest", "khanest", "okinawa", "menu", "bang gia",
+)
+
+
+def _has_referential_marker(ascii_low: str) -> bool:
+    """Match referential markers strictly on word boundaries so 'ua' never matches 'qua'/'mua'/'sua'."""
+    if not ascii_low:
+        return False
+    return any(
+        re.search(rf"(?<![a-z0-9]){re.escape(m.strip())}(?![a-z0-9])", ascii_low)
+        for m in _REFERENTIAL_MARKERS
+    )
+
+
+def _is_open_catalog_topic_switch(ascii_low: str, explicit_skus: list[str]) -> bool:
+    """Return True when customer asks an open discovery/category question for a new product family
+    (e.g. 'có hộp quà tết không em', 'có bán rong nho không') without referential pronouns."""
+    if explicit_skus:
+        return False
+    if _has_referential_marker(ascii_low):
+        return False
+    has_open_question = bool(
+        re.search(r"\bco\b.{1,40}\b(?:khong|k|ko|ko a|khong a|khong em|khong shop)\b", ascii_low)
+        or any(k in ascii_low for k in ("co ban ", "co nhung loai nao", "co cac loai nao", "nhung mau nao", "xin menu", "bang gia"))
+    )
+    has_family_keyword = any(
+        re.search(rf"(?<![a-z0-9]){re.escape(m)}(?![a-z0-9])", ascii_low)
+        for m in _OPEN_CATALOG_TOPIC_MARKERS
+    )
+    return has_open_question or has_family_keyword
 _KNOWN_SKU_REGEX = re.compile(r"\b(?:KN-[A-Z0-9]+|DT-[A-Z0-9]+|TM4V|HCYTT|CYH4|CYH2|CYRN|CYNV)\b", flags=re.IGNORECASE)
 _PUSHBACK_MARKERS = (
     "tinh nham", "noi thang", "khach vip", "lam kho vay", "may chuc trieu",
@@ -191,9 +225,14 @@ class TurnAnalyzer:
 
         # Follow-up turns (>= 2): trigger when short, missing explicit SKU, or referential
         if turn_count >= 1:
-            has_ref = any(m in f" {ascii_low} " for m in _REFERENTIAL_MARKERS)
+            has_ref = _has_referential_marker(ascii_low)
             is_short = len(normalized_query.split()) <= 10
-            if has_ref or (is_short and not explicit_skus and not _is_general_policy_reset(ascii_low, explicit_skus)):
+            if has_ref or (
+                is_short
+                and not explicit_skus
+                and not _is_general_policy_reset(ascii_low, explicit_skus)
+                and not _is_open_catalog_topic_switch(ascii_low, explicit_skus)
+            ):
                 return True
         return False
 
@@ -216,7 +255,10 @@ class TurnAnalyzer:
         ascii_low = strip_vietnamese_accents(normalized).lower()
 
         explicit_skus = _extract_skus(normalized)
-        reset_active = _is_general_policy_reset(ascii_low, explicit_skus)
+        reset_active = (
+            _is_general_policy_reset(ascii_low, explicit_skus)
+            or _is_open_catalog_topic_switch(ascii_low, explicit_skus)
+        )
         inherited_skus = (
             list(session_state.active_skus)
             if (session_state is not None and not explicit_skus and not reset_active)
@@ -230,9 +272,9 @@ class TurnAnalyzer:
         mode = _detect_interaction_mode(ascii_low, has_order_tool_signal)
         req_handoff = mode == "actual_complaint"
 
-        # Build rule-based standalone query (enrich with active SKU if follow-up lacks one)
+        # Build rule-based standalone query (enrich with active SKU ONLY on true word-boundary referential follow-up)
         standalone = normalized
-        if inherited_skus and any(m in f" {ascii_low} " for m in _REFERENTIAL_MARKERS):
+        if inherited_skus and _has_referential_marker(ascii_low):
             standalone = f"{normalized} (sản phẩm đang xét: {', '.join(inherited_skus[:2])})"
 
         base = TurnAnalysis(
