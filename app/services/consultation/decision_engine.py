@@ -660,8 +660,12 @@ class ResponseDecisionEngine:
                         ),
                     )
 
-            # Check if it's actually a policy/B2B/bank/privacy question answered by RAG (not a product query)
-            if (needs["wants_policy"] or needs["wants_wholesale"] or needs["wants_bank_transfer"]) and docs and not pu_res.entities.product_kind_hint:
+            # Check if it's actually a policy/B2B/bank/privacy or medical-audience (e.g. bà bầu) question answered by RAG
+            is_medical_audience_q = any(
+                k in strip_vietnamese_accents(query or "").lower()
+                for k in ("ba bau", "me bau", "mang thai", "thai ky", "cho con bu")
+            )
+            if (needs["wants_policy"] or needs["wants_wholesale"] or needs["wants_bank_transfer"] or is_medical_audience_q) and docs and not pu_res.entities.product_kind_hint:
                 return DecisionResult(
                     decision="ANSWER",
                     reason="policy_grounded_in_rag",

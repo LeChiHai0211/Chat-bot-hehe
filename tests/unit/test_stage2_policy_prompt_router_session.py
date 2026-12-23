@@ -962,3 +962,41 @@ def test_commit6_four_s1_to_s6_fixes(tmp_path: Path) -> None:
     )
     assert d_vip.decision == "HANDOFF"
     assert "khách VIP" in d_vip.controlled_fallback_reply
+
+
+def test_semantic_gift_box_recovery_weightloss_and_pregnancy_queries(tmp_path: Path) -> None:
+    _, _, pu, de, rag, _ = _setup_copy(tmp_path)
+
+    # 1. Gift/Tet queries MUST rank DTNest/KhaNest "Hộp quà" at the top (not only Chè Yến)
+    for q in (
+        "sản phẩm làm quà tết",
+        "có sản phẩm nào làm quà tết không",
+        "mua quà biếu sếp",
+        "quà tặng người thân dịp tết",
+    ):
+        res = pu.understand(team_id="dtfood", query=q)
+        assert res.status == "ambiguous"
+        top_names = [c.name.lower() for c in res.candidates[:5]]
+        assert any("hộp quà" in n for n in top_names), f"Missing Hộp quà in top5 for {q!r}: {top_names}"
+
+    # 2. Recovery / elderly queries return all suitable lines (not collapsed to 1 desc_only product)
+    for q in ("cho người già bồi bổ sức khỏe", "cho người mới ốm dậy phục hồi", "cho người lớn tuổi uống loại nào tốt"):
+        res = pu.understand(team_id="dtfood", query=q)
+        assert res.status == "ambiguous" and len(res.candidates) >= 3
+
+    # 3. Weight-loss / diet query maps to sugar-free audience
+    res_diet = pu.understand(team_id="dtfood", query="cho người giảm cân giữ dáng nên uống gì")
+    assert res_diet.entities.target_audience == "không đường / ăn kiêng"
+    assert any((c.sku or "").startswith("DT-YKD70") for c in res_diet.candidates)
+
+    # 4. Pregnancy query ("bà bầu uống yến được không") routes to medical_nutrition & RAG ANSWER (not PARTIAL_ANSWER)
+    ta_preg = TurnAnalyzer.analyze("bà bầu uống yến được không", use_llm_router=False)
+    assert "medical_nutrition" in ta_preg.intents
+    d_preg = de.decide(
+        team_id="dtfood",
+        query="bà bầu uống yến được không",
+        pu_res=pu.understand(team_id="dtfood", query="bà bầu uống yến được không"),
+        rag_docs=rag.search("dtfood", "bà bầu mang thai uống yến được không", k=4),
+        as_of_date="2026-12-22",
+    )
+    assert d_preg.decision == "ANSWER"

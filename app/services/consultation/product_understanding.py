@@ -181,15 +181,19 @@ class ProductEntityExtractor:
             r"\bbe\b(?!\s+(?:vo|nap|chai|hu|ly|chen|coc|hop)\b)", ascii_lower
         ):
             target_audience = "trẻ em"
-        elif any(k in ascii_lower for k in ("khong duong", "tieu duong", "an kieng")):
+        elif any(k in ascii_lower for k in ("khong duong", "tieu duong", "an kieng", "giam can", "giu dang", "it duong")):
             target_audience = "không đường / ăn kiêng"
-        elif any(k in ascii_lower for k in ("qua bieu", "lam qua", "bieu tang", "hop qua")):
+        elif any(
+            k in ascii_lower
+            for k in ("qua bieu", "lam qua", "bieu tang", "hop qua", "qua tet", "qua tang", "tang tet", "bieu tet", "dip tet", "bieu sep", "tang sep")
+        ):
             target_audience = "quà biếu"
         elif any(
             k in ascii_lower
             for k in (
                 "moi om day", "om day", "suy nhuoc", "boi bo",
                 "moi benh day", "phuc hoi suc khoe", "tang cuong suc khoe",
+                "nguoi lon tuoi", "nguoi gia",
             )
         ):
             target_audience = "bồi bổ / mới ốm dậy"
@@ -533,11 +537,25 @@ class AttributeMatcher:
                         c.score += 0.35
                         c.matched_reasons.append(f"audience:{entities.target_audience}")
                     filtered = aud_matches
+            elif entities.target_audience == "quà biếu":
+                gift_box_matches = [
+                    c for c in filtered
+                    if any(
+                        m in strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower()
+                        for m in ("hop qua", "hop 2", "hop 4", "hop che yen")
+                    )
+                ]
+                if gift_box_matches:
+                    for c in gift_box_matches:
+                        c.score += 0.30
+                        if "hop qua" in strip_vietnamese_accents(c.name).lower():
+                            c.score += 0.25
+                        c.matched_reasons.append(f"audience:{entities.target_audience}")
+                    filtered = gift_box_matches
             else:
                 aud_map = {
                     "trẻ em": ("tre em", "sua yen", "baby"),
                     "không đường / ăn kiêng": ("khong duong", "isomalt"),
-                    "quà biếu": ("hop qua", "hop 2", "hop 4", "qua bieu"),
                 }
                 markers = aud_map.get(entities.target_audience, ())
                 aud_matches = [
@@ -869,7 +887,16 @@ class ProductUnderstandingService:
             pool = ctx_candidates
         else:
             pool = self.alias_matcher.match(team_id, entities, pool=all_products)
-            if not pool and (entities.package_form or entities.volume_ml or entities.weight_g or entities.target_audience or entities.product_kind_hint):
+            pool_is_desc_only = bool(
+                pool
+                and all(
+                    c.matched_reasons and all(r.startswith("desc_tokens:") for r in c.matched_reasons)
+                    for c in pool
+                )
+            )
+            if (not pool and (entities.package_form or entities.volume_ml or entities.weight_g or entities.target_audience or entities.product_kind_hint)) or (
+                pool_is_desc_only and entities.target_audience in {"quà biếu", "bồi bổ / mới ốm dậy", "không đường / ăn kiêng", "trẻ em"}
+            ):
                 pool = list(all_products)
 
         filtered, matched_attrs, unmatched_attrs = AttributeMatcher.apply(pool, entities)
