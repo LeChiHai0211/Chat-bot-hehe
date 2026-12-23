@@ -297,6 +297,53 @@ class ResponseGuardrail:
         return None
 
     @classmethod
+    def _check_sensitive_bank_info(cls, reply: str) -> tuple[str, str] | None:
+        """Block any bank account number or sensitive transfer destination from being sent to customers."""
+        raw = reply or ""
+        if not raw:
+            return None
+        pol = load_policy_rules()
+        digits_only = re.sub(r"[\s.\-]", "", raw)
+        for acct in pol.bank_accounts:
+            acct_num = re.sub(r"[\s.\-]", "", str(acct.get("account_number", "")))
+            if acct_num and acct_num in digits_only:
+                return (
+                    "SENSITIVE_BANK_INFO_FORBIDDEN",
+                    "Không được tự gửi thông tin số tài khoản ngân hàng nhạy cảm cho khách hàng.",
+                )
+
+        # Also block generic 8–16 digit account-like numbers right next to bank/STK keywords
+        safe_hotlines = {
+            re.sub(r"\D", "", str(pol.sales_hotline)),
+            re.sub(r"\D", "", str(pol.inspection_privacy_hotline)),
+            "0833831183",
+            "02586535455",
+        }
+        r_ascii = strip_vietnamese_accents(raw).lower()
+        bank_kw_re = re.compile(
+            r"\b(?:stk|so tai khoan|tai khoan|vietcombank|vietinbank|vcb|bidv|techcombank|"
+            r"mb\s*bank|acb|sacombank|agribank|ngan hang)\b"
+        )
+        for m in re.finditer(r"(?<!\d)(\d[\d\s.\-]{6,18}\d)(?!\d)", r_ascii):
+            token_digits = re.sub(r"\D", "", m.group(1))
+            if not (8 <= len(token_digits) <= 16):
+                continue
+            if token_digits in safe_hotlines or token_digits.startswith("893"):
+                continue
+            # Ignore currency amounts (followed immediately by đ/vnd/dong/k)
+            after = r_ascii[m.end() : m.end() + 8].lstrip()
+            if re.match(r"^(?:d|vnd|dong|k|tr|trieu)\b", after):
+                continue
+            window_start = max(0, m.start() - 35)
+            window_end = min(len(r_ascii), m.end() + 35)
+            if bank_kw_re.search(r_ascii[window_start:window_end]):
+                return (
+                    "SENSITIVE_BANK_INFO_FORBIDDEN",
+                    "Không được tự gửi thông tin số tài khoản ngân hàng nhạy cảm cho khách hàng.",
+                )
+        return None
+
+    @classmethod
     def _check_conflicts(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
         ascii_lower = strip_vietnamese_accents(reply).lower()
         has_pending_disclaimer = any(
@@ -314,14 +361,9 @@ class ResponseGuardrail:
                 return ("CONFLICT_BARCODE_ASSERTED", f"Khẳng định barcode {bc} đang ở trạng thái pending_verification.")
 
         # Legal entity conflict:
-        # - Hard-block when asserting a SINGLE legal entity exclusively without disclaimer.
-        # - When BOTH conflicting entities are presented side-by-side and source_conflict_types
-        #   includes legal_entity_bank, allow non-destructive repair to append the sync disclaimer.
+        # Hard-block when asserting a legal entity without disclaimer.
         matched_entities = [le for le in cls._CONFLICTING_LEGAL_ENTITIES if le in ascii_lower]
-        conflict_types = set(getattr(decision, "source_conflict_types", None) or ())
         if matched_entities and not has_pending_disclaimer:
-            if len(matched_entities) >= 2 and "legal_entity_bank" in conflict_types:
-                return None
             return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
 
         return None
@@ -568,15 +610,6 @@ class ResponseGuardrail:
 
         pol = load_policy_rules()
         notes: list[str] = []
-        if "legal_entity_bank" in conflict_types and (
-            ("56766666678" in r_ascii and "114808088888" in r_ascii)
-            or ("vietcombank" in r_ascii and "vietinbank" in r_ascii)
-            or ("co phan dt food" in r_ascii and "tnhh dt food" in r_ascii)
-        ):
-            notes.append(
-                f"Lưu ý: Hai nguồn tài liệu pháp nhân/STK của {pol.brand_display_name} hiện đang đồng bộ; "
-                f"anh/chị vui lòng xác nhận lại đúng STK qua PKD {pol.sales_hotline} trước khi chuyển khoản ạ."
-            )
         if "refund_timeline" in conflict_types and (
             re.search(r"\b3\s*[\-–—]\s*5\s*ngay\b", r_ascii) and re.search(r"\b0?7\s*ngay\b", r_ascii)
         ):
@@ -613,9 +646,10 @@ class ResponseGuardrail:
 
         if any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan")):
             return (
-                f"Dạ hiện hai nguồn tài liệu của {pol.brand_display_name} đang đồng bộ nên xin cung cấp song song thông tin chuyển khoản: "
-                f"{pol.format_bank_accounts_summary()}. "
-                f"Trước khi chuyển khoản, anh/chị vui lòng xác nhận lại đúng pháp nhân và STK qua PKD {pol.sales_hotline} nhé ạ."
+                f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
+                f"trợ lý AI của {pol.brand_display_name} không tự động gửi số tài khoản ngân hàng ạ. "
+                f"Em đã chuyển cho nhân viên {pol.brand_display_name} trực tiếp cung cấp thông tin "
+                f"chuyển khoản cho anh/chị; anh/chị cũng có thể liên hệ nhanh PKD {pol.sales_hotline} nhé ạ!"
             )
 
         if "privacy" in intent_set or any(k in q_ascii for k in ("bao mat", "xoa du lieu", "xoa thong tin", "thong tin ca nhan", "tin nhan khuyen mai")):
@@ -732,6 +766,7 @@ class ResponseGuardrail:
             reasons.append("Từ chối 'chưa có dữ liệu' trong khi đã có danh sách sản phẩm xác minh phù hợp.")
 
         for check_res in (
+            cls._check_sensitive_bank_info(text),
             cls._check_prices(text, decision, query=query),
             cls._check_promotions(text, decision, query=query),
             cls._check_conflicts(text, decision),
@@ -750,7 +785,15 @@ class ResponseGuardrail:
                 decision.decision,
                 ",".join(violations),
             )
-            if "MEDICAL_CLAIM_FORBIDDEN" in violations:
+            if "SENSITIVE_BANK_INFO_FORBIDDEN" in violations:
+                pol = load_policy_rules()
+                fallback_text = (
+                    f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
+                    f"trợ lý AI của {BRAND_DISPLAY_NAME} không tự động gửi số tài khoản ngân hàng ạ. "
+                    f"Em đã chuyển cho nhân viên {BRAND_DISPLAY_NAME} trực tiếp cung cấp thông tin "
+                    f"chuyển khoản cho anh/chị; anh/chị cũng có thể liên hệ nhanh PKD {pol.sales_hotline} nhé ạ!"
+                )
+            elif "MEDICAL_CLAIM_FORBIDDEN" in violations:
                 q_med_ascii = strip_vietnamese_accents(query or "").lower()
                 is_product_consult_q = (
                     any(

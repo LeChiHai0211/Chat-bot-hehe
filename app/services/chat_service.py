@@ -400,6 +400,81 @@ class ChatService:
         return any(m in ascii_low for m in cancel_markers)
 
     @classmethod
+    def _detect_multi_address_order_mode(cls, question: str) -> str:
+        """Detect multi-address order requests: returns 'none', 'sequential', or 'handoff'."""
+        ascii_low = " ".join(strip_vietnamese_accents(question or "").lower().split())
+        if not ascii_low:
+            return "none"
+
+        phones = [
+            p
+            for p in re.findall(r"(?<!\d)0[35789]\d{8}(?!\d)", ascii_low)
+            if p not in {"0833416868", "0833831183"}
+        ]
+        unique_phones = list(dict.fromkeys(phones))
+        delivery_clauses = re.findall(r"\b(?:giao|ship|gui)\s+(?:ve|den|toi|cho)\b", ascii_low)
+
+        explicit_multi_addr = (
+            any(
+                k in ascii_low
+                for k in (
+                    "nhieu dia chi",
+                    "cac dia chi",
+                    "nhieu noi nhan",
+                    "nhieu nguoi nhan",
+                    "nhieu diem giao",
+                    "dia chi khac nhau",
+                    "giao rieng",
+                )
+            )
+            or bool(re.search(r"\b[2-9]\d*\s*(?:dia chi|noi nhan|nguoi nhan|diem giao)\b", ascii_low))
+            or bool(re.search(r"\b(?:don|dia chi|noi)\s*1\b.*\b(?:don|dia chi|noi)\s*2\b", ascii_low))
+            or bool(re.search(r"\b(?:1|mot)\s+don\b.*\b(?:1|mot)\s+don\b", ascii_low))
+            or bool(re.search(r"\btach\s+(?:thanh\s+)?[2-9]\s*don\b", ascii_low))
+            or (
+                "nhieu don" in ascii_low
+                and any(k in ascii_low for k in ("dia chi", "giao", "dat", "chot", "bieu", "tang"))
+            )
+        )
+
+        has_multi_signal = explicit_multi_addr or len(unique_phones) >= 2 or len(delivery_clauses) >= 2
+        if not has_multi_signal:
+            return "none"
+
+        # Exclude pure policy/shipping-time questions (no order verb, no explicit multi-address, < 2 phones)
+        if (
+            len(unique_phones) < 2
+            and not explicit_multi_addr
+            and any(
+                k in ascii_low
+                for k in ("bao nhieu ngay", "mat may ngay", "phi ship bao nhieu", "co giao toan quoc", "co freeship")
+            )
+            and not any(k in ascii_low for k in ("dat", "chot", "len don", "giao giup", "gui giup"))
+        ):
+            return "none"
+
+        gift_list_markers = (
+            "danh sach",
+            "file excel",
+            "qua bieu",
+            "qua tet",
+            "bieu tang",
+            "tang doi tac",
+            "tang khach",
+            "tang nhan vien",
+            "so luong lon",
+        )
+        if (
+            any(k in ascii_low for k in gift_list_markers)
+            or len(unique_phones) >= 3
+            or len(delivery_clauses) >= 3
+            or bool(re.search(r"\b(?:[3-9]|\d{2,})\s*(?:dia chi|noi nhan|nguoi nhan|diem giao|don)\b", ascii_low))
+        ):
+            return "handoff"
+
+        return "sequential"
+
+    @classmethod
     def is_pure_greeting(cls, question: str) -> bool:
         """Return True when the message is purely a greeting without a product query."""
         return cls._classify_small_talk(question.strip()) == "greeting"
@@ -2231,6 +2306,142 @@ class ChatService:
                     created_at=resp_created_at,
                 )
 
+            multi_addr_mode = self._detect_multi_address_order_mode(clean_question)
+            if multi_addr_mode == "handoff":
+                escalation_reason = REASON_HUMAN_REQUEST
+                ho_error = None
+                handoff_id = None
+                ho_is_dup = False
+                answer = (
+                    "Dạ với đơn quà biếu hoặc đơn giao theo danh sách nhiều địa chỉ, "
+                    "để tránh nhầm người nhận và hỗ trợ tối ưu phí vận chuyển, em đã ghi nhận yêu cầu "
+                    "và chuyển cho nhân viên DT Food trực tiếp hỗ trợ lên đơn cho anh/chị ạ. "
+                    "Anh/chị có thể gửi sẵn danh sách (tên, SĐT, địa chỉ, sản phẩm từng nơi) tại đây "
+                    "hoặc liên hệ nhanh PKD 0833.41.6868 nhé ạ!"
+                )
+                try:
+                    ho = self.handoff_service.create_handoff(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        customer_need=clean_question,
+                        reason="Khách hàng cần lên đơn giao danh sách nhiều địa chỉ",
+                        related_products=[],
+                        confirmed_info=[],
+                        open_questions=[],
+                        idempotency_key=event_id,
+                        event_ids=event_ids,
+                        reuse_open_pending=True,
+                        max_per_hour=self.settings.handoff_max_per_hour,
+                        duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
+                    )
+                    handoff_id = str(ho["id"])
+                    ho_is_dup = bool(ho.get("duplicate"))
+                    ho_rate_limited = bool(ho.get("rate_limited"))
+                    ho_spam_throttled = bool(ho.get("spam_throttled"))
+                    if ho_rate_limited:
+                        answer = (
+                            "Dạ anh/chị đã gửi nhiều yêu cầu hỗ trợ trong thời gian ngắn. "
+                            "Yêu cầu của anh/chị đã được ghi nhận, vui lòng chờ nhân viên liên hệ "
+                            "hoặc gọi Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nếu cần hỗ trợ gấp ạ."
+                        )
+                    elif ho_is_dup and ho_spam_throttled and clean_conv_id.startswith("fb:"):
+                        answer = ""
+                    elif ho_is_dup:
+                        answer = (
+                            "Dạ yêu cầu lên đơn nhiều địa chỉ của anh/chị vẫn đang được chuyển cho nhân viên tiếp nhận ạ. "
+                            "Nếu cần hỗ trợ gấp, anh/chị có thể gọi trực tiếp Hotline CSKH 0258.222.6999 hoặc PKD 0833.41.6868 nhé ạ!"
+                        )
+                except Exception:
+                    ho_error = "handoff_db_error"
+                    logger.exception(
+                        "Failed persisting handoff_requests for multi-address order team=%s user=%s conv=%s",
+                        team_id,
+                        clean_user_id,
+                        clean_conv_id,
+                    )
+                    answer = (
+                        "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
+                        "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp PKD 0833.41.6868 của DT Food ạ."
+                    )
+                if not ho_is_dup:
+                    self.escalation_service.record_escalation(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        reason=escalation_reason,
+                        customer_message=clean_question,
+                        recent_rows=recent_rows,
+                        handoff_id=handoff_id,
+                    )
+                saved_user_ma = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                if answer:
+                    saved_assistant_ma = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=answer,
+                    )
+                    resp_created_at = saved_assistant_ma["created_at"]
+                else:
+                    resp_created_at = saved_user_ma["created_at"]
+                _record_metric(error_type=ho_error)
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=[],
+                    escalated=True,
+                    escalation_reason=escalation_reason,
+                    handoff_id=handoff_id,
+                    handoff_status="pending_agent" if handoff_id else None,
+                    created_at=resp_created_at,
+                )
+
+            if multi_addr_mode == "sequential":
+                seq_answer = (
+                    "Dạ DT Food hỗ trợ giao nhiều địa chỉ hoàn toàn được ạ! "
+                    "Để đảm bảo đúng người nhận, đúng địa chỉ và chính xác phí giao hàng cho từng điểm, "
+                    "em xin phép hỗ trợ anh/chị chốt lần lượt từng đơn một "
+                    "(xong đơn địa chỉ 1 rồi em lên tiếp đơn địa chỉ 2 — mỗi đơn sẽ có mã riêng ạ).\n\n"
+                    "Anh/chị nhắn giúp em thông tin Đơn 1 trước nhé (sản phẩm, số lượng, tên người nhận, SĐT, "
+                    "địa chỉ và hình thức thanh toán COD/chuyển khoản). "
+                    "Hoặc nếu anh/chị có danh sách nhiều địa chỉ biếu tặng muốn gửi một lần, "
+                    'chỉ cần nhắn "gặp nhân viên" để nhân viên DT Food tiếp nhận xử lý trực tiếp giúp mình ạ!'
+                )
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_seq = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=seq_answer,
+                )
+                _record_metric(model_name="multi_address_order_guide")
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=seq_answer,
+                    sources=[],
+                    escalated=False,
+                    created_at=saved_seq["created_at"],
+                )
+
             history_messages: list[HumanMessage | AIMessage] = []
             for row in recent_rows:
                 role = row.get("role")
@@ -2384,6 +2595,13 @@ class ChatService:
                             addr = str(args.get("address", "")).strip()
                             pay = str(args.get("payment_method", "")).strip() or "Theo thỏa thuận"
                             total = str(args.get("total_amount", "")).strip()
+                            pay_ascii = strip_vietnamese_accents(pay).lower()
+                            bank_transfer_note = (
+                                "\nVì anh/chị chọn hình thức Chuyển khoản, nhân viên DT Food sẽ trực tiếp gửi đúng thông tin "
+                                "tài khoản ngân hàng xác nhận cho anh/chị để đảm bảo an toàn giao dịch ạ."
+                                if ("chuyen khoan" in pay_ascii or pay_ascii == "ck")
+                                else ""
+                            )
                             confirm_answer = (
                                 "Dạ em đã ghi nhận đơn hàng của anh/chị vào hệ thống thành công rồi ạ!\n\n"
                                 f"- Sản phẩm: {prod} (SL: {qty})\n"
@@ -2391,7 +2609,8 @@ class ChatService:
                                 f"- Địa chỉ: {addr}\n"
                                 f"- Thanh toán: {pay}\n"
                                 f"- Tổng tiền: {total}\n\n"
-                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị. "
+                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị."
+                                f"{bank_transfer_note} "
                                 "Em cảm ơn anh/chị đã tin tưởng ủng hộ shop ạ!"
                             )
                         elif tool_output.startswith("LỖI HỆ THỐNG"):
@@ -2880,7 +3099,7 @@ class ChatService:
                     )
                 else:
                     needs = ResponseDecisionEngine._detect_query_needs(effective_query)
-                    if needs["wants_human"] or needs["is_complaint"]:
+                    if needs["wants_human"] or needs["is_complaint"] or needs["wants_bank_transfer_details"]:
                         decision_res = self.decision_engine.decide(
                             team_id=team_id,
                             query=effective_query,

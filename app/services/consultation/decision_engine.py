@@ -170,6 +170,36 @@ class ResponseDecisionEngine:
                 for k in ("lam rot", "lo lam", "con minh lo", "minh lo", "rach trung tem", "tu lam roi", "tu lam vo")
             )
         )
+        wants_bank_transfer_details = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "stk",
+                    "so tai khoan",
+                    "tai khoan ngan hang",
+                    "ngan hang nao",
+                    "ngan hang gi",
+                    "thong tin chuyen khoan",
+                    "thong tin tai khoan",
+                    "thong tin ngan hang",
+                    "chuyen vao",
+                    "chuyen khoan vao",
+                    "ck vao",
+                    "ck stk",
+                    "vietcombank",
+                    "vietinbank",
+                    "chu tai khoan",
+                )
+            )
+            or bool(re.search(r"\bvcb\b", ascii_lower))
+            or (
+                "chuyen khoan" in ascii_lower
+                and any(
+                    k in ascii_lower
+                    for k in ("nao", "dau", "gi", "sao", "xin", "cho hoi", "cho minh", "cho em", "gui")
+                )
+            )
+        )
         return {
             "is_small_talk": is_small_talk,
             "wants_human": any(m in ascii_lower for m in cls._HANDOFF_HUMAN_MARKERS),
@@ -178,6 +208,7 @@ class ResponseDecisionEngine:
             "wants_wholesale": any(k in ascii_lower for k in ("gia si", "dai ly", "nha phan phoi", "chiet khau", "lay si", "map")),
             "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
             "wants_bank_transfer": any(k in ascii_lower for k in ("stk", "so tai khoan", "tai khoan", "chuyen khoan", "vietcombank", "vietinbank")),
+            "wants_bank_transfer_details": wants_bank_transfer_details,
             "wants_promo": any(k in ascii_lower for k in ("khuyen mai", "uu dai", "giam gia", "tang")),
             "wants_barcode": any(k in ascii_lower for k in ("barcode", "ma vach")) or bool(re.search(r"\b893\d{10}\b", ascii_lower)),
             "wants_policy": wants_policy,
@@ -432,6 +463,24 @@ class ResponseDecisionEngine:
                 handoff_reason=h_reason,
                 source_refs=doc_sources,
                 controlled_fallback_reply=ho_reply,
+            )
+
+        # 1.0 Sensitive bank account / transfer details -> ALWAYS hand off to human staff
+        if needs["wants_bank_transfer_details"]:
+            bank_reply = (
+                f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
+                f"trợ lý AI của {BRAND_DISPLAY_NAME} không tự động gửi số tài khoản ngân hàng ạ. "
+                f"Em đã chuyển cho nhân viên {BRAND_DISPLAY_NAME} trực tiếp gửi đúng thông tin "
+                f"chuyển khoản cho anh/chị; anh/chị cũng có thể liên hệ nhanh PKD {pol.sales_hotline} nhé ạ!"
+            )
+            return DecisionResult(
+                decision="HANDOFF",
+                reason="sensitive_bank_transfer_handoff",
+                confidence=0.98,
+                matched_product=pu_res.matched_product if pu_res else None,
+                handoff_reason="Khách hàng hỏi thông tin tài khoản ngân hàng để thanh toán chuyển khoản",
+                source_refs=doc_sources,
+                controlled_fallback_reply=bank_reply,
             )
 
         # 1a. Duplicate barcode lookup (e.g. Q16: 8938548844690 shared by HCYTT and CYH4)
