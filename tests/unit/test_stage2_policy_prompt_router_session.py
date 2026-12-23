@@ -484,3 +484,77 @@ def test_commit3_module_word_boundaries_escalation_compact_and_expiry() -> None:
     # Exact expiry boundary for CTKM T12/2026
     assert is_promotion_active("2026-12-01", "2026-12-31", as_of_date="2026-12-31") is True
     assert is_promotion_active("2026-12-01", "2026-12-31", as_of_date="2027-01-01") is False
+
+
+def test_commit4_spec_unit_label_and_sca_t4_case_pricing(tmp_path: Path) -> None:
+    _, catalog, pu, de, rag, _ = _setup_copy(tmp_path)
+
+    # 1. KN-YDP70L6 retail price label normalized to "lốc 6 hũ" (case_vat keeps "16 Log/Thùng")
+    kn = catalog.search_products("dtfood", query="KN-YDP70L6", limit=1)[0]
+    kn_detail = catalog.get_product_detail("dtfood", kn["id"], as_of_date="2026-12-22")
+    assert kn_detail is not None
+    by_type = {p["price_type"]: p for p in kn_detail["prices"]}
+    assert by_type["retail_vat"]["spec_unit"] == "lốc 6 hũ"
+    assert by_type["case_vat"]["spec_unit"] == "16 Log/Thùng"
+
+    # Non-pack single-jar SKU (DT-YKD70) remains "hũ"
+    ykd = next(
+        p for p in catalog.search_products("dtfood", query="DT-YKD70", limit=10)
+        if p.get("sku") == "DT-YKD70"
+    )
+    ykd_detail = catalog.get_product_detail("dtfood", ykd["id"], as_of_date="2026-12-22")
+    assert ykd_detail is not None
+    ykd_retail = next(p for p in ykd_detail["prices"] if p["price_type"] == "retail_vat")
+    assert ykd_retail["spec_unit"] == "hũ"
+
+    # 2. ScA_T4: "thế lấy 1 thùng thì sao?" computes case_vat = 3,456,000đ (NOT 1 * 216,000đ)
+    q_sca4 = "thế lấy 1 thùng thì sao? (sản phẩm đang xét: KN-YDP70L6)"
+    pu_sca4 = pu.understand(team_id="dtfood", query=q_sca4)
+    assert pu_sca4.status == "matched" and pu_sca4.matched_product is not None
+    assert pu_sca4.matched_product.sku == "KN-YDP70L6"
+    d_sca4 = de.decide(
+        team_id="dtfood",
+        query=q_sca4,
+        pu_res=pu_sca4,
+        rag_docs=rag.search("dtfood", "freeship 1 thùng KN-YDP70L6", k=4),
+        as_of_date="2026-12-22",
+    )
+    assert d_sca4.decision == "ANSWER"
+    facts_sca4 = "\n".join(d_sca4.verified_facts)
+    assert "Giá retail_vat (lốc 6 hũ): 216,000đ" in facts_sca4
+    assert "Giá case_vat (16 Log/Thùng): 3,456,000đ" in facts_sca4
+    assert "Đơn giá thùng 3,456,000đ" in facts_sca4
+    assert "3,456,000đ" in d_sca4.controlled_fallback_reply
+    assert "50% cước" in d_sca4.controlled_fallback_reply
+
+    # Guardrail accepts 3.456.000đ and rejects fabricated prices
+    ok_case = ResponseGuardrail.validate(
+        "Dạ 1 thùng KN-YDP70L6 (16 Log/Thùng) giá 3.456.000đ ạ.",
+        d_sca4,
+        query="thế lấy 1 thùng thì sao?",
+    )
+    assert ok_case.is_safe, f"Unexpected violations: {ok_case.violation_codes}"
+    for fake in (
+        "Dạ 1 thùng giá 3.000.000đ ạ.",
+        "Dạ 1 thùng giá 1.296.000đ ạ.",
+        "Dạ 1 thùng giá 2.592.000đ ạ.",
+    ):
+        bad = ResponseGuardrail.validate(fake, d_sca4, query="thế lấy 1 thùng thì sao?")
+        assert not bad.is_safe and "PRICE_MISMATCH" in bad.violation_codes
+
+    # 3. Q7 exposes BOTH normalized "lốc 6 hũ" (216,000đ -> 432,000đ) AND "Giá 1 thùng" (3,456,000đ)
+    q7 = (
+        "Mình mua lẻ 2 lốc KhaNest Đường phèn 6 hũ (KN-YDP70L6), tổng tiền chưa tới 500.000đ "
+        "nên chắc bị tính ship đúng không? Hay nếu mình mua 1 thùng thì có được Freeship 100% không?"
+    )
+    d_q7 = de.decide(
+        team_id="dtfood",
+        query=q7,
+        pu_res=pu.understand(team_id="dtfood", query=q7),
+        rag_docs=rag.search("dtfood", q7, k=4),
+        as_of_date="2026-12-22",
+    )
+    facts_q7 = "\n".join(d_q7.verified_facts)
+    assert "lốc 6 hũ" in facts_q7
+    assert "432,000đ" in facts_q7
+    assert "Giá 1 thùng (16 Log/Thùng): 3,456,000đ" in facts_q7

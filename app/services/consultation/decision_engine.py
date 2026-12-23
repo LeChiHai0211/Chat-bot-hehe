@@ -613,12 +613,26 @@ class ResponseDecisionEngine:
 
             computed_bd: PriceBreakdown | None = None
             retail_unit_price = 0
+            case_unit_price = 0
+            case_spec_label = mp.spec_unit or "thùng"
             for p in prices:
-                if "retail" in str(p.get("price_type", "")).lower():
-                    retail_unit_price = int(p.get("amount_vnd", 0) or 0)
-                    break
+                ptype = str(p.get("price_type", "")).lower()
+                pamt = int(p.get("amount_vnd", 0) or 0)
+                if "retail" in ptype and retail_unit_price <= 0:
+                    retail_unit_price = pamt
+                if "case" in ptype or "thung" in strip_vietnamese_accents(str(p.get("spec_unit", ""))).lower():
+                    if case_unit_price <= 0 and pamt > 0:
+                        case_unit_price = pamt
+                        case_spec_label = str(p.get("spec_unit") or mp.spec_unit or "thùng")
             if retail_unit_price <= 0 and len(prices) == 1:
                 retail_unit_price = int(prices[0].get("amount_vnd", 0) or 0)
+
+            q_ascii_unit = strip_vietnamese_accents(query or "").lower()
+            has_case_unit = bool(re.search(r"\b(?:thung|kien|case)\b", q_ascii_unit))
+            has_retail_pack_unit = bool(
+                re.search(r"\b(?:loc|log|hu|tho|chen|hop|khay|goi)\b", q_ascii_unit)
+            )
+            is_case_only_qty = has_case_unit and not has_retail_pack_unit
 
             promo_rules = [
                 r
@@ -626,7 +640,38 @@ class ResponseDecisionEngine:
                 if (r := PromotionRule.from_catalog_row(pr, product_id=mp.product_id, product_name=mp.name)) is not None
             ]
             calc_fallback_reply = ""
-            if qty and qty > 0 and retail_unit_price > 0 and not missing:
+            if has_case_unit and has_retail_pack_unit and case_unit_price > 0:
+                facts.append(f"Giá 1 thùng ({case_spec_label}): {case_unit_price:,}đ")
+
+            if qty and qty > 0 and is_case_only_qty and case_unit_price > 0 and not missing:
+                case_total = case_unit_price * qty
+                facts.append(
+                    f"Tính toán xác minh cho số lượng {qty} thùng ({case_spec_label}): "
+                    f"Đơn giá thùng {case_unit_price:,}đ, Tổng thanh toán {case_total:,}đ."
+                )
+                freeship_context = needs["wants_policy"] or any(
+                    "freeship" in strip_vietnamese_accents(str(getattr(d, "page_content", "") or "")).lower()
+                    for d in docs
+                )
+                if freeship_context:
+                    if qty < pol.wholesale_freeship_min_cases:
+                        ship_note = (
+                            f" Về vận chuyển: diện khách lẻ được Freeship toàn quốc (đơn ≥ {pol.retail_freeship_min_vnd:,}đ); "
+                            f"diện khách sỉ/Đại lý đơn dưới {pol.wholesale_freeship_min_cases:02d} thùng được hỗ trợ "
+                            f"{pol.wholesale_support_pct}% cước (từ {pol.wholesale_freeship_min_cases:02d} thùng trở lên Freeship 100%)."
+                        )
+                    else:
+                        ship_note = (
+                            f" Về vận chuyển: đơn từ {pol.wholesale_freeship_min_cases:02d} thùng trở lên được Freeship 100% "
+                            "đến kho nội thành hoặc chành xe liên tỉnh."
+                        )
+                else:
+                    ship_note = ""
+                calc_fallback_reply = (
+                    f"Dạ với sản phẩm {mp.name}, giá 1 thùng ({case_spec_label}, đã VAT) là {case_unit_price:,}đ; "
+                    f"khi anh/chị lấy {qty} thùng, tổng tiền thanh toán là {case_total:,}đ ạ.{ship_note}"
+                )
+            elif qty and qty > 0 and retail_unit_price > 0 and not missing:
                 is_reverse = is_target_total_quantity_query(query)
                 sku_u = (mp.sku or "").upper()
                 name_l = (mp.name or "").lower()
