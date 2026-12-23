@@ -614,3 +614,84 @@ def test_order_approval_staff_messenger_notification_and_commands(
             and "Hết hàng" in p.get("message", {}).get("text", "")
             for p in sent_payloads
         )
+
+
+def test_multi_address_order_sequential_guide_and_gift_list_handoff(
+    make_settings,
+    fake_embeddings,
+    monkeypatch,
+) -> None:
+    """Two addresses in one message get a 0-token sequential order guide without polluting order_drafts;
+    a gift list / >=3 addresses opens 1 HO-... handoff and alerts staff on Messenger."""
+    from pathlib import Path
+    from app.services.chat_service import ChatService
+
+    # Guardrail: core.md must stay under 2000 chars
+    assert len(Path("app/prompts/core.md").read_text(encoding="utf-8")) < 2000
+
+    # Pure policy shipping-time question must NOT trigger multi-address fast-path
+    assert ChatService._detect_multi_address_order_mode(
+        "Giao đi Nha Trang, TP.HCM, Hà Nội mất mấy ngày?"
+    ) == "none"
+    assert ChatService._detect_multi_address_order_mode(
+        "Giao về 12 Trần Phú và giao về 45 Nguyễn Huệ Q1 mất mấy ngày?"
+    ) == "none"
+
+    sent_payloads: list[dict[str, Any]] = []
+    sheet_calls: list[dict[str, Any]] = []
+
+    def _fake_post(url, params=None, json=None, headers=None, timeout=15):
+        sent_payloads.append(json or {})
+        return _FakeGraphResp(message_id=f"mid.ma.{len(sent_payloads)}")
+
+    def _fake_sheet(settings, **kwargs):
+        sheet_calls.append(kwargs)
+        return True, ""
+
+    monkeypatch.setattr("app.services.integrations.messenger.requests.post", _fake_post)
+    monkeypatch.setattr("app.services.escalation_service.append_support_request_to_sheet", _fake_sheet)
+
+    settings = make_settings(
+        enable_messenger=True,
+        page_access_token="page-tok",
+        staff_messenger_psids="staff_psid_1",
+        enable_google_sheet=True,
+    )
+    llm = FakeToolCallingChatModel()
+    app = create_app(settings=settings, embeddings=fake_embeddings, llm=llm)
+    with TestClient(app) as client:
+        # 1. Two addresses in 1 message -> sequential guide (0 LLM call, no handoff, no draft)
+        r_seq = client.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_ma_seq",
+                "conversation_id": "fb:u_ma_seq",
+                "question": "Chốt giúp mình 2 hộp quà giao về 12 Trần Phú Nha Trang cho mẹ và giao về 45 Nguyễn Huệ Q1 TP.HCM cho sếp",
+            },
+        )
+        assert r_seq.status_code == 200
+        j_seq = r_seq.json()
+        assert j_seq["escalated"] is False
+        assert j_seq["handoff_id"] is None
+        assert "Đơn 1" in j_seq["answer"]
+        assert len(llm.calls) == 0
+        assert app.state.order_draft_service.get_draft("dtfood", "u_ma_seq", "fb:u_ma_seq") is None
+
+        # 2. Gift list / 5 addresses -> HANDOFF (1 ticket, 1 staff Messenger alert, hidden HO-... in customer reply)
+        r_ho = client.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_ma_list",
+                "conversation_id": "fb:u_ma_list",
+                "question": "Mình muốn đặt quà Tết biếu đối tác giao theo danh sách 5 địa chỉ khác nhau",
+            },
+        )
+        assert r_ho.status_code == 200
+        j_ho = r_ho.json()
+        assert j_ho["escalated"] is True
+        assert j_ho["handoff_id"] is not None and j_ho["handoff_id"].startswith("HO-")
+        assert j_ho["handoff_status"] == "pending_agent"
+        assert "HO-" not in j_ho["answer"]
+        assert len(sent_payloads) == 1
+        assert len(sheet_calls) == 1
+        assert "[CẦN HỖ TRỢ]" in sent_payloads[0]["message"]["text"]
