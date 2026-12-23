@@ -160,6 +160,7 @@ def create_app(
             order_sinks["google_sheet"] = GoogleSheetOrderSink(
                 sheet_id=resolved_settings.google_sheet_id,
                 credentials_path=resolved_settings.google_credentials_path,
+                credentials_json=resolved_settings.google_credentials_json,
             )
         if resolved_settings.order_webhook_url.strip():
             order_sinks["webhook"] = WebhookOrderSink(
@@ -323,6 +324,12 @@ def create_app(
                 "KeepAliveWorker started: url=%s interval_seconds=%s",
                 keepalive_target_url,
                 resolved_settings.keepalive_interval_seconds,
+            )
+        elif app_env != "test":
+            logger.info(
+                "KeepAliveWorker disabled: mode=%s target_configured=%s",
+                resolved_settings.keepalive_enabled,
+                bool(keepalive_target_url),
             )
 
         startup_thread: threading.Thread | None = None

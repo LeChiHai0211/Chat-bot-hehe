@@ -1451,9 +1451,22 @@ def test_google_sheet_credentials_json_raw_and_base64(make_settings, monkeypatch
     }
     raw_json = json.dumps(cred_dict)
     b64_json = base64.b64encode(raw_json.encode("utf-8")).decode("ascii")
+    wrapped_b64_json = "\n".join(
+        b64_json[i : i + 20] for i in range(0, len(b64_json), 20)
+    )
+    raw_json_with_literal_newline = (
+        '{"type": "service_account", "project_id": "dtfood-test", '
+        '"private_key": "line1\nline2"}'
+    )
 
     assert parse_google_credentials_json(raw_json) == cred_dict
     assert parse_google_credentials_json(b64_json) == cred_dict
+    assert parse_google_credentials_json(wrapped_b64_json) == cred_dict
+    assert parse_google_credentials_json(raw_json_with_literal_newline) == {
+        "type": "service_account",
+        "project_id": "dtfood-test",
+        "private_key": "line1\nline2",
+    }
     with pytest.raises(ValueError):
         parse_google_credentials_json("not-valid-json-or-base64!!!")
 
