@@ -13,6 +13,7 @@ import requests  # noqa: F401  # Preserved for test monkeypatching & per-thread 
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from app.config import Settings
+from app.services.integrations.google_sheet import update_order_status_in_sheet
 
 if TYPE_CHECKING:
     from app.services.chat_service import ChatService
@@ -132,24 +133,124 @@ def _handle_staff_messenger_command(
     *,
     settings: Settings,
     handoff_service: Any,
+    order_service: Any = None,
     dispatcher: MessengerDispatcher | None,
     team_id: str,
     staff_psid: str,
     text: str,
 ) -> bool:
-    """Handle slash commands (/ds, /nhan, /tl, /dong) sent from a configured STAFF_MESSENGER_PSIDS account."""
-    if handoff_service is None:
-        return False
+    """Handle slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don) from a configured STAFF_MESSENGER_PSIDS account."""
     stripped = text.strip()
     if not stripped.startswith("/"):
         return False
 
     parts = stripped.split(maxsplit=2)
     cmd = parts[0].lower()
-    if cmd not in {"/ds", "/nhan", "/tl", "/dong"}:
+    if cmd not in {"/ds", "/nhan", "/tl", "/dong", "/don", "/duyet", "/huy_don"}:
         return False
 
     staff_tag = f"fb_staff:{staff_psid}"
+
+    if cmd == "/don":
+        if order_service is None:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, "Dịch vụ đơn hàng chưa sẵn sàng.")
+            return True
+        pending_orders = order_service.list_orders_with_outbox(team_id, status="pending_approval", limit=10)
+        if not pending_orders:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, "Hiện không có đơn hàng nào đang chờ duyệt.")
+            return True
+        lines = ["Danh sách đơn hàng chờ duyệt:"]
+        for o in pending_orders:
+            lines.append(
+                f"• {o['order_id']} | {o['customer_name']} ({o['phone_number']}) | "
+                f"{o['product_name']} x {o['quantity']} | {o['total_amount']}"
+            )
+        lines.append("\nNhắn `/duyet <MãĐơn>` để duyệt hoặc `/huy_don <MãĐơn> [lý do]` để hủy.")
+        _send_direct_messenger_reply(settings, dispatcher, staff_psid, "\n".join(lines))
+        return True
+
+    if cmd in {"/duyet", "/huy_don"}:
+        if order_service is None:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, "Dịch vụ đơn hàng chưa sẵn sàng.")
+            return True
+        if len(parts) < 2:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                "Cú pháp: /don | /duyet <MãĐơn> | /huy_don <MãĐơn> [lý do]",
+            )
+            return True
+        order_id = parts[1].strip()
+        if cmd == "/duyet":
+            order, err = order_service.approve_order(team_id, order_id, approved_by=staff_tag)
+            if err == "not_found":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
+            elif err == "already_confirmed":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được duyệt trước đó.")
+            elif err == "cancelled":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã bị hủy trước đó, không thể duyệt.")
+            else:
+                update_order_status_in_sheet(settings, order_id=order_id, new_status="Đã duyệt")
+                conv_id = str(order.get("conversation_id") or "")
+                customer_msg_note = ""
+                if conv_id.startswith("fb:"):
+                    customer_psid = conv_id[3:]
+                    if customer_psid:
+                        _send_direct_messenger_reply(
+                            settings,
+                            dispatcher,
+                            customer_psid,
+                            (
+                                f"Dạ đơn hàng {order_id} ({order['product_name']} x {order['quantity']}, "
+                                f"tổng {order['total_amount']}) của anh/chị đã được nhân viên DT Food xác nhận duyệt "
+                                "và sẽ sớm tiến hành giao hàng ạ. Cảm ơn anh/chị!"
+                            ),
+                        )
+                        customer_msg_note = " Đã gửi thông báo xác nhận tới khách hàng."
+                _send_direct_messenger_reply(
+                    settings,
+                    dispatcher,
+                    staff_psid,
+                    f"Đã duyệt đơn hàng {order_id} ({order['customer_name']} - {order['phone_number']}).{customer_msg_note}",
+                )
+            return True
+
+        reason = parts[2].strip() if len(parts) >= 3 else ""
+        order, err = order_service.cancel_order(team_id, order_id, cancelled_by=staff_tag, reason=reason)
+        if err == "not_found":
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
+        elif err == "already_cancelled":
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được hủy trước đó.")
+        else:
+            update_order_status_in_sheet(settings, order_id=order_id, new_status="Đã hủy")
+            conv_id = str(order.get("conversation_id") or "")
+            customer_msg_note = ""
+            if conv_id.startswith("fb:"):
+                customer_psid = conv_id[3:]
+                if customer_psid:
+                    reason_clause = f" Lý do: {reason}." if reason else ""
+                    _send_direct_messenger_reply(
+                        settings,
+                        dispatcher,
+                        customer_psid,
+                        (
+                            f"Dạ đơn hàng {order_id} ({order['product_name']} x {order['quantity']}) của anh/chị "
+                            f"đã được nhân viên DT Food cập nhật hủy.{reason_clause} "
+                            "Nếu cần hỗ trợ đặt lại hoặc tư vấn thêm, anh/chị nhắn em nhé ạ!"
+                        ),
+                    )
+                    customer_msg_note = " Đã gửi thông báo hủy tới khách hàng."
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                f"Đã hủy đơn hàng {order_id}.{customer_msg_note}",
+            )
+        return True
+
+    if handoff_service is None:
+        return False
 
     if cmd == "/ds":
         pending = handoff_service.list_handoffs(team_id, status="pending_agent", limit=10)
@@ -174,7 +275,7 @@ def _handle_staff_messenger_command(
             settings,
             dispatcher,
             staff_psid,
-            "Cú pháp: /ds | /nhan <HO-...> | /tl <HO-...> <nội dung> | /dong <HO-...>",
+            "Cú pháp: /ds | /nhan <HO-...> | /tl <HO-...> <nội dung> | /dong <HO-...> | /don | /duyet <MãĐơn> | /huy_don <MãĐơn> [lý do]",
         )
         return True
 
@@ -304,6 +405,9 @@ def create_messenger_router(
         handoff_service = getattr(request.app.state, "handoff_service", None) or getattr(
             chat_service, "handoff_service", None
         )
+        order_service = getattr(request.app.state, "order_service", None) or getattr(
+            chat_service, "order_service", None
+        )
         if queue_store is None:
             raise HTTPException(status_code=503, detail="Messenger queue not initialized")
 
@@ -350,10 +454,11 @@ def create_messenger_router(
                     )
                     continue
 
-                # Staff slash commands (/ds, /nhan, /tl, /dong) from configured STAFF_MESSENGER_PSIDS
+                # Staff slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don) from configured STAFF_MESSENGER_PSIDS
                 if str(sender_id) in staff_psids and _handle_staff_messenger_command(
                     settings=settings,
                     handoff_service=handoff_service,
+                    order_service=order_service,
                     dispatcher=dispatcher,
                     team_id=team_id,
                     staff_psid=str(sender_id),

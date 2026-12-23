@@ -360,6 +360,71 @@ def notify_staff_via_messenger(
     return sent, last_err
 
 
+def notify_staff_new_order_via_messenger(
+    settings: Settings,
+    *,
+    order_id: str,
+    user_id: str,
+    conversation_id: str,
+    channel: str,
+    customer_name: str,
+    phone_number: str,
+    address: str,
+    product_name: str,
+    quantity: int,
+    total_amount: str,
+    payment_method: str,
+) -> tuple[int, str | None]:
+    """Send a new pending-approval order alert to all configured STAFF_MESSENGER_PSIDS via Graph API.
+
+    Returns ``(sent_count, last_error)``. Never raises so order creation is never blocked.
+    """
+    staff_psids = parse_staff_messenger_psids(getattr(settings, "staff_messenger_psids", ""))
+    token = (getattr(settings, "page_access_token", "") or "").strip()
+    if not staff_psids or not token:
+        return 0, None
+
+    from app.services.integrations import messenger as messenger_mod
+
+    alert_text = (
+        "[ĐƠN HÀNG MỚI - CHỜ DUYỆT]\n"
+        f"- Mã đơn: {order_id}\n"
+        f"- Khách hàng: {customer_name} (ID: {user_id}, kênh: {channel})\n"
+        f"- SĐT: {phone_number}\n"
+        f"- Địa chỉ: {address}\n"
+        f"- Sản phẩm: {product_name} x {quantity}\n"
+        f"- Tổng tiền: {total_amount}\n"
+        f"- Thanh toán: {payment_method}\n\n"
+        f"Anh/chị nhắn `/duyet {order_id}` để duyệt đơn (tự báo khách), "
+        f"`/huy_don {order_id} [lý do]` để hủy, hoặc vào Facebook Page Inbox trả lời trực tiếp (AI sẽ tự dừng)."
+    )
+
+    sent = 0
+    last_err: str | None = None
+    for psid in staff_psids:
+        try:
+            resp = messenger_mod.requests.post(
+                messenger_mod.GRAPH_MESSAGES_URL,
+                params={"access_token": token},
+                json={
+                    "messaging_type": "RESPONSE",
+                    "recipient": {"id": psid},
+                    "message": {"text": alert_text},
+                },
+                headers={"Content-Type": "application/json"},
+                timeout=10,
+            )
+            if getattr(resp, "status_code", 0) == 200:
+                sent += 1
+            else:
+                last_err = f"status={getattr(resp, 'status_code', 'unknown')}: {str(getattr(resp, 'text', ''))[:160]}"
+                logger.warning("Failed notifying staff PSID=%s of new order %s: %s", psid, order_id, last_err)
+        except Exception as exc:
+            last_err = str(exc)
+            logger.warning("Exception notifying staff PSID=%s of new order %s: %s", psid, order_id, exc)
+    return sent, last_err
+
+
 class EscalationService:
     """Coordinates cooldown deduplication, Google Sheet sync, Messenger staff alerts, and SQLite persistence."""
 
@@ -381,18 +446,26 @@ class EscalationService:
     ) -> dict[str, Any]:
         """Deduplicate within cooldown window, sync to Google Sheet (Method 1), notify staff on Messenger (Method 2), and store in SQLite."""
         cooldown_minutes = max(0, int(self.settings.escalation_cooldown_minutes))
+        messenger_dedup = False
         if cooldown_minutes > 0:
             since_iso = (
                 datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes)
             ).isoformat()
-            is_duplicate = self.db.has_recent_escalation(
+            sheet_dedup = self.db.has_recent_escalation(
                 team_id,
                 user_id,
                 conversation_id,
                 since_iso=since_iso,
                 only_sheet_synced=bool(self.settings.enable_google_sheet),
             )
-            if is_duplicate:
+            messenger_dedup = self.db.has_recent_escalation(
+                team_id,
+                user_id,
+                conversation_id,
+                since_iso=since_iso,
+                only_sheet_synced=False,
+            )
+            if sheet_dedup:
                 logger.info(
                     "Deduplicated escalation for team=%s user=%s conv=%s reason=%s",
                     team_id,
@@ -423,15 +496,25 @@ class EscalationService:
             sheet_synced, sheet_error = False, str(exc)
 
         # Method 2: Push instant alert to configured STAFF_MESSENGER_PSIDS
-        messenger_notified, messenger_error = notify_staff_via_messenger(
-            self.settings,
-            handoff_id=handoff_id,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            channel=resolved_channel,
-            reason_label=reason_label,
-            customer_message=customer_message,
-        )
+        # Guarded independently of sheet_synced so Google Sheet failures never spam staff Messenger.
+        if messenger_dedup:
+            logger.info(
+                "Skipped duplicate Messenger staff alert for team=%s user=%s conv=%s (cooldown active despite sheet retry)",
+                team_id,
+                user_id,
+                conversation_id,
+            )
+            messenger_notified, messenger_error = 0, None
+        else:
+            messenger_notified, messenger_error = notify_staff_via_messenger(
+                self.settings,
+                handoff_id=handoff_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                channel=resolved_channel,
+                reason_label=reason_label,
+                customer_message=customer_message,
+            )
 
         record = self.db.create_support_escalation(
             team_id=team_id,

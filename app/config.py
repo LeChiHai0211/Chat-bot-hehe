@@ -233,6 +233,8 @@ class Settings(BaseSettings):
     google_credentials_json: str = ""
     google_support_sheet_name: str = "Cần hỗ trợ"
     escalation_cooldown_minutes: int = 30
+    handoff_max_per_hour: int = 3
+    handoff_duplicate_reply_cooldown_seconds: int = 120
 
     keepalive_enabled: str = "auto"
     keepalive_url: str = ""

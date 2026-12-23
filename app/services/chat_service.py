@@ -47,10 +47,12 @@ from app.services.escalation_service import (
     REASON_HUMAN_REQUEST,
     EscalationService,
     detect_ambiguous_handoff_cancel,
+    detect_channel,
     detect_direct_human_request,
     detect_handoff_cancel_request,
     detect_handoff_keep_waiting,
     ensure_escalation_notice,
+    notify_staff_new_order_via_messenger,
     parse_escalation_marker,
 )
 from app.services.integrations.google_sheet import build_order_tool
@@ -1328,6 +1330,21 @@ class ChatService:
                 return f"LỖI: {res.error}"
 
             committed_flag[0] = True
+            if not res.duplicate:
+                notify_staff_new_order_via_messenger(
+                    settings,
+                    order_id=str(res.order_id or ""),
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    channel=detect_channel(conversation_id),
+                    customer_name=customer_name,
+                    phone_number=res.normalized_phone or phone_number,
+                    address=address,
+                    product_name=product_name,
+                    quantity=quantity,
+                    total_amount=total_amount,
+                    payment_method=payment_method or "Chưa xác định",
+                )
             if (
                 settings.app_env.strip().lower() == "test"
                 and settings.order_sync_dispatch_in_test
@@ -1335,7 +1352,7 @@ class ChatService:
             ):
                 outbox_worker.process_once(limit=5)
 
-            return f"THÀNH CÔNG: Đã xác nhận ghi nhận đơn hàng {res.order_id} vào hệ thống nội bộ (đang chờ đồng bộ Google Sheets)."
+            return f"THÀNH CÔNG: Đã ghi nhận đơn hàng {res.order_id} ở trạng thái chờ nhân viên duyệt và đã gửi thông báo cho nhân viên xác nhận."
 
         desc = (
             legacy_tool.description
@@ -2122,6 +2139,7 @@ class ChatService:
                 escalation_reason = REASON_HUMAN_REQUEST
                 ho_error: str | None = None
                 handoff_id: str | None = None
+                ho_is_dup = False
                 answer = DIRECT_HUMAN_HANDOFF_REPLY
                 try:
                     ho = self.handoff_service.create_handoff(
@@ -2136,12 +2154,26 @@ class ChatService:
                         idempotency_key=event_id,
                         event_ids=event_ids,
                         reuse_open_pending=True,
+                        max_per_hour=self.settings.handoff_max_per_hour,
+                        duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
                     )
                     handoff_id = str(ho["id"])
-                    if ho.get("duplicate"):
+                    ho_is_dup = bool(ho.get("duplicate"))
+                    ho_rate_limited = bool(ho.get("rate_limited"))
+                    ho_spam_throttled = bool(ho.get("spam_throttled"))
+                    if ho_rate_limited:
+                        answer = (
+                            "Dạ anh/chị đã gửi nhiều yêu cầu hỗ trợ trong thời gian ngắn. "
+                            "Yêu cầu của anh/chị đã được ghi nhận, vui lòng chờ nhân viên liên hệ "
+                            "hoặc gọi Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nếu cần hỗ trợ gấp ạ."
+                        )
+                    elif ho_is_dup and ho_spam_throttled and clean_conv_id.startswith("fb:"):
+                        answer = ""
+                    elif ho_is_dup:
                         answer = (
                             "Dạ yêu cầu hỗ trợ của anh/chị vẫn đang được chuyển cho nhân viên tiếp nhận ạ. "
-                            "Trong lúc chờ, em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé!"
+                            "Nếu cần hỗ trợ gấp, anh/chị có thể gọi trực tiếp Hotline CSKH 0258.222.6999 hoặc PKD 0833.41.6868; "
+                            "trong lúc chờ em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé!"
                         )
                     else:
                         answer = DIRECT_HUMAN_HANDOFF_REPLY
@@ -2157,29 +2189,34 @@ class ChatService:
                         "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
                         "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp hotline của DT Food ạ."
                     )
-                self.escalation_service.record_escalation(
-                    team_id=team_id,
-                    user_id=clean_user_id,
-                    conversation_id=clean_conv_id,
-                    reason=escalation_reason,
-                    customer_message=clean_question,
-                    recent_rows=recent_rows,
-                    handoff_id=handoff_id,
-                )
-                self.db.append_message(
+                if not ho_is_dup:
+                    self.escalation_service.record_escalation(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        reason=escalation_reason,
+                        customer_message=clean_question,
+                        recent_rows=recent_rows,
+                        handoff_id=handoff_id,
+                    )
+                saved_user_ho = self.db.append_message(
                     team_id=team_id,
                     user_id=clean_user_id,
                     conversation_id=clean_conv_id,
                     role="user",
                     content=clean_question,
                 )
-                saved_assistant = self.db.append_message(
-                    team_id=team_id,
-                    user_id=clean_user_id,
-                    conversation_id=clean_conv_id,
-                    role="assistant",
-                    content=answer,
-                )
+                if answer:
+                    saved_assistant = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=answer,
+                    )
+                    resp_created_at = saved_assistant["created_at"]
+                else:
+                    resp_created_at = saved_user_ho["created_at"]
                 _record_metric(error_type=ho_error)
                 return ChatResponse(
                     user_id=clean_user_id,
@@ -2191,7 +2228,7 @@ class ChatService:
                     escalation_reason=escalation_reason,
                     handoff_id=handoff_id,
                     handoff_status="pending_agent" if handoff_id else None,
-                    created_at=saved_assistant["created_at"],
+                    created_at=resp_created_at,
                 )
 
             history_messages: list[HumanMessage | AIMessage] = []
@@ -2864,6 +2901,9 @@ class ChatService:
 
                     ho_error: str | None = None
                     handoff_id: str | None = None
+                    ho_is_dup = False
+                    ho_rate_limited = False
+                    ho_spam_throttled = False
                     try:
                         ho = self.handoff_service.create_handoff(
                             team_id=team_id,
@@ -2877,14 +2917,33 @@ class ChatService:
                             idempotency_key=event_id,
                             event_ids=event_ids,
                             reuse_open_pending=True,
+                            max_per_hour=self.settings.handoff_max_per_hour,
+                            duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
                         )
                         handoff_id = str(ho["id"])
-                        handoff_answer = decision_res.controlled_fallback_reply
-                        is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
-                            handoff_answer, decision_res, query=clean_question
-                        )
-                        if not is_ho_safe:
-                            handoff_answer = guarded_ho
+                        ho_is_dup = bool(ho.get("duplicate"))
+                        ho_rate_limited = bool(ho.get("rate_limited"))
+                        ho_spam_throttled = bool(ho.get("spam_throttled"))
+                        if ho_rate_limited:
+                            handoff_answer = (
+                                "Dạ anh/chị đã gửi nhiều yêu cầu hỗ trợ trong thời gian ngắn. "
+                                "Yêu cầu của anh/chị đã được ghi nhận, vui lòng chờ nhân viên liên hệ "
+                                "hoặc gọi Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nếu cần hỗ trợ gấp ạ."
+                            )
+                        elif ho_is_dup and ho_spam_throttled and clean_conv_id.startswith("fb:"):
+                            handoff_answer = ""
+                        elif ho_is_dup:
+                            handoff_answer = (
+                                "Dạ yêu cầu hỗ trợ của anh/chị vẫn đang được chuyển cho nhân viên kiểm tra ạ. "
+                                "Anh/chị vui lòng chờ nhân viên phản hồi hoặc liên hệ nhanh Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nhé ạ."
+                            )
+                        else:
+                            handoff_answer = decision_res.controlled_fallback_reply
+                            is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
+                                handoff_answer, decision_res, query=clean_question
+                            )
+                            if not is_ho_safe:
+                                handoff_answer = guarded_ho
                     except Exception:
                         ho_error = "handoff_db_error"
                         logger.exception(
@@ -2904,31 +2963,37 @@ class ChatService:
                         if ("khiếu nại" in reason_text or "sự cố" in reason_text)
                         else REASON_HUMAN_REQUEST
                     )
-                    handoff_answer = ensure_escalation_notice(handoff_answer, esc_reason)
-                    self.escalation_service.record_escalation(
-                        team_id=team_id,
-                        user_id=clean_user_id,
-                        conversation_id=clean_conv_id,
-                        reason=esc_reason,
-                        customer_message=clean_question,
-                        recent_rows=recent_rows,
-                        handoff_id=handoff_id,
-                    )
+                    if handoff_answer and not ho_rate_limited and not ho_is_dup:
+                        handoff_answer = ensure_escalation_notice(handoff_answer, esc_reason)
+                    if not ho_is_dup:
+                        self.escalation_service.record_escalation(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            reason=esc_reason,
+                            customer_message=clean_question,
+                            recent_rows=recent_rows,
+                            handoff_id=handoff_id,
+                        )
 
-                    self.db.append_message(
+                    saved_user_ho = self.db.append_message(
                         team_id=team_id,
                         user_id=clean_user_id,
                         conversation_id=clean_conv_id,
                         role="user",
                         content=clean_question,
                     )
-                    saved_assistant = self.db.append_message(
-                        team_id=team_id,
-                        user_id=clean_user_id,
-                        conversation_id=clean_conv_id,
-                        role="assistant",
-                        content=handoff_answer,
-                    )
+                    if handoff_answer:
+                        saved_assistant = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=handoff_answer,
+                        )
+                        resp_created_at = saved_assistant["created_at"]
+                    else:
+                        resp_created_at = saved_user_ho["created_at"]
                     _record_metric(error_type=ho_error)
                     return ChatResponse(
                         user_id=clean_user_id,
@@ -2945,7 +3010,7 @@ class ChatService:
                         escalation_reason=esc_reason,
                         handoff_id=handoff_id,
                         handoff_status="pending_agent" if handoff_id else None,
-                        created_at=saved_assistant["created_at"],
+                        created_at=resp_created_at,
                     )
 
                 consultation_suffix = ""
