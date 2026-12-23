@@ -324,6 +324,12 @@ def create_app(
                 keepalive_target_url,
                 resolved_settings.keepalive_interval_seconds,
             )
+        elif app_env != "test":
+            logger.info(
+                "KeepAliveWorker disabled: mode=%s target_configured=%s",
+                resolved_settings.keepalive_enabled,
+                bool(keepalive_target_url),
+            )
 
         startup_thread: threading.Thread | None = None
         if app_env == "test":
