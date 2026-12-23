@@ -53,7 +53,8 @@ def test_pending_handoff_dedup_prompt_injection_and_cancel_vs_keep(
         # TC14: Ambiguous cancel asks clarification without closing ticket
         r_amb = client.post("/v1/chat", json={"user_id": u, "conversation_id": c, "question": "Thôi không cần nữa."})
         assert r_amb.status_code == 200
-        assert ho_id in r_amb.json()["answer"]
+        assert r_amb.json()["handoff_id"] == ho_id
+        assert "HO-" not in r_amb.json()["answer"]
         assert app.state.handoff_service.get_handoff("dtfood", ho_id)["status"] == "pending_agent"
 
         # Keep waiting keeps ticket open

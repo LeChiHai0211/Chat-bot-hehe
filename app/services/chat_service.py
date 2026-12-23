@@ -2077,17 +2077,17 @@ class ChatService:
                     )
                     pending_status_out = "closed"
                     pending_reply = (
-                        f"Dạ em đã hủy yêu cầu chờ nhân viên hỗ trợ (Mã: {pending_ho_id}) theo ý anh/chị rồi ạ. "
+                        "Dạ em đã hủy yêu cầu chờ nhân viên hỗ trợ theo ý anh/chị rồi ạ. "
                         "Các thông tin đơn nháp (nếu có) vẫn được giữ nguyên. Anh/chị cần em tư vấn gì tiếp theo ạ?"
                     )
                 elif detect_handoff_keep_waiting(clean_question):
                     pending_reply = (
-                        f"Dạ em vẫn giữ nguyên yêu cầu chờ nhân viên hỗ trợ (Mã: {pending_ho_id}) cho anh/chị ạ. "
+                        "Dạ em vẫn giữ nguyên yêu cầu chờ nhân viên hỗ trợ cho anh/chị ạ. "
                         "Hiện chưa có nhân viên tiếp nhận, trong lúc chờ em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé."
                     )
                 elif detect_ambiguous_handoff_cancel(clean_question):
                     pending_reply = (
-                        f"Dạ anh/chị cho em xác nhận lại: anh/chị muốn hủy yêu cầu chờ nhân viên hỗ trợ (Mã: {pending_ho_id}) "
+                        "Dạ anh/chị cho em xác nhận lại: anh/chị muốn hủy yêu cầu chờ nhân viên hỗ trợ "
                         "hay muốn hủy đơn hàng nháp ạ?"
                     )
                 if pending_reply is not None:
@@ -2140,11 +2140,11 @@ class ChatService:
                     handoff_id = str(ho["id"])
                     if ho.get("duplicate"):
                         answer = (
-                            f"Dạ yêu cầu hỗ trợ của anh/chị (Mã yêu cầu: {handoff_id}) vẫn đang ở trạng thái chờ nhân viên tiếp nhận ạ. "
+                            "Dạ yêu cầu hỗ trợ của anh/chị vẫn đang được chuyển cho nhân viên tiếp nhận ạ. "
                             "Trong lúc chờ, em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé!"
                         )
                     else:
-                        answer = f"{DIRECT_HUMAN_HANDOFF_REPLY} (Mã yêu cầu: {handoff_id})."
+                        answer = DIRECT_HUMAN_HANDOFF_REPLY
                 except Exception:
                     ho_error = "handoff_db_error"
                     logger.exception(
@@ -2164,6 +2164,7 @@ class ChatService:
                     reason=escalation_reason,
                     customer_message=clean_question,
                     recent_rows=recent_rows,
+                    handoff_id=handoff_id,
                 )
                 self.db.append_message(
                     team_id=team_id,
@@ -2189,6 +2190,7 @@ class ChatService:
                     escalated=True,
                     escalation_reason=escalation_reason,
                     handoff_id=handoff_id,
+                    handoff_status="pending_agent" if handoff_id else None,
                     created_at=saved_assistant["created_at"],
                 )
 
@@ -2877,15 +2879,12 @@ class ChatService:
                             reuse_open_pending=True,
                         )
                         handoff_id = str(ho["id"])
-                        handoff_answer = (
-                            f"{decision_res.controlled_fallback_reply} "
-                            f"(Mã yêu cầu: {handoff_id})."
-                        )
+                        handoff_answer = decision_res.controlled_fallback_reply
                         is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
                             handoff_answer, decision_res, query=clean_question
                         )
                         if not is_ho_safe:
-                            handoff_answer = f"{guarded_ho} (Mã yêu cầu: {ho['id']})."
+                            handoff_answer = guarded_ho
                     except Exception:
                         ho_error = "handoff_db_error"
                         logger.exception(
@@ -2913,6 +2912,7 @@ class ChatService:
                         reason=esc_reason,
                         customer_message=clean_question,
                         recent_rows=recent_rows,
+                        handoff_id=handoff_id,
                     )
 
                     self.db.append_message(
@@ -2940,10 +2940,11 @@ class ChatService:
                             else None
                         ),
                         answer=handoff_answer,
-                        sources=sources,
+                        sources=[],
                         escalated=True,
                         escalation_reason=esc_reason,
                         handoff_id=handoff_id,
+                        handoff_status="pending_agent" if handoff_id else None,
                         created_at=saved_assistant["created_at"],
                     )
 
@@ -3332,6 +3333,7 @@ class ChatService:
                     reason=escalation_reason,
                     customer_message=clean_question,
                     recent_rows=recent_rows,
+                    handoff_id=(str(active_ho["id"]) if active_ho else None),
                 )
 
             if answer and self._is_truncated_reply(answer, llm_diag.get("finish_reason")):

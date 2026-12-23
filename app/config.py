@@ -101,6 +101,8 @@ class Settings(BaseSettings):
     page_access_token: str = ""
     verify_token: str = ""
     messenger_app_secret: str = ""
+    messenger_app_id: str = ""
+    staff_messenger_psids: str = ""
     messenger_queue_backend: str = "sqlite"
     messenger_debounce_seconds: float = 3.0
     messenger_max_wait_seconds: float = 8.0

@@ -290,8 +290,78 @@ def build_escalation_summary(
     return summary
 
 
+def parse_staff_messenger_psids(raw_psids: str) -> list[str]:
+    """Parse comma/semicolon-separated Messenger PSIDs configured for staff notifications."""
+    if not raw_psids:
+        return []
+    seen: list[str] = []
+    for part in re.split(r"[,;\s]+", raw_psids.strip()):
+        clean = part.strip()
+        if clean and clean not in seen:
+            seen.append(clean)
+    return seen
+
+
+def notify_staff_via_messenger(
+    settings: Settings,
+    *,
+    handoff_id: str | None,
+    user_id: str,
+    conversation_id: str,
+    channel: str,
+    reason_label: str,
+    customer_message: str,
+) -> tuple[int, str | None]:
+    """Send a handoff alert to all configured STAFF_MESSENGER_PSIDS via Graph API.
+
+    Returns ``(sent_count, last_error)``. Never raises so customer replies are never blocked.
+    """
+    staff_psids = parse_staff_messenger_psids(getattr(settings, "staff_messenger_psids", ""))
+    token = (getattr(settings, "page_access_token", "") or "").strip()
+    if not staff_psids or not token:
+        return 0, None
+
+    from app.services.integrations import messenger as messenger_mod
+
+    ho_ref = handoff_id or "(chưa có mã)"
+    snippet = " ".join((customer_message or "").split())[:260]
+    alert_text = (
+        f"[CẦN HỖ TRỢ] {reason_label}\n"
+        f"- Mã phiếu: {ho_ref}\n"
+        f"- Khách hàng: {user_id} ({channel})\n"
+        f"- Nội dung: {snippet}\n\n"
+        "Anh/chị vào Facebook Page Inbox trả lời (AI sẽ tự dừng), "
+        f"hoặc nhắn lệnh tại đây:\n/nhan {ho_ref}\n/tl {ho_ref} <nội dung>\n/dong {ho_ref}"
+    )
+
+    sent = 0
+    last_err: str | None = None
+    for psid in staff_psids:
+        try:
+            resp = messenger_mod.requests.post(
+                messenger_mod.GRAPH_MESSAGES_URL,
+                params={"access_token": token},
+                json={
+                    "messaging_type": "RESPONSE",
+                    "recipient": {"id": psid},
+                    "message": {"text": alert_text},
+                },
+                headers={"Content-Type": "application/json"},
+                timeout=10,
+            )
+            if getattr(resp, "status_code", 0) == 200:
+                sent += 1
+            else:
+                last_err = f"status={getattr(resp, 'status_code', 'unknown')}: {str(getattr(resp, 'text', ''))[:160]}"
+                logger.warning("Failed notifying staff PSID=%s via Messenger: %s", psid, last_err)
+        except Exception as exc:
+            last_err = str(exc)
+            logger.warning("Exception notifying staff PSID=%s via Messenger: %s", psid, exc)
+    return sent, last_err
+
+
 class EscalationService:
-    """Coordinates cooldown deduplication, Google Sheet sync, and SQLite persistence."""
+    """Coordinates cooldown deduplication, Google Sheet sync, Messenger staff alerts, and SQLite persistence."""
 
     def __init__(self, db: Database, settings: Settings) -> None:
         self.db = db
@@ -307,8 +377,9 @@ class EscalationService:
         customer_message: str,
         recent_rows: list[dict[str, Any]],
         channel: str | None = None,
+        handoff_id: str | None = None,
     ) -> dict[str, Any]:
-        """Deduplicate within cooldown window, sync to Google Sheet, and store in SQLite."""
+        """Deduplicate within cooldown window, sync to Google Sheet (Method 1), notify staff on Messenger (Method 2), and store in SQLite."""
         cooldown_minutes = max(0, int(self.settings.escalation_cooldown_minutes))
         if cooldown_minutes > 0:
             since_iso = (
@@ -329,12 +400,15 @@ class EscalationService:
                     conversation_id,
                     reason,
                 )
-                return {"deduplicated": True, "sheet_synced": False}
+                return {"deduplicated": True, "sheet_synced": False, "messenger_notified": 0}
 
         resolved_channel = detect_channel(conversation_id, explicit_channel=channel)
         reason_label = REASON_LABELS.get(reason, reason)
         summary = build_escalation_summary(customer_message, recent_rows)
+        if handoff_id:
+            summary = f"[{handoff_id}] {summary}"
 
+        # Method 1: Append to Google Sheet ('Cần hỗ trợ' tab)
         try:
             sheet_synced, sheet_error = append_support_request_to_sheet(
                 self.settings,
@@ -347,6 +421,17 @@ class EscalationService:
         except Exception as exc:
             logger.exception("Unexpected error syncing support escalation to Google Sheet")
             sheet_synced, sheet_error = False, str(exc)
+
+        # Method 2: Push instant alert to configured STAFF_MESSENGER_PSIDS
+        messenger_notified, messenger_error = notify_staff_via_messenger(
+            self.settings,
+            handoff_id=handoff_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            channel=resolved_channel,
+            reason_label=reason_label,
+            customer_message=customer_message,
+        )
 
         record = self.db.create_support_escalation(
             team_id=team_id,
@@ -363,5 +448,7 @@ class EscalationService:
             "deduplicated": False,
             "sheet_synced": sheet_synced,
             "sheet_error": sheet_error,
+            "messenger_notified": messenger_notified,
+            "messenger_error": messenger_error,
             "record": record,
         }
