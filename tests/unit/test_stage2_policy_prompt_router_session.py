@@ -128,8 +128,9 @@ def test_teencode_normalization_and_product_understanding(tmp_path: Path) -> Non
     assert ch2 is True
     assert "chuyển khoản" in n2.lower() and "số tài khoản" in n2.lower()
     d2 = de.decide(team_id="dtfood", query=n2, pu_res=pu.understand(team_id="dtfood", query=n2), rag_docs=rag.search("dtfood", n2, k=4))
-    assert d2.decision == "ANSWER"
-    assert "56766666678" in "\n".join(d2.verified_facts)
+    assert d2.decision == "HANDOFF"
+    assert "56766666678" not in d2.controlled_fallback_reply
+    assert "114808088888" not in d2.controlled_fallback_reply
 
     n3, ch3 = normalize_query_abbreviations("be 10th uong dc k")
     assert ch3 is True
@@ -148,7 +149,7 @@ def test_intent_aware_fallback_and_non_destructive_conflict_repair() -> None:
         intents=["payment_legal_b2b"],
         query="Chuyển khoản vào STK Vietcombank hay Vietinbank?",
     )
-    assert "56766666678" in fb_bank and "114808088888" in fb_bank
+    assert "56766666678" not in fb_bank and "114808088888" not in fb_bank and "0833.41.6868" in fb_bank
 
     fb_priv = ResponseGuardrail.build_intent_aware_fallback(
         intents=["privacy"],
@@ -171,11 +172,12 @@ def test_intent_aware_fallback_and_non_destructive_conflict_repair() -> None:
         "Dạ bên em có hai STK: Vietcombank 56766666678 (Công ty Cổ phần DT Food) và "
         "Vietinbank 114808088888 (Công ty TNHH DT Food)."
     )
-    repaired = ResponseGuardrail.validate(parallel_reply, conflict_dec, query="ck stk nao")
-    assert repaired.is_safe is True
-    assert repaired.repaired is True
-    assert repaired.final_reply.startswith(parallel_reply)
-    assert "đồng bộ" in repaired.final_reply and "0833.41.6868" in repaired.final_reply
+    blocked_stk = ResponseGuardrail.validate(parallel_reply, conflict_dec, query="ck stk nao")
+    assert blocked_stk.is_safe is False
+    assert "SENSITIVE_BANK_INFO_FORBIDDEN" in blocked_stk.violation_codes
+    assert "56766666678" not in blocked_stk.final_reply
+    assert "114808088888" not in blocked_stk.final_reply
+    assert "0833.41.6868" in blocked_stk.final_reply
 
     refund_reply = "Dạ thời gian hoàn tiền có hai mốc là 3–5 ngày làm việc và 07 ngày làm việc."
     ref_rep = ResponseGuardrail.validate(refund_reply, conflict_dec, query="hoan tien bao lau")

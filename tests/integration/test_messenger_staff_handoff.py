@@ -695,3 +695,72 @@ def test_multi_address_order_sequential_guide_and_gift_list_handoff(
         assert len(sent_payloads) == 1
         assert len(sheet_calls) == 1
         assert "[CẦN HỖ TRỢ]" in sent_payloads[0]["message"]["text"]
+
+
+def test_sensitive_bank_transfer_handoff_never_leaks_account_number(
+    make_settings,
+    fake_embeddings,
+    monkeypatch,
+) -> None:
+    """Asking for bank account/transfer details MUST hand off to staff without leaking STKs or bank names;
+    merely stating 'chuyển khoản' during checkout MUST NOT false-positive as a bank-details handoff."""
+    from app.services.consultation.decision_engine import ResponseDecisionEngine
+
+    # Checkout payment method declaration is NOT a sensitive bank-details query
+    needs_checkout = ResponseDecisionEngine._detect_query_needs(
+        "Lan, 0399181878, 12 Trần Phú Nha Trang, chuyển khoản"
+    )
+    assert needs_checkout["wants_bank_transfer_details"] is False
+
+    # Explicit bank-details query IS detected
+    needs_bank = ResponseDecisionEngine._detect_query_needs(
+        "Cho mình xin số tài khoản ngân hàng để chuyển khoản"
+    )
+    assert needs_bank["wants_bank_transfer_details"] is True
+
+    sent_payloads: list[dict[str, Any]] = []
+    sheet_calls: list[dict[str, Any]] = []
+
+    def _fake_post(url, params=None, json=None, headers=None, timeout=15):
+        sent_payloads.append(json or {})
+        return _FakeGraphResp(message_id=f"mid.bk.{len(sent_payloads)}")
+
+    def _fake_sheet(settings, **kwargs):
+        sheet_calls.append(kwargs)
+        return True, ""
+
+    monkeypatch.setattr("app.services.integrations.messenger.requests.post", _fake_post)
+    monkeypatch.setattr("app.services.escalation_service.append_support_request_to_sheet", _fake_sheet)
+
+    settings = make_settings(
+        enable_messenger=True,
+        page_access_token="page-tok",
+        staff_messenger_psids="staff_psid_1",
+        enable_google_sheet=True,
+    )
+    app = create_app(settings=settings, embeddings=fake_embeddings, llm=FakeToolCallingChatModel())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/chat",
+            json={
+                "user_id": "u_bank_q",
+                "conversation_id": "fb:u_bank_q",
+                "question": "Cho mình xin số tài khoản ngân hàng để chuyển khoản",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["escalated"] is True
+        assert body["handoff_id"] is not None and body["handoff_id"].startswith("HO-")
+        assert body["handoff_status"] == "pending_agent"
+        ans = body["answer"]
+        assert "56766666678" not in ans
+        assert "114808088888" not in ans
+        assert "vietcombank" not in ans.lower()
+        assert "vietinbank" not in ans.lower()
+        assert "HO-" not in ans
+        assert "0833.41.6868" in ans
+        assert ans.count("chuyển cho nhân viên") == 1
+        assert len(sent_payloads) == 1
+        assert len(sheet_calls) == 1
+        assert "[CẦN HỖ TRỢ]" in sent_payloads[0]["message"]["text"]

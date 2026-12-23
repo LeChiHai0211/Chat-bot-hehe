@@ -107,13 +107,16 @@ def test_promo_and_legal_entity_guardrail_with_strict_controls() -> None:
     )
     assert ok_b2b.is_safe, f"Unexpected violations: {ok_b2b.violation_codes}"
 
-    # Allowed transparent dual-entity / dual-bank explanation
-    ok_bank = ResponseGuardrail.validate(
+    # Sensitive bank account numbers MUST be blocked and handed off to human staff
+    blocked_bank = ResponseGuardrail.validate(
         "Dạ hiện hai nguồn website và bảng giá đang đồng bộ thông tin: STK VCB 56766666678 (Công ty Cổ phần DT Food) và STK Vietinbank 114808088888 (Công ty TNHH DT Food).",
         policy_decision,
         query="Chuyển khoản vào Vietcombank hay Vietinbank?",
     )
-    assert ok_bank.is_safe, f"Unexpected violations: {ok_bank.violation_codes}"
+    assert not blocked_bank.is_safe
+    assert "SENSITIVE_BANK_INFO_FORBIDDEN" in blocked_bank.violation_codes
+    assert "56766666678" not in blocked_bank.final_reply
+    assert "114808088888" not in blocked_bank.final_reply
 
     # Control 1: Fabricated promo / discount MUST still be blocked
     bad_promo = ResponseGuardrail.validate(
@@ -173,9 +176,15 @@ def test_adversarial_routing_and_real_complaint_handoff_controls(tmp_path: Path)
     assert d12.decision == "ANSWER"
     assert d12.reason == "policy_grounded_in_rag"
 
-    # Q13, Q14, Q15 -> policy_grounded_in_rag with key contact/bank facts
+    # Q13 -> HANDOFF to human staff without leaking bank account numbers
+    q13 = "Mình muốn chuyển khoản trước để lấy hàng. Cho mình hỏi chuyển vào STK Vietcombank hay Vietinbank? Sao chỗ ghi Công ty Cổ phần DT Food, chỗ lại ghi Công ty TNHH DT Food vậy?"
+    d13 = de.decide(team_id="dtfood", query=q13, pu_res=pu.understand(team_id="dtfood", query=q13), rag_docs=rag.search("dtfood", q13, k=4))
+    assert d13.decision == "HANDOFF"
+    assert "56766666678" not in d13.controlled_fallback_reply
+    assert "114808088888" not in d13.controlled_fallback_reply
+
+    # Q14, Q15 -> policy_grounded_in_rag with key contact facts
     for q, expected_token in (
-        ("Mình muốn chuyển khoản trước để lấy hàng. Cho mình hỏi chuyển vào STK Vietcombank hay Vietinbank? Sao chỗ ghi Công ty Cổ phần DT Food, chỗ lại ghi Công ty TNHH DT Food vậy?", "56766666678"),
         ("Mình muốn làm Đại lý cấp 1 ở Đà Nẵng, cho mình xin bảng chiết khấu bậc thang và quy định giá bán tối thiểu (MAP) trên Shopee để mình không bị cắt hàng.", "map"),
         ("Mình không muốn nhận tin nhắn khuyến mãi nữa và yêu cầu xóa toàn bộ thông tin cá nhân của mình khỏi hệ thống DT Food thì làm cách nào?", "info@dtvietnam.com"),
     ):

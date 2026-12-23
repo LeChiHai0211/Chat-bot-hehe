@@ -2595,6 +2595,13 @@ class ChatService:
                             addr = str(args.get("address", "")).strip()
                             pay = str(args.get("payment_method", "")).strip() or "Theo thỏa thuận"
                             total = str(args.get("total_amount", "")).strip()
+                            pay_ascii = strip_vietnamese_accents(pay).lower()
+                            bank_transfer_note = (
+                                "\nVì anh/chị chọn hình thức Chuyển khoản, nhân viên DT Food sẽ trực tiếp gửi đúng thông tin "
+                                "tài khoản ngân hàng xác nhận cho anh/chị để đảm bảo an toàn giao dịch ạ."
+                                if ("chuyen khoan" in pay_ascii or pay_ascii == "ck")
+                                else ""
+                            )
                             confirm_answer = (
                                 "Dạ em đã ghi nhận đơn hàng của anh/chị vào hệ thống thành công rồi ạ!\n\n"
                                 f"- Sản phẩm: {prod} (SL: {qty})\n"
@@ -2602,7 +2609,8 @@ class ChatService:
                                 f"- Địa chỉ: {addr}\n"
                                 f"- Thanh toán: {pay}\n"
                                 f"- Tổng tiền: {total}\n\n"
-                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị. "
+                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị."
+                                f"{bank_transfer_note} "
                                 "Em cảm ơn anh/chị đã tin tưởng ủng hộ shop ạ!"
                             )
                         elif tool_output.startswith("LỖI HỆ THỐNG"):
@@ -3091,7 +3099,7 @@ class ChatService:
                     )
                 else:
                     needs = ResponseDecisionEngine._detect_query_needs(effective_query)
-                    if needs["wants_human"] or needs["is_complaint"]:
+                    if needs["wants_human"] or needs["is_complaint"] or needs["wants_bank_transfer_details"]:
                         decision_res = self.decision_engine.decide(
                             team_id=team_id,
                             query=effective_query,
