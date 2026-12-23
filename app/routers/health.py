@@ -58,6 +58,7 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     if settings is not None:
         faiss_path = Path(settings.faiss_dir)
         checks["faiss_storage"] = {"ready": faiss_path.exists() or faiss_path.parent.exists()}
+        checks["litestream"] = settings.litestream_status()
     else:
         checks["faiss_storage"] = {"ready": False}
         ready = False

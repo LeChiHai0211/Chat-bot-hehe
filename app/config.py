@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import field_validator, model_validator
@@ -134,6 +135,65 @@ class Settings(BaseSettings):
     keepalive_timeout_seconds: float = 10.0
     keepalive_retry_delay_seconds: float = 3.0
     render_external_url: str = ""
+
+    litestream_enabled: str = "auto"
+    litestream_bucket: str = ""
+    litestream_endpoint: str = ""
+    r2_account_id: str = ""
+    litestream_region: str = "auto"
+    litestream_path: str = "chatbot.db"
+    litestream_access_key_id: str = ""
+    litestream_secret_access_key: str = ""
+    litestream_sync_interval: str = "1s"
+    litestream_active: bool = False
+
+    @field_validator("litestream_enabled", mode="before")
+    @classmethod
+    def normalize_litestream_enabled(cls, value: object) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        normalized = "" if value is None else str(value).strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return "true"
+        if normalized in {"false", "0", "no", "off"}:
+            return "false"
+        if normalized in {"", "auto"}:
+            return "auto"
+        raise ValueError(
+            f"Invalid LITESTREAM_ENABLED value {value!r}; expected auto, true, or false."
+        )
+
+    def resolved_litestream_endpoint(self) -> str:
+        """Return the effective S3-compatible Litestream endpoint URL."""
+        explicit = self.litestream_endpoint.strip()
+        if explicit:
+            return explicit
+        account_id = self.r2_account_id.strip()
+        if account_id:
+            return f"https://{account_id}.r2.cloudflarestorage.com"
+        return ""
+
+    def litestream_configured(self) -> bool:
+        """Return True when all required Litestream R2/S3 settings are present."""
+        return bool(
+            self.litestream_bucket.strip()
+            and self.resolved_litestream_endpoint()
+            and self.litestream_access_key_id.strip()
+            and self.litestream_secret_access_key.strip()
+        )
+
+    def litestream_status(self) -> dict[str, Any]:
+        """Return non-sensitive Litestream configuration and runtime status."""
+        return {
+            "enabled_mode": self.litestream_enabled,
+            "configured": self.litestream_configured(),
+            "active": bool(self.litestream_active),
+            "bucket_configured": bool(self.litestream_bucket.strip()),
+            "endpoint_configured": bool(self.resolved_litestream_endpoint()),
+            "region": self.litestream_region.strip() or "auto",
+            "path": self.litestream_path.strip() or "chatbot.db",
+            "sync_interval": self.litestream_sync_interval.strip() or "1s",
+        }
 
     @field_validator("keepalive_enabled", mode="before")
     @classmethod
