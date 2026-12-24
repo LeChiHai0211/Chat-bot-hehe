@@ -354,15 +354,23 @@ def create_messenger_router(
     queue_worker_getter: Any = None,
 ) -> APIRouter:
     """Create Facebook Messenger webhook router with HMAC verification, persistent queue, and staff handoff controls."""
-    router = APIRouter(tags=["Messenger"])
+    router = APIRouter(tags=["Messenger Webhook"])
     app_secret = settings.messenger_app_secret.strip()
     if not app_secret:
         logger.warning(
             "MESSENGER_APP_SECRET is not set; Messenger webhook POST signatures will not be verified"
         )
 
-    @router.get("/webhook")
-    @router.get("/webhook/messenger")
+    @router.get(
+        "/webhook",
+        summary="Xác minh webhook Messenger",
+        description="Endpoint xác thực token (`hub.verify_token`) với Meta khi đăng ký webhook cho Facebook Page.",
+    )
+    @router.get(
+        "/webhook/messenger",
+        summary="Xác minh webhook Messenger (đường dẫn phụ)",
+        description="Bí danh của `GET /webhook` dùng để xác thực token với Meta khi cấu hình webhook Facebook Messenger.",
+    )
     async def verify_webhook(request: Request) -> Response:
         params = request.query_params
         if (
@@ -373,8 +381,16 @@ def create_messenger_router(
             return Response(content=params.get("hub.challenge", ""), media_type="text/plain")
         raise HTTPException(status_code=403, detail="Verification token mismatch")
 
-    @router.post("/webhook")
-    @router.post("/webhook/messenger")
+    @router.post(
+        "/webhook",
+        summary="Nhận sự kiện tin nhắn Messenger",
+        description="Tiếp nhận webhook POST từ Facebook Messenger, kiểm tra chữ ký `X-Hub-Signature-256`, xử lý lệnh nhân viên và đưa tin nhắn vào hàng đợi SQLite.",
+    )
+    @router.post(
+        "/webhook/messenger",
+        summary="Nhận sự kiện tin nhắn Messenger (đường dẫn phụ)",
+        description="Bí danh của `POST /webhook` để tiếp nhận tin nhắn và sự kiện echo từ Facebook Messenger.",
+    )
     async def handle_messages(request: Request) -> Response:
         raw_body = await request.body()
         if app_secret:
