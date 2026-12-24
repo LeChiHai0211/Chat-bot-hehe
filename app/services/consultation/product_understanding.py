@@ -112,10 +112,34 @@ class ProductEntityExtractor:
         elif "baby joy" in ascii_lower:
             product_line = "Baby Joy"
 
-        # Distinguish raw material vs finished product carefully.
-        # Use accented raw text first so "thố" (finished bowl) is never confused with "thô" (raw).
         raw_lower = raw.lower()
-        has_accented_tho_bowl = bool(re.search(r"\bthố\b", raw_lower))
+        has_vi_accents = raw_lower != ascii_lower
+
+        # Strip non-packaging Vietnamese idioms BEFORE both kind_hint and package_form detection
+        # so "nước lọc", "hợp lý", "bị hư", "thở dài", "cháy túi" never trigger false packaging/kind signals.
+        non_pkg_idioms_ascii = (
+            "nuoc loc", "loc nuoc", "chay tui", "tui tien", "phu hop", "hop ly",
+            "hop tac", "hop mat", "hop dong", "hop le", "goi dien", "goi lai",
+            "goi cho", "bi hu", "hu hong", "hu hai", "tho dai", "tho o", "tho than",
+        )
+        cleaned_raw_for_pkg = raw_lower
+        cleaned_ascii_for_pkg = ascii_lower
+        for idiom in non_pkg_idioms_ascii:
+            if idiom in cleaned_ascii_for_pkg:
+                cleaned_ascii_for_pkg = re.sub(rf"\b{re.escape(idiom)}\b", " ", cleaned_ascii_for_pkg)
+        if has_vi_accents:
+            for idiom_vi in (
+                "nước lọc", "lọc nước", "cháy túi", "túi tiền", "phù hợp", "hợp lý",
+                "hợp tác", "họp mặt", "hợp đồng", "hợp lệ", "gọi điện", "gọi lại",
+                "gọi cho", "bị hư", "hư hỏng", "hư hại", "thở dài", "thờ ơ", "thở than",
+            ):
+                if idiom_vi in cleaned_raw_for_pkg:
+                    cleaned_raw_for_pkg = re.sub(rf"\b{re.escape(idiom_vi)}\b", " ", cleaned_raw_for_pkg)
+
+        # Distinguish raw material vs finished product carefully.
+        # Use accented raw text first so "thố" (finished bowl) is never confused with "thô" (raw),
+        # and "lọc" / "hư" are never confused with "lốc" / "hũ".
+        has_accented_tho_bowl = bool(re.search(r"\bthố\b", cleaned_raw_for_pkg))
         has_accented_tho_raw = bool(re.search(r"\bthô\b", raw_lower)) or any(
             m in raw_lower for m in ("yến tổ", "tổ yến thô", "tổ yến khô", "nguyên liệu thô")
         )
@@ -129,11 +153,16 @@ class ProductEntityExtractor:
             "hop qua", "thach",
         )
         has_weight_or_vol = bool(re.search(r"\b\d+\s*(ml|g|gr|kg)\b", ascii_lower))
+        has_pkg_finished_token = (
+            bool(re.search(r"\b(?:hũ|chén|lốc|log)\b", cleaned_raw_for_pkg))
+            if has_vi_accents
+            else bool(re.search(r"\b(?:hu|chen|loc|log)\b", cleaned_ascii_for_pkg))
+        )
         has_finished_signal = (
             has_accented_tho_bowl
             or any(m in ascii_lower for m in finished_markers)
-            or bool(re.search(r"\b(hu|chen|loc)\b", ascii_lower))
-            or (bool(re.search(r"\btho\b", ascii_lower)) and has_weight_or_vol and not has_accented_tho_raw)
+            or has_pkg_finished_token
+            or (bool(re.search(r"\btho\b", cleaned_ascii_for_pkg)) and has_weight_or_vol and not has_accented_tho_raw)
         )
 
         kind_hint: str | None = None
@@ -152,18 +181,32 @@ class ProductEntityExtractor:
         )
 
         package_form: str | None = None
-        if re.search(r"\btho\b", ascii_lower):
-            package_form = "thố"
-        elif re.search(r"\bhu\b", ascii_lower):
-            package_form = "hũ"
-        elif re.search(r"\bchen\b", ascii_lower):
-            package_form = "chén"
-        elif re.search(r"\b(loc|log)\b", ascii_lower):
-            package_form = "lốc"
-        elif "hop qua" in ascii_lower or re.search(r"\bhop\b", ascii_lower):
-            package_form = "hộp"
-        elif re.search(r"\b(tui|goi)\b", ascii_lower):
-            package_form = "túi/gói"
+        if has_vi_accents:
+            if re.search(r"\bthố\b", cleaned_raw_for_pkg):
+                package_form = "thố"
+            elif re.search(r"\bhũ\b", cleaned_raw_for_pkg):
+                package_form = "hũ"
+            elif re.search(r"\bchén\b", cleaned_raw_for_pkg):
+                package_form = "chén"
+            elif re.search(r"\b(?:lốc|log)\b", cleaned_raw_for_pkg):
+                package_form = "lốc"
+            elif "hộp quà" in cleaned_raw_for_pkg or re.search(r"\bhộp\b", cleaned_raw_for_pkg):
+                package_form = "hộp"
+            elif re.search(r"\b(?:túi|gói)\b", cleaned_raw_for_pkg):
+                package_form = "túi/gói"
+        else:
+            if re.search(r"\btho\b", cleaned_ascii_for_pkg):
+                package_form = "thố"
+            elif re.search(r"\bhu\b", cleaned_ascii_for_pkg):
+                package_form = "hũ"
+            elif re.search(r"\bchen\b", cleaned_ascii_for_pkg):
+                package_form = "chén"
+            elif re.search(r"\b(loc|log)\b", cleaned_ascii_for_pkg):
+                package_form = "lốc"
+            elif "hop qua" in cleaned_ascii_for_pkg or re.search(r"\bhop\b", cleaned_ascii_for_pkg):
+                package_form = "hộp"
+            elif re.search(r"\b(tui|goi)\b", cleaned_ascii_for_pkg):
+                package_form = "túi/gói"
 
         # Strict separation of volume (ml) and weight (g/gr/kg)
         vol_m = re.search(r"\b(\d+)\s*ml\b", ascii_lower)
@@ -181,7 +224,17 @@ class ProductEntityExtractor:
             r"\bbe\b(?!\s+(?:vo|nap|chai|hu|ly|chen|coc|hop)\b)", ascii_lower
         ):
             target_audience = "trẻ em"
-        elif any(k in ascii_lower for k in ("khong duong", "tieu duong", "an kieng", "giam can", "giu dang", "it duong")):
+        elif (
+            any(
+                k in ascii_lower
+                for k in (
+                    "khong duong", "k dug", "tieu duong", "tieu dg", "an kieng", "giam can", "giu dang",
+                    "it duong", "tap gym", "giam mo", "eat clean", "keto", "low carb",
+                    "sugar free", "sugar-free", "no sugar", "diabetic", "diabetes", "weight loss", "diet",
+                )
+            )
+            or bool(re.search(r"\bgym\b", ascii_lower))
+        ):
             target_audience = "không đường / ăn kiêng"
         elif any(
             k in ascii_lower
@@ -199,6 +252,8 @@ class ProductEntityExtractor:
             )
         ):
             target_audience = "bồi bổ / mới ốm dậy"
+        elif re.search(r"\b(?:ca gia dinh|gia dinh|ca nha|moi lua tuoi)\b", ascii_lower):
+            target_audience = "cả gia đình"
 
         upgrade_hint: str | None = None
         if any(k in ascii_lower for k in ("cao cap", "thuong hang", "tot hon", "xin hon")):
@@ -210,7 +265,7 @@ class ProductEntityExtractor:
             if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", ascii_lower)
         )
 
-        tokens = re.findall(r"[^\W_]+", ascii_lower)
+        tokens = re.findall(r"[^\W_]+", cleaned_ascii_for_pkg)
         keywords = tuple(
             tok for tok in tokens
             if len(tok) >= 2 and tok not in cls._STOPWORDS
@@ -310,7 +365,8 @@ class AliasMatcher:
                 for s in syns:
                     expanded_terms.update(re.findall(r"[^\W_]+", s))
 
-        # Build team vocabulary for light typo correction (from primary names/SKUs/lines/aliases + descriptions)
+        # Build team vocabulary for light typo correction (STRICTLY from primary names/SKUs/lines/aliases,
+        # never from incidental description prose which collides with everyday Vietnamese words).
         vocab: set[str] = set()
         cand_primary_tokens: list[set[str]] = []
         cand_desc_tokens: list[set[str]] = []
@@ -323,12 +379,19 @@ class AliasMatcher:
             d_toks = set(re.findall(r"[^\W_]+", desc_hay))
             cand_primary_tokens.append(p_toks)
             cand_desc_tokens.append(d_toks)
-            vocab.update(t for t in (p_toks | d_toks) if len(t) >= 3)
+            vocab.update(t for t in p_toks if len(t) >= 3)
 
+        fuzzy_skip_words = {
+            "chua", "chieu", "sang", "trua", "ngay", "khong", "duoc", "cung",
+            "nhung", "nguoi", "thang", "nuoc", "trong", "ngoai", "truoc",
+            "tranh", "truc", "tiep", "lanh", "nang", "chay", "dung", "uong",
+            "thich", "muon", "dang", "phai", "khac", "nhieu", "chut", "thoi",
+            "khoan", "them", "cong", "hanh", "giao", "hang", "shop", "khach",
+        }
         corrected_terms = set(expanded_terms)
         for tok in expanded_terms:
-            if len(tok) >= 4 and tok not in vocab:
-                close = get_close_matches(tok, vocab, n=1, cutoff=0.80)
+            if len(tok) >= 4 and tok not in vocab and tok not in fuzzy_skip_words:
+                close = get_close_matches(tok, vocab, n=1, cutoff=0.82)
                 if close:
                     corrected_terms.add(close[0])
 
@@ -406,12 +469,22 @@ class AliasMatcher:
                         # Generic policy/commerce terms that appear incidentally in product descriptions
                         "chinh", "sach", "hang", "giao", "kiem", "van", "chuyen",
                         "doi", "tra", "thanh", "toan", "cod", "ship", "freeship", "bao", "hanh",
+                        # Everyday time, weather, sensory, motion, storage, and generic prose words
+                        "sang", "trua", "chieu", "toi", "gio", "dau", "cuoi", "day",
+                        "an", "uong", "chua", "chuan", "nang", "anh", "tranh", "truc", "tiep",
+                        "lanh", "mat", "nong", "am", "kho", "rao", "ngon", "ngot", "thom",
+                        "mem", "gion", "tuoi", "cu", "het", "xong", "roi", "chay", "tui",
+                        "nuoc", "loc", "nha", "cua", "ghe", "qua", "len", "xuong", "di", "ve",
+                        "den", "nhung", "cac", "mot", "hai", "bon", "nam", "sau", "bay", "tam",
+                        "chin", "muoi", "quan", "huong", "dan", "cach", "pha", "che", "bien",
+                        "khach", "shop", "thoi", "gian", "thuc", "pham", "cong", "ty", "san",
+                        "xuat", "viet", "khanh", "hoa", "trang",
                     }
                     meaningful_d = {t for t in d_overlap if len(t) >= 3 and t not in desc_stopwords}
                     if not meaningful_d:
                         continue
                     d_ratio = len(meaningful_d) / max(1, len(corrected_terms))
-                    if not reasons and len(corrected_terms) >= 2 and (len(meaningful_d) < 2 or d_ratio < 0.35):
+                    if not reasons and len(corrected_terms) >= 2 and (len(meaningful_d) < 2 or d_ratio < 0.45):
                         continue
                     score += 0.25 * d_ratio
                     reasons.append(f"desc_tokens:{','.join(sorted(meaningful_d))}")
@@ -563,6 +636,17 @@ class AttributeMatcher:
                             c.score += 0.25
                         c.matched_reasons.append(f"audience:{entities.target_audience}")
                     filtered = gift_box_matches
+            elif entities.target_audience == "cả gia đình":
+                family_matches = [
+                    c for c in filtered
+                    if "yen" in strip_vietnamese_accents(f"{c.name} {c.category}").lower()
+                    and c.product_kind == "finished_product"
+                ]
+                if family_matches:
+                    for c in family_matches:
+                        c.score += 0.20
+                        c.matched_reasons.append(f"audience:{entities.target_audience}")
+                    filtered = family_matches
             else:
                 aud_map = {
                     "trẻ em": ("tre em", "sua yen", "baby"),
@@ -926,7 +1010,7 @@ class ProductUnderstandingService:
                 )
             )
             if (not pool and (entities.package_form or entities.volume_ml or entities.weight_g or entities.target_audience or entities.product_kind_hint)) or (
-                pool_is_desc_only and entities.target_audience in {"quà biếu", "bồi bổ / mới ốm dậy", "không đường / ăn kiêng", "trẻ em"}
+                pool_is_desc_only and entities.target_audience in {"quà biếu", "bồi bổ / mới ốm dậy", "không đường / ăn kiêng", "trẻ em", "cả gia đình"}
             ):
                 pool = list(all_products)
 

@@ -584,22 +584,60 @@ def is_target_total_quantity_query(query: str) -> bool:
     return has_target_total and asks_buy_qty
 
 
+_QTY_UNIT_PAT = r"(?:tho|hu|chen|loc|log|hop|goi|tui|chai|thung|sp|san pham|phan|combo|box|boxes|jar|jars|pack|packs|case|cases|bottle|bottles)"
+
+
+def has_negative_quantity_query(query: str) -> bool:
+    """Return True when the customer supplies a negative quantity tied to a unit or buy verb (e.g. 'mua -3 hũ')."""
+    from app.services.rag_service import strip_vietnamese_accents
+
+    ascii_lower = strip_vietnamese_accents(query or "").lower()
+    return bool(
+        re.search(rf"(?:^|[\s(])-\s*\d+(?:[.,]\d+)?\s*{_QTY_UNIT_PAT}\b", ascii_lower)
+        or re.search(r"\b(?:mua|dat|lay|order|buy)\s+-\s*\d+", ascii_lower)
+    )
+
+
 def extract_requested_quantity(query: str) -> int | None:
     """Extract requested item quantity (e.g. '7 thố', 'mua 7') ignoring weight/volume units."""
     from app.services.rag_service import strip_vietnamese_accents
 
     ascii_lower = strip_vietnamese_accents(query or "").lower()
+    unit_pat = _QTY_UNIT_PAT
+
     # Do not treat reversed promo verification phrasing (e.g. "tang 7 mua 1 dung ko") as a purchase quantity.
     if re.search(r"\btang\s+\d{1,3}\s+mua\s+\d{1,3}\b", ascii_lower):
         return None
+    # Reject negative quantities tied to a unit or buy verb (e.g. "mua -3 hũ").
+    if has_negative_quantity_query(query):
+        return None
+    # Reject fractional/decimal quantities tied to a unit or buy verb (e.g. "mua 1.5 hộp").
+    if re.search(rf"\b\d+[.,]\d+\s*{unit_pat}\b", ascii_lower) or re.search(
+        r"\b(?:mua|dat|lay|order|buy)\s+\d+[.,]\d+\b", ascii_lower
+    ):
+        return None
+    # Prefer explicit final additive total (e.g. "6 hũ cộng thêm 1 hũ nữa là 7 hũ thì được tặng mấy")
+    # while ignoring gift-inclusive totals such as "mua 7 tặng 1 là 8 hũ".
+    if any(k in ascii_lower for k in ("cong them", "them ", "tong cong", "tong la", "tong ", "+")):
+        m_total = re.search(
+            rf"\b(?:la|tong(?:\s+cong)?|thanh)\s+(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b",
+            ascii_lower,
+        )
+        if m_total and not re.search(r"\btang\s+\d", ascii_lower[: m_total.start()]):
+            total_qty = int(m_total.group(1))
+            return total_qty if total_qty > 0 else None
+
     m_unit = re.search(
-        r"\b(\d{1,4})\s*(?:tho|hu|chen|loc|log|hop|goi|tui|chai|thung|sp|san pham|phan|combo)\b",
+        rf"(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b",
         ascii_lower,
     )
     if m_unit:
         qty = int(m_unit.group(1))
         return qty if qty > 0 else None
-    m_buy = re.search(r"\b(?:mua|dat|lay)\s+(\d{1,4})\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd)\b)", ascii_lower)
+    m_buy = re.search(
+        r"\b(?:mua|dat|lay|order|buy)\s+(?<![\d.,\-+])(\d{1,4})(?![.,]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd)\b)",
+        ascii_lower,
+    )
     if m_buy:
         qty = int(m_buy.group(1))
         return qty if qty > 0 else None
