@@ -9,10 +9,14 @@ from fastapi import APIRouter, Request, Response
 
 from app.services.integrations.google_sheet import get_google_sheet_credentials_status
 
-router = APIRouter(tags=["Health"])
+router = APIRouter(tags=["Sức khỏe hệ thống"])
 
 
-@router.get("/")
+@router.get(
+    "/",
+    summary="Thông tin tổng quan API",
+    description="Trả về tên ứng dụng, phiên bản hiện tại cùng đường dẫn tới tài liệu API, health check và script nhúng widget.",
+)
 async def root_info(request: Request) -> dict[str, str]:
     settings = getattr(request.app.state, "settings", None)
     app_name = settings.app_name if settings is not None else "DT Chatbot API"
@@ -25,13 +29,22 @@ async def root_info(request: Request) -> dict[str, str]:
     }
 
 
-@router.api_route("/health", methods=["GET", "HEAD"])
+@router.api_route(
+    "/health",
+    methods=["GET", "HEAD"],
+    summary="Kiểm tra trạng thái sống (liveness)",
+    description="Xác nhận tiến trình FastAPI đang hoạt động và phản hồi bình thường.",
+)
 async def health_check() -> dict[str, str]:
     """Liveness check: confirms the FastAPI process is responsive."""
     return {"status": "ok"}
 
 
-@router.get("/health/ready")
+@router.get(
+    "/health/ready",
+    summary="Kiểm tra mức độ sẵn sàng (readiness)",
+    description="Kiểm tra kết nối SQLite, thư mục FAISS, trạng thái warm-up khởi động và các worker nền mà không gọi API trả phí.",
+)
 def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     """Readiness check: verifies SQLite, FAISS directory, and workers without calling paid APIs."""
     checks: dict[str, Any] = {}
@@ -100,7 +113,11 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     return {"status": "ready" if ready else "not_ready", "checks": checks}
 
 
-@router.get("/health/providers")
+@router.get(
+    "/health/providers",
+    summary="Trạng thái nhà cung cấp AI & tích hợp",
+    description="Trả về thông tin cấu hình không nhạy cảm của LLM, embedding, kiểm tra địa chỉ và kênh đồng bộ đơn hàng (Google Sheet / Webhook).",
+)
 def providers_health(request: Request) -> dict[str, Any]:
     """Return non-sensitive provider configuration & circuit status without calling external APIs."""
     settings = getattr(request.app.state, "settings", None)
