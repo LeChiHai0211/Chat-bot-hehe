@@ -522,6 +522,11 @@ def _migration_009_stage2_session_state_and_metrics(conn: sqlite3.Connection) ->
             conn.execute(f"ALTER TABLE chat_metrics ADD COLUMN {col_name} {col_def}")
 
 
+def _migration_010_ensure_handoff_takeover_and_events(conn: sqlite3.Connection) -> None:
+    """Idempotently repair DBs that recorded version 007 as widget_configs before it moved to 008."""
+    _migration_007_handoff_takeover_and_events(conn)
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
@@ -532,6 +537,7 @@ MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("007", "handoff_takeover_and_events", _migration_007_handoff_takeover_and_events),
     ("008", "widget_configs", _migration_008_widget_configs),
     ("009", "stage2_session_state_and_metrics", _migration_009_stage2_session_state_and_metrics),
+    ("010", "ensure_handoff_takeover_and_events", _migration_010_ensure_handoff_takeover_and_events),
 ]
 
 
