@@ -103,6 +103,19 @@ _DIRECT_HUMAN_REQUEST_PHRASES: tuple[str, ...] = (
     "cho tôi gặp nhân viên",
     "cho anh gặp nhân viên",
     "cho chị gặp nhân viên",
+    "gặp nv",
+    "gap nv",
+    "cho gặp nv",
+    "cho gap nv",
+    "cần nv hỗ trợ",
+    "can nv ho tro",
+    "talk to a human",
+    "speak to a human",
+    "human agent",
+    "talk to staff",
+    "gặp staff",
+    "gap staff",
+    "live agent",
 )
 
 _ESCALATION_MARKER_RE = re.compile(
@@ -152,6 +165,15 @@ def detect_handoff_cancel_request(question: str) -> bool:
         "tu van voi bot duoc roi",
         "chatbot tu van tiep di",
         "khong can nguoi that nua",
+        "khong can nv nua",
+        "thoi khong can nv",
+        "khong can gap nv",
+        "huy gap nv",
+        "de bot tv tiep",
+        "de bot tu van tiep",
+        "don't need human",
+        "dont need human",
+        "no need staff",
     )
     return any(p in ascii_norm for p in cancel_phrases)
 
