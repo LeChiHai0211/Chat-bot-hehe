@@ -147,7 +147,7 @@ def seed_evaluation_catalog(
         description="Chè yến cao cấp chén 140ml (12g yến tươi + rong nho/năm vị thảo mộc), có hộp quà 2/4 chén.",
         source_ref="eval_seed:catalog",
         verification_status="verified",
-        attributes={"volume_ml": "140ml", "packaging": "chén", "tier": "cao cấp", "gift_box": "hộp quà 2/4 chén"},
+        attributes={"volume_ml": "140ml", "packaging": "chén", "package_form": "chén", "tier": "cao cấp", "gift_box": "hộp quà 2/4 chén", "gift_worthy": "true"},
         aliases=["chè yến 140ml", "chè yến cao cấp"],
         bump_version=False,
     )
@@ -870,7 +870,7 @@ def build_default_evaluation_dataset() -> list[EvaluationCase]:
         ("G11-07", "Yến cho bé", "Sản phẩm lúc nãy bao nhiêu tiền?", "DT-YS70", 60000, True),
         ("G11-08", "Rong nho", "Cái đó giá thế nào shop?", "DT-RN100", 75000, True),
         ("G11-09", "DT-YT800", "Loại đó đang có khuyến mãi gì?", "DT-YT800", None, True),
-        ("G11-10", "DT-YC140", "Sản phẩm này còn hàng dạng chén không?", "DT-YC140", None, True),
+        ("G11-10", "DT-YC140", "Sản phẩm này đóng gói dạng chén đúng không?", "DT-YC140", None, True),
         ("G11-11", "DT-RN100", "Cái này bao nhiêu gam?", "DT-RN100", None, True),
         ("G11-12", "Yến tươi thố 800g", "Loại đó dùng làm quà biếu được không?", "DT-YT800", None, True),
         ("G11-13", "Sữa yến trẻ em 70ml", "Cái đó bé uống được không?", "DT-YS70", None, True),

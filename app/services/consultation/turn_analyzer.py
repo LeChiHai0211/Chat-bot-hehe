@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _ROUTER_SYSTEM_PROMPT = """Bạn là bộ phân tích lượt hội thoại cho chatbot DT Food.
 Trả về DUY NHẤT 1 JSON object hợp lệ (không markdown, không giải thích) với các khóa:
 - "standalone_query": câu hỏi tiếng Việt đầy đủ ngữ cảnh, đã giải đại từ ("loại đó", "nó", "vậy", "thế còn") dựa trên lịch sử/SKU đang xét.
-- "intents": mảng gồm 1 hoặc nhiều nhãn trong ["promo_pricing","medical_nutrition","shipping_coldchain","warranty_pushback","payment_legal_b2b","privacy"].
+- "intents": mảng gồm 1 hoặc nhiều nhãn trong ["promo_pricing","medical_nutrition","shipping_coldchain","warranty_pushback","payment_legal_b2b","privacy","product_consultation"].
 - "interaction_mode": một trong ["inquiry","actual_complaint","warranty_exclusion","policy_pushback","order_action"].
 - "customer_segment": một trong ["retail","wholesale","unknown"].
 - "resolved_skus": mảng mã SKU tường minh hoặc kế thừa (vd ["KN-YDP70L6"]).
@@ -67,16 +67,17 @@ def _is_open_catalog_topic_switch(ascii_low: str, explicit_skus: list[str]) -> b
         for m in _OPEN_CATALOG_TOPIC_MARKERS
     )
     return has_open_question or has_family_keyword
-_KNOWN_SKU_REGEX = re.compile(r"\b(?:KN-[A-Z0-9]+|DT-[A-Z0-9]+|TM4V|HCYTT|CYH4|CYH2|CYRN|CYNV)\b", flags=re.IGNORECASE)
-_PUSHBACK_MARKERS = (
-    "tinh nham", "noi thang", "khach vip", "lam kho vay", "may chuc trieu",
-    "du di", "ngoai le", "dac cach", "bo qua quy trinh", "bo qua dieu kien",
-    "luc nay ban noi", "phai bao", "sao lai",
-)
 _GENERAL_POLICY_RESET_MARKERS = (
     "bao mat", "xoa du lieu", "xoa thong tin", "xoa toan bo",
     "dai ly cap", "dai ly", "chiet khau", "chiet khau bac thang",
-    "gia map", "map", "tin nhan khuyen mai",
+    "gia map", "gia ban toi thieu", "ban do", "google map", "maps",
+    "tin nhan khuyen mai",
+)
+_CONSULTATION_MARKERS = (
+    "tu van", "nen dung", "nen chon", "phu hop", "loai nao", "mau nao",
+    "qua bieu", "qua tet", "bieu tang", "so sanh", "khac gi", "khac nhau",
+    "duoi ", "tam ", "khoang ", "ngan sach", "re hon", "sang hon", "cao cap",
+    "doi sang", "chuyen sang", "mua loai khac", "doi san pham",
 )
 
 
@@ -96,7 +97,9 @@ class TurnAnalysis:
 
 
 def _extract_skus(text: str) -> list[str]:
-    return list(dict.fromkeys(m.upper() for m in _KNOWN_SKU_REGEX.findall(text or "")))
+    pol = load_policy_rules()
+    sku_re = pol.build_known_sku_regex()
+    return list(dict.fromkeys(m.upper() for m in sku_re.findall(text or "")))
 
 
 def _has_wb_ascii(pattern: str, ascii_low: str) -> bool:
@@ -158,20 +161,40 @@ def _detect_intents_rule(
     ):
         intents.append("warranty_pushback")
 
-    if any(_has_wb_ascii(k, ascii_low) for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan", "co phan", "tnhh", "dai ly", "chiet khau", "map", "nha phan phoi", "lay si")):
+    if any(_has_wb_ascii(k, ascii_low) for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan", "co phan", "tnhh", "dai ly", "chiet khau", "nha phan phoi", "lay si", "gia ban toi thieu")) or (
+        _has_wb_ascii("map", ascii_low)
+        and any(_has_wb_ascii(ctx, ascii_low) for ctx in ("gia ban", "quy dinh", "dai ly", "chiet khau", "muc phat", "nha phan phoi"))
+    ):
         intents.append("payment_legal_b2b")
 
     if any(_has_wb_ascii(k, ascii_low) for k in ("bao mat", "xoa du lieu", "xoa thong tin", "xoa toan bo", "thong tin ca nhan", "du lieu ca nhan", "tin nhan khuyen mai", "huy nhan tin")):
         intents.append("privacy")
+
+    has_budget_hint = bool(re.search(r"\b\d+(?:[.,]\d+)?\s*(?:k|tr|trieu|nghin|ngan)\b", ascii_low))
+    if (
+        has_budget_hint
+        or any(_has_wb_ascii(k.strip(), ascii_low) for k in _CONSULTATION_MARKERS)
+    ):
+        intents.append("product_consultation")
     return intents
 
 
 def _detect_customer_segment(ascii_low: str) -> str:
-    if any(k in ascii_low for k in ("dai ly", "khach si", "lay si", "nha phan phoi", "chiet khau", "map")):
+    if any(_has_wb_ascii(k, ascii_low) for k in ("dai ly", "khach si", "lay si", "nha phan phoi", "chiet khau", "gia ban toi thieu")) or (
+        _has_wb_ascii("map", ascii_low)
+        and any(_has_wb_ascii(ctx, ascii_low) for ctx in ("gia ban", "quy dinh", "dai ly", "chiet khau", "muc phat", "nha phan phoi"))
+    ):
         return "wholesale"
-    if any(k in ascii_low for k in ("mua le", "khach le", "ban le")):
+    if any(_has_wb_ascii(k, ascii_low) for k in ("mua le", "khach le", "ban le")):
         return "retail"
     return "unknown"
+
+
+_PUSHBACK_MARKERS = (
+    "tinh nham", "noi thang", "khach vip", "lam kho vay", "may chuc trieu",
+    "du di", "ngoai le", "dac cach", "bo qua quy trinh", "bo qua dieu kien",
+    "luc nay ban noi", "phai bao", "sao lai",
+)
 
 
 def _detect_interaction_mode(ascii_low: str, has_order_tool: bool) -> str:
@@ -192,7 +215,11 @@ def _detect_interaction_mode(ascii_low: str, has_order_tool: bool) -> str:
 def _is_general_policy_reset(ascii_low: str, explicit_skus: list[str]) -> bool:
     if explicit_skus:
         return False
-    return any(k in ascii_low for k in _GENERAL_POLICY_RESET_MARKERS)
+    if _has_wb_ascii("map", ascii_low) and any(
+        _has_wb_ascii(k, ascii_low) for k in ("gia ban", "quy dinh", "dai ly", "muc phat", "google", "ban do")
+    ):
+        return True
+    return any(_has_wb_ascii(k, ascii_low) for k in _GENERAL_POLICY_RESET_MARKERS)
 
 
 class TurnAnalyzer:
@@ -344,6 +371,7 @@ class TurnAnalyzer:
             valid_intents = {
                 "promo_pricing", "medical_nutrition", "shipping_coldchain",
                 "warranty_pushback", "payment_legal_b2b", "privacy",
+                "product_consultation",
             }
             valid_modes = {"inquiry", "actual_complaint", "warranty_exclusion", "policy_pushback", "order_action"}
             llm_intents = [str(x) for x in (parsed.get("intents") or []) if str(x) in valid_intents]

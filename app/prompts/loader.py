@@ -17,7 +17,7 @@ MODULES_PATH = PROMPTS_DIR / "modules.yaml"
 TAIL_CONSTRAINTS_PATH = PROMPTS_DIR / "tail_constraints.md"
 
 _WARRANTY_BOOST_RE = re.compile(
-    r"\b(?:doi tra|doi moi|hoan tien|bao hanh|unboxing|video|vip|ngoai le|tem niem phong|rach|lam rot|uong thu|vo)\b"
+    r"\b(?:doi tra|doi moi|hoan tien|bao hanh|unboxing|video unboxing|clip unboxing|quay video|vip|ngoai le|tem niem phong|rach|lam rot|uong thu|vo)\b"
 )
 _GI_CONTEXT_RE = re.compile(r"\b(?:duong huyet|tieu duong|chi so)\b")
 _PROMO_BUY_GET_RE = re.compile(r"\bmua\s+\d+(?:\s+\w+){0,4}\s+tang\s+\d+\b")
@@ -84,11 +84,17 @@ def select_prompt_modules(
     elif interaction_mode == "policy_pushback":
         has_warranty_signal = bool(_WARRANTY_BOOST_RE.search(q_ascii))
         has_other_specialized = any(
-            m in selected for m in ("medical_nutrition", "payment_legal_b2b", "shipping_coldchain")
+            m in selected
+            for m in ("medical_nutrition", "payment_legal_b2b", "shipping_coldchain", "promo_pricing", "privacy")
         )
-        if (has_warranty_signal or not has_other_specialized) and (
+        if has_warranty_signal and (
             "warranty_pushback" not in selected and "warranty_pushback" in modules
         ):
+            selected.append("warranty_pushback")
+        elif not has_other_specialized and (
+            "warranty_pushback" not in selected and "warranty_pushback" in modules
+        ):
+            # Only default to warranty_pushback when the pushback has no specialized topic at all
             selected.append("warranty_pushback")
 
     # 3. Context-aware & word-boundary keyword fallback scan
@@ -104,6 +110,11 @@ def select_prompt_modules(
         if not matched and any(_match_word_boundary_ascii(str(kw), q_ascii) for kw in ascii_kws):
             # Avoid matching B2B minimum retail price ("giá bán tối thiểu (MAP)") or "tăng đường huyết" as promo
             if name == "promo_pricing" and "gia ban toi thieu" in q_ascii and "khuyen mai" not in q_ascii and "tặng" not in q_raw_lower:
+                matched = False
+            elif name == "payment_legal_b2b" and _match_word_boundary_ascii("map", q_ascii) and not any(
+                _match_word_boundary_ascii(ctx, q_ascii)
+                for ctx in ("gia ban", "quy dinh", "dai ly", "chiet khau", "muc phat", "nha phan phoi")
+            ):
                 matched = False
             else:
                 matched = True

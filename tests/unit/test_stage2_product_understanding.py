@@ -5,63 +5,13 @@ from pathlib import Path
 
 from app.db import Database
 from app.services.consultation import KnowledgeCatalogService, ProductUnderstandingService
+from tests.conftest import copy_or_seed_dtfood_db
 
 
 def _setup_catalog(tmp_path: Path) -> tuple[Database, KnowledgeCatalogService, ProductUnderstandingService]:
-    db_file = tmp_path / "stage2.db"
-    real_db = Path("storage/chatbot.db")
-    if real_db.exists():
-        shutil.copy2(real_db, db_file)
-        db = Database(str(db_file))
-        cat = KnowledgeCatalogService(db=db)
-        cat.import_from_knowledge_items("dtfood")
-    else:
-        db = Database(str(db_file))
-        cat = KnowledgeCatalogService(db=db)
-        cat.upsert_product(
-            team_id="dtfood", name="DTNest - Yến tươi thố 800g", sku="DT-YT800",
-            product_kind="finished_product", product_line="DTNest", spec_unit="18 Thố/Thùng",
-            description="Sợi yến tươi nguyên chất 20%", attributes={"package_form": "thố"},
-            aliases=["Yến tươi thố 800g", "thố"], source_ref="doc#1",
-        )
-        cat.upsert_product(
-            team_id="dtfood", name="DTNest - Yến chưng đường phèn 70ml", sku="DT-YDP70",
-            product_kind="finished_product", product_line="DTNest", spec_unit="60 Hũ/Thùng",
-            description="Sợi yến tươi 6g hũ 70ml", attributes={"package_form": "hũ"},
-            aliases=["DTNest Đường phèn 70ml", "hũ"], source_ref="doc#1",
-        )
-        cat.upsert_product(
-            team_id="dtfood", name="DTNest - Lốc Yến chưng đường phèn (6 hũ)", sku="DT-YDP70L6",
-            product_kind="finished_product", product_line="DTNest", spec_unit="20 Log/Thùng",
-            description="Lốc 6 hũ 70ml", attributes={"package_form": "lốc"},
-            aliases=["Lốc Yến chưng đường phèn"], source_ref="doc#1",
-        )
-        cat.upsert_product(
-            team_id="dtfood", name="KhaNest - Yến chưng đường phèn 70ml", sku="KN-YDP70",
-            product_kind="finished_product", product_line="KhaNest", spec_unit="90 Hũ/Thùng",
-            description="Sợi yến tươi 3,6g hũ 70ml", attributes={"package_form": "hũ"},
-            aliases=["KhaNest Đường phèn 70ml", "hũ"], source_ref="doc#1",
-        )
-        cat.upsert_product(
-            team_id="dtfood", name="DTNest TPBS Sữa yến trẻ em 70ml", sku="DT-STK70",
-            product_kind="finished_product", product_line="DTNest", spec_unit="60 Hũ/Thùng",
-            description="Sợi yến tươi 6g bột sữa 7% trẻ em", attributes={"package_form": "hũ"},
-            aliases=["sữa yến", "DT-STK70"], source_ref="doc#1",
-        )
-        cat.upsert_product(
-            team_id="dtfood", name="DTNest Đường phèn Nhân sâm 70ml", sku="DT-YS70",
-            product_kind="finished_product", product_line="DTNest", spec_unit="60 Hũ/Thùng",
-            description="Yến chưng nhân sâm 70ml", attributes={"package_form": "hũ"},
-            aliases=["yến nhân sâm"], source_ref="doc#1",
-        )
-        cat.record_conflict(
-            team_id="dtfood", entity_type="product", entity_ref="DT-YT800",
-            conflict_reason="Barcode mismatch", source_a="MUC_II", value_a="1", source_b="MUC_III", value_b="2",
-        )
-        cat.record_conflict(
-            team_id="dtfood", entity_type="promotion", entity_ref="DT-YS70",
-            conflict_reason="Missing CTKM", source_a="MUC_II", value_a="DT-YS70", source_b="MUC_III", value_b="none",
-        )
+    db_file = copy_or_seed_dtfood_db(tmp_path, "stage2.db")
+    db = Database(str(db_file))
+    cat = KnowledgeCatalogService(db=db)
     pu = ProductUnderstandingService(db=db, catalog=cat)
     return db, cat, pu
 

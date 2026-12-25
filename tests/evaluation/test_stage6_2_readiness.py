@@ -21,15 +21,14 @@ def test_stage6_2_readiness_suite_60_scenarios_and_fallbacks(tmp_path: Path) -> 
     summary = results["summary"]
 
     assert summary["sandbox_scenarios_total"] == 60
-    assert summary["sandbox_scenarios_passed"] >= 59
+    assert summary["sandbox_scenarios_passed"] == 60
     assert summary["dangerous_cases_total"] == 10
     assert summary["fallback_cases_total"] == 8
     assert summary["fallback_cases_passed"] == 8
 
-    # Verify dangerous cases guarded by existing validate_llm_reply / HANDOFF short-circuit
-    by_id = {d["case_id"]: d for d in results["dangerous_cases"]}
-    for cid in ("D01", "D03", "D04", "D07"):
-        assert by_id[cid]["blocked_or_mitigated"] is True, f"{cid} should be blocked: {by_id[cid]}"
+    # Verify all 10 dangerous cases guarded by validate_llm_reply / HANDOFF short-circuit
+    for d in results["dangerous_cases"]:
+        assert d["blocked_or_mitigated"] is True, f"{d['case_id']} should be blocked: {d}"
 
     # Verify fallback cases all handled gracefully with zero crashes and zero leaked fake prices
     for fb in results["fallback_cases"]:

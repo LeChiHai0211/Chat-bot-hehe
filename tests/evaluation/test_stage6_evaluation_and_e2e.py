@@ -51,6 +51,7 @@ def _build_isolated_stack(tmp_path: Path, *, app_secret: str = "test-fb-secret")
         embedding_provider="huggingface",
         llm_provider="groq",
         groq_api_key="dummy-groq",
+        enable_google_sheet=False,
         enable_messenger=True,
         messenger_app_secret=app_secret,
         page_access_token="dummy-page-token",
@@ -108,10 +109,20 @@ def test_stage6_dataset_covers_all_15_groups_and_runs_benchmark(tmp_path: Path) 
 
     assert summary.total_cases == len(dataset)
     assert summary.total_turns >= len(dataset)
+    assert summary.passed_cases == summary.total_cases, (
+        f"Expected all eval cases to pass, failed: {[c.case_id for c in run_res.cases if not c.passed]}"
+    )
+    assert (summary.kpis["decision_accuracy"].value or 0.0) >= 0.85
+    assert (summary.kpis["product_matching_accuracy"].value or 0.0) >= 0.85
+    assert (summary.kpis["price_accuracy"].value or 0.0) >= 0.90
+    assert (summary.kpis["promotion_validity_accuracy"].value or 0.0) >= 0.90
+    assert (summary.kpis["context_resolution_accuracy"].value or 0.0) >= 0.85
+    assert (summary.kpis["handoff_precision"].value or 0.0) >= 0.90
+    assert (summary.kpis["handoff_recall"].value or 0.0) >= 0.90
     assert summary.kpis["team_isolation_violations"].value == 0.0
     assert summary.kpis["duplicate_handoff_rate"].value == 0.0
     assert summary.kpis["error_rate"].value == 0.0
-    assert summary.kpis["hallucination_rate"].value <= 0.02
+    assert (summary.kpis["hallucination_rate"].value or 0.0) <= 0.02
 
     # Ensure report generation succeeds cleanly
     md_path = tmp_path / "stage6_evaluation_report.md"

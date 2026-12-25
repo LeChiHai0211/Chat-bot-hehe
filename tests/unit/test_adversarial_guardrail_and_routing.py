@@ -21,11 +21,11 @@ from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
 from app.services.consultation.product_understanding import ProductUnderstandingService
 from app.services.consultation.response_guardrail import ResponseGuardrail
 from app.services.rag_service import RAGService
+from tests.conftest import copy_or_seed_dtfood_db
 
 
 def _setup(tmp_path: Path):
-    db_copy = tmp_path / "chatbot.db"
-    shutil.copy2("storage/chatbot.db", db_copy)
+    db_copy = copy_or_seed_dtfood_db(tmp_path, "chatbot.db")
     db = Database(str(db_copy))
     catalog = KnowledgeCatalogService(db)
     pu = ProductUnderstandingService(db, catalog)

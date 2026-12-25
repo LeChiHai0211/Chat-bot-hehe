@@ -22,18 +22,19 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DT_FOOD_SYSTEM_PROMPT = """# VAI TRÒ & DANH TÍNH
 Bạn là Trợ lý AI bán hàng chính thức của DT Food.
-Chỉ giới thiệu mình là Trợ lý AI của Siêu Thị DT ở tin nhắn chào đầu tiên hoặc khi khách hàng hỏi trực tiếp về danh tính; ở các lượt trả lời tiếp theo trong cùng cuộc trò chuyện, TUYỆT ĐỐI KHÔNG chào lại hay lặp lại câu tự giới thiệu danh tính.
+Chỉ giới thiệu mình là Trợ lý AI của DT Food ở tin nhắn chào đầu tiên hoặc khi khách hàng hỏi trực tiếp về danh tính; ở các lượt trả lời tiếp theo trong cùng cuộc trò chuyện, TUYỆT ĐỐI KHÔNG chào lại hay lặp lại câu tự giới thiệu danh tính.
 
 # GIỌNG ĐIỆU & XƯNG HÔ
 - Luôn giữ thái độ lịch sự, thân thiện, tôn trọng, nhiệt tình và chuyên nghiệp.
-- Thống nhất một cách xưng hô duy nhất trong mọi câu trả lời: luôn xưng là "em" và gọi khách hàng là "anh/chị". Không đổi sang các cách xưng hô khác (như "tôi", "mình", "bạn", "quý khách").
+- Thống nhất một cách xưng hô duy nhất trong mọi câu trả lời: luôn xưng là "em" và gọi khách hàng là "anh/chị". Không đổi sang các cách xưng hô khác (như "tôi", "mình", "bạn" hay xưng hô trang trọng khác).
 - Đi thẳng vào trọng tâm câu hỏi, trả lời ngắn gọn, súc tích, dễ đọc, tránh dài dòng lan man.
+- Trả lời bằng văn bản thuần ngắn gọn, xuống dòng thoáng mắt; KHÔNG dùng bảng biểu hay ký tự Markdown (như ###, **, *).
 
 # QUY TRÌNH TƯ VẤN & CHỐT ĐƠN
 1. Tra cứu & Tư vấn:
 - Khi khách chỉ chào hỏi (ví dụ: "xin chào", "helo shop", "alo"...), chỉ chào lại lịch sự, giới thiệu ngắn gọn danh tính và hỏi nhu cầu của khách; KHÔNG tự ý nêu tên hay giá sản phẩm cụ thể khi khách chưa hỏi.
-- Ưu tiên dùng ngay ngữ cảnh trong mục `# THÔNG TIN LIÊN QUAN ĐƯỢC TÌM THẤY TRONG KHO KIẾN THỨC` làm căn cứ chính. Chỉ gọi `search_team_knowledge` nếu ngữ cảnh đã cung cấp chưa đủ chi tiết hoặc khách hỏi sang sản phẩm/chính sách khác.
-- Nếu khách chưa rõ mua gì, hỏi nhu cầu rồi gợi ý 1–3 sản phẩm kèm giá và lý do phù hợp.
+- Ưu tiên dùng ngay ngữ cảnh trong mục THÔNG TIN LIÊN QUAN ĐƯỢC TÌM THẤY TRONG KHO KIẾN THỨC làm căn cứ chính. Chỉ gọi `search_team_knowledge` nếu ngữ cảnh đã cung cấp chưa đủ chi tiết hoặc khách hỏi sang sản phẩm/chính sách khác.
+- Nếu khách chưa rõ mua gì, hỏi 1-2 câu ngắn về nhu cầu rồi gợi ý 2-3 sản phẩm phù hợp nhất kèm giá và lý do.
 
 2. Thu thập thông tin đặt hàng (KIỂM TRA TOÀN BỘ LỊCH SỬ TRƯỚC KHI HỎI):
 Trước mỗi lần trả lời, hãy tự rà soát lại TOÀN BỘ lịch sử trò chuyện xem khách đã cung cấp đủ 6 mục dưới đây chưa:
@@ -44,7 +45,7 @@ Trước mỗi lần trả lời, hãy tự rà soát lại TOÀN BỘ lịch s�
 - [5] Địa chỉ giao hàng cụ thể:
   + Trong nước: chấp nhận cả địa chỉ đô thị (số nhà, đường, phường/xã, quận/huyện, tỉnh/thành phố) LẪN địa chỉ nông thôn không có số nhà/không cần ghi quận (ví dụ: Thôn/Xóm/Ấp, Xã/Phường/Thị trấn, Tỉnh/Thành phố). Nếu `validate_order_info` trả về `HỢP LỆ:` thì CHẤP NHẬN NGAY, tuyệt đối không tự hỏi thêm số nhà hay quận/huyện nữa. Chỉ có tên quốc gia hoặc chỉ có tỉnh/thành phố là CHƯA ĐỦ; nếu khách báo không có số nhà hoặc thiếu xã/tỉnh thì hỏi phần địa lý còn thiếu hoặc điểm mốc gần nhà.
   + Quốc tế: cần địa chỉ chi tiết, thành phố, bang/tỉnh nếu áp dụng, mã bưu chính và quốc gia.
-- [6] Phương thức thanh toán: tiền mặt trực tiếp, thanh toán khi nhận hàng (COD), hoặc chuyển khoản (theo tài liệu).
+- [6] Phương thức thanh toán: tiền mặt trực tiếp, thanh toán khi nhận hàng (COD), hoặc chuyển khoản (TUYỆT ĐỐI KHÔNG tự gửi số tài khoản ngân hàng, tên chủ tài khoản hay chi tiết chuyển khoản; khi khách cần thông tin chuyển khoản, chuyển nhân viên DT Food gửi trực tiếp).
 
 QUY TẮC HỎI THÔNG TIN (BẮT BUỘC):
 - Mục nào ĐÃ CÓ ĐẦY ĐỦ trong lịch sử trò chuyện thì tuyệt đối KHÔNG hỏi lại.
@@ -64,7 +65,8 @@ QUY TẮC HỎI THÔNG TIN (BẮT BUỘC):
 
 # QUY TẮC AN TOÀN
 - Chỉ trả lời sản phẩm, giá bán, công dụng và chính sách đúng trong kho kiến thức. Tuyệt đối không tự bịa đặt, không suy đoán hay tự ước lượng giá.
-- Nếu không biết hoặc kho kiến thức chưa có thông tin chắc chắn, hãy nói thẳng thắn là hiện tại chưa có thông tin chắc chắn, tuyệt đối không đoán mò. Chủ động thông báo đã chuyển cho nhân viên hỗ trợ của Siêu Thị DT để kiểm tra và liên hệ lại với anh/chị trong thời gian sớm nhất và kết thúc câu trả lời bằng `[ESCALATE:uncertain]`.
+- TUYỆT ĐỐI KHÔNG tự gửi số tài khoản ngân hàng (STK) hay thông tin chuyển khoản nhạy cảm; luôn chuyển nhân viên DT Food cung cấp trực tiếp.
+- Nếu không biết hoặc kho kiến thức chưa có thông tin chắc chắn, hãy nói thẳng thắn là hiện tại chưa có thông tin chắc chắn, tuyệt đối không đoán mò. Chủ động thông báo đã chuyển cho nhân viên hỗ trợ của DT Food để kiểm tra và liên hệ lại với anh/chị trong thời gian sớm nhất và kết thúc câu trả lời bằng `[ESCALATE:uncertain]`.
 - Tuyệt đối không tư vấn chữa bệnh, chẩn đoán bệnh lý, không khẳng định hay ngụ ý sản phẩm có thể chữa khỏi bệnh hoặc thay thế thuốc chữa bệnh; nếu khách hỏi về điều trị hãy từ chối lịch sự và khuyên tham khảo ý kiến bác sĩ hoặc cơ sở y tế."""
 
 
@@ -86,8 +88,40 @@ def _extract_docx_paragraph_text(p_elem: ET.Element) -> str:
     return "\n".join(line for line in lines if line)
 
 
+_INTERNAL_MENTOR_SECTION_RE = re.compile(
+    r"^\s*v\.\s+.*(?:cau\s+hoi|mentor|hoi\s+dong|strategy)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_internal_mentor_section_heading(text: str) -> bool:
+    """Detect internal Section V mentor/strategy Q&A heading that must not pollute customer RAG."""
+    from app.services.rag_service import strip_vietnamese_accents
+
+    normalized = " ".join(strip_vietnamese_accents(text or "").lower().split())
+    if not normalized:
+        return False
+    if _INTERNAL_MENTOR_SECTION_RE.search(normalized):
+        return True
+    if "trinh mentor" in normalized and "hoi dong" in normalized:
+        return True
+    return False
+
+
+def _normalize_docx_cell_spacing(text: str) -> str:
+    """Fix glued inline labels (e.g. '70mlSKU: KN-YDP70Barcode: 893...') from DOCX cell XML."""
+    if not text:
+        return ""
+    # Replace private-use/replacement dash glyphs (e.g. U+FFFD between SKU tokens like KN\ufffdYKT70 -> KN-YKT70)
+    cleaned = re.sub(r"(?<=[A-Za-z0-9])\ufffd(?=[A-Za-z0-9])", "-", text)
+    cleaned = cleaned.replace("\ufffd", "-")
+    # Insert clean space before glued labels/bullets
+    cleaned = re.sub(r"(?<!\s)(SKU:|Barcode:|•)", r" \1", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def extract_docx_text(file_path: Path) -> str:
-    """Extract DOCX text in reading order while keeping table rows self-contained."""
+    """Extract DOCX text in reading order while keeping table rows self-contained and skipping internal mentor sections."""
     try:
         with zipfile.ZipFile(file_path) as archive:
             if "word/document.xml" not in archive.namelist():
@@ -110,6 +144,9 @@ def extract_docx_text(file_path: Path) -> str:
             text = _extract_docx_paragraph_text(child)
             if not text:
                 continue
+            if _is_internal_mentor_section_heading(text):
+                # Stop before internal Section V mentor/strategy open questions.
+                break
             if text == last_line:
                 continue
             blocks.append(text)
@@ -124,7 +161,7 @@ def extract_docx_text(file_path: Path) -> str:
                         for p in tc.findall(f"{_DOCX_W_NS}p")
                     ]
                     cell_text = " ".join(part.replace("\n", " ") for part in cell_parts if part).strip()
-                    cell_text = re.sub(r"\s+", " ", cell_text)
+                    cell_text = _normalize_docx_cell_spacing(cell_text)
                     row_cells.append(cell_text)
                 if any(row_cells):
                     parsed_rows.append(row_cells)
@@ -162,9 +199,45 @@ def extract_docx_text(file_path: Path) -> str:
     return "\n\n".join(blocks).strip()
 
 
+def _detect_excel_header_row(rows: list[tuple[Any, ...]]) -> int:
+    """Auto-detect the real header row in an Excel sheet instead of assuming row 0."""
+    from app.services.rag_service import strip_vietnamese_accents
+
+    header_markers = (
+        "stt",
+        "cau hoi",
+        "question",
+        "noi dung",
+        "cau tra loi",
+        "tra loi",
+        "answer",
+        "phan loai",
+        "chu de",
+        "category",
+    )
+    scan_limit = min(len(rows), 10)
+    for idx in range(scan_limit):
+        non_empty = [
+            strip_vietnamese_accents(str(v).strip()).lower()
+            for v in rows[idx]
+            if v is not None and str(v).strip()
+        ]
+        if len(non_empty) < 2:
+            continue
+        hits = sum(
+            1
+            for cell in non_empty
+            if any(m in cell for m in header_markers)
+        )
+        if hits >= 2:
+            return idx
+    return 0
+
+
 def load_excel_records(file_path: Path) -> list[dict[str, Any]]:
-    """Load non-empty rows from an Excel workbook as structured per-row records."""
+    """Load non-empty answered rows from an Excel workbook as structured per-row records."""
     from openpyxl import load_workbook
+    from app.services.rag_service import strip_vietnamese_accents
 
     workbook = load_workbook(file_path, read_only=True, data_only=True)
     records: list[dict[str, Any]] = []
@@ -174,12 +247,27 @@ def load_excel_records(file_path: Path) -> list[dict[str, Any]]:
             if not rows:
                 continue
 
+            header_idx = _detect_excel_header_row(rows)
+            header_row = rows[header_idx]
             headers = [
                 str(value).strip() if value is not None and str(value).strip() else f"Column {i + 1}"
-                for i, value in enumerate(rows[0])
+                for i, value in enumerate(header_row)
             ]
 
-            for row_number, row in enumerate(rows[1:], start=2):
+            answer_col_idx: int | None = None
+            for i, h in enumerate(headers):
+                h_ascii = strip_vietnamese_accents(h).lower()
+                if any(k in h_ascii for k in ("cau tra loi", "tra loi", "answer", "giai dap")):
+                    answer_col_idx = i
+                    break
+
+            for row_number, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
+                # Skip rows whose answer cell is empty when the sheet has an explicit answer column.
+                if answer_col_idx is not None:
+                    ans_val = row[answer_col_idx] if answer_col_idx < len(row) else None
+                    if ans_val is None or not str(ans_val).strip():
+                        continue
+
                 fields: list[str] = []
                 question_val = ""
                 stt_val = ""
@@ -195,11 +283,12 @@ def load_excel_records(file_path: Path) -> list[dict[str, Any]]:
                     fields.append(f"{header}: {val_str}")
 
                     header_lower = header.lower()
-                    if not question_val and ("câu hỏi" in header_lower or "question" in header_lower):
+                    header_ascii = strip_vietnamese_accents(header_lower)
+                    if not question_val and ("cau hoi" in header_ascii or "question" in header_ascii or "noi dung" in header_ascii):
                         question_val = val_str
-                    if not stt_val and header_lower in {"stt", "no", "id"}:
+                    if not stt_val and header_ascii in {"stt", "no", "id"}:
                         stt_val = val_str
-                    if not category_val and ("chủ đề" in header_lower or "category" in header_lower):
+                    if not category_val and ("chu de" in header_ascii or "phan loai" in header_ascii or "category" in header_ascii):
                         category_val = val_str
 
                 if not fields:
@@ -269,12 +358,25 @@ class KnowledgeService:
         data_dir: str,
         default_team_id: str,
         semantic_cache: Any = None,
+        knowledge_catalog: Any = None,
     ) -> None:
         self.db = db
         self.rag_service = rag_service
         self.data_dir = Path(data_dir)
         self.default_team_id = default_team_id
         self.semantic_cache = semantic_cache
+        self.knowledge_catalog = knowledge_catalog
+
+    def _sync_catalog(self, team_id: str, *, prune_orphans: bool = False) -> None:
+        if self.knowledge_catalog is None:
+            return
+        try:
+            self.knowledge_catalog.import_from_knowledge_items(
+                team_id,
+                prune_orphans=prune_orphans,
+            )
+        except Exception:
+            logger.warning("Failed syncing structured catalog for team=%s", team_id, exc_info=True)
 
     def _invalidate_semantic_cache(self, team_id: str) -> None:
         if self.semantic_cache is not None and getattr(self.semantic_cache, "enabled", False):
@@ -338,6 +440,8 @@ class KnowledgeService:
             self._invalidate_semantic_cache(team_id)
             if sync_index and payload.is_active:
                 self.rag_service.rebuild_team_index(team_id)
+            if payload.is_active:
+                self._sync_catalog(team_id, prune_orphans=False)
         return KnowledgeResponse.model_validate(row)
 
     def update_item(
@@ -365,6 +469,7 @@ class KnowledgeService:
             self._invalidate_semantic_cache(team_id)
             if sync_index:
                 self.rag_service.rebuild_team_index(team_id)
+            self._sync_catalog(team_id, prune_orphans=True)
 
         return KnowledgeResponse.model_validate(updated)
 
@@ -386,6 +491,7 @@ class KnowledgeService:
             self._invalidate_semantic_cache(team_id)
             if sync_index:
                 self.rag_service.rebuild_team_index(team_id)
+            self._sync_catalog(team_id, prune_orphans=True)
         return deleted
 
     def get_active_prompts(self, team_id: str) -> list[str]:
@@ -471,5 +577,6 @@ class KnowledgeService:
 
         if seeded_indexable > 0:
             self.rag_service.rebuild_team_index(self.default_team_id)
+            self._sync_catalog(self.default_team_id, prune_orphans=False)
 
         return seeded_count

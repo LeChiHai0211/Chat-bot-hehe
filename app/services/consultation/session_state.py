@@ -30,16 +30,37 @@ class SessionState:
     customer_segment: str = "unknown"  # 'retail' | 'wholesale' | 'unknown'
     quoted_facts_cache: list[dict[str, Any]] = field(default_factory=list)
     last_disclaimers_sent: list[str] = field(default_factory=list)
+    consultation_needs: dict[str, Any] = field(default_factory=dict)
     updated_at: str = ""
     expires_at: str = ""
 
-    def format_prompt_block(self, max_chars: int = 260) -> str:
-        """Render a compact SessionState summary (~250 chars) for the prompt."""
+    def format_prompt_block(self, max_chars: int = 360) -> str:
+        """Render a compact SessionState summary for the prompt."""
         parts: list[str] = [f"Lượt={self.turn_count}", f"Khách={self.customer_segment}"]
         if self.active_skus:
             parts.append("SKU_đang_xét=" + ",".join(self.active_skus[:3]))
         elif self.recent_skus:
             parts.append("SKU_gần_đây=" + ",".join(self.recent_skus[:2]))
+        if self.consultation_needs:
+            need_bits: list[str] = []
+            if self.consultation_needs.get("recipient"):
+                need_bits.append(f"đối_tượng={self.consultation_needs['recipient']}")
+            elif self.consultation_needs.get("audience_tags"):
+                need_bits.append("đối_tượng=" + ",".join(str(x) for x in self.consultation_needs["audience_tags"][:2]))
+            if self.consultation_needs.get("occasion"):
+                need_bits.append(f"dịp={self.consultation_needs['occasion']}")
+            bmin = self.consultation_needs.get("budget_min")
+            bmax = self.consultation_needs.get("budget_max")
+            if bmin or bmax:
+                need_bits.append(f"ngân_sách={bmin or 0}-{bmax or '∞'}")
+            sp = self.consultation_needs.get("sugar_preference")
+            if sp and sp != "any":
+                need_bits.append(f"đường={sp}")
+            hc = self.consultation_needs.get("health_constraints") or []
+            if hc:
+                need_bits.append("lưu_ý=" + ",".join(str(x) for x in hc[:2]))
+            if need_bits:
+                parts.append("Nhu_cầu=(" + "; ".join(need_bits) + ")")
         if self.quoted_facts_cache:
             last_q = str(self.quoted_facts_cache[-1].get("summary", "")).strip()
             if last_q:
@@ -48,12 +69,78 @@ class SessionState:
         return text[:max_chars]
 
 
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def merge_consultation_needs(
+    prev: dict[str, Any] | None,
+    patch: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Incrementally merge consultation needs without dropping prior constraints."""
+    merged: dict[str, Any] = dict(prev or {})
+    if not patch or not isinstance(patch, dict):
+        return merged
+
+    for list_key in ("audience_tags", "health_constraints"):
+        existing_vals = [str(x) for x in (merged.get(list_key) or []) if str(x).strip()]
+        new_vals = [str(x) for x in (patch.get(list_key) or []) if str(x).strip()]
+        if new_vals:
+            deduped: list[str] = []
+            for v in [*existing_vals, *new_vals]:
+                if v not in deduped:
+                    deduped.append(v)
+            merged[list_key] = deduped
+
+    for scalar_key in ("recipient", "occasion", "package_preference", "rejected_hint"):
+        val = patch.get(scalar_key)
+        if val is not None and str(val).strip():
+            merged[scalar_key] = str(val).strip()
+
+    sp = patch.get("sugar_preference")
+    if sp is not None and str(sp).strip():
+        sp_s = str(sp).strip()
+        # Never downgrade a stricter sugar constraint unless explicitly reset
+        if sp_s != "any" or not merged.get("sugar_preference"):
+            merged["sugar_preference"] = sp_s
+
+    for num_key in ("budget_min", "budget_max"):
+        if num_key in patch and patch[num_key] is not None:
+            try:
+                merged[num_key] = int(patch[num_key])
+            except (TypeError, ValueError):
+                pass
+
+    return merged
+
+
 class SessionStateManager:
     """Persists lightweight SessionState isolated by (team_id, session_id) with 45-min TTL."""
 
     def __init__(self, db: Database, *, ttl_minutes: float = 45.0) -> None:
         self.db = db
         self.ttl_minutes = max(1.0, float(ttl_minutes))
+        self._schema_ready = False
+
+    def _ensure_columns(self, conn: Any) -> None:
+        if self._schema_ready:
+            return
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(session_states)").fetchall()
+        }
+        if "consultation_needs_json" not in cols:
+            conn.execute(
+                "ALTER TABLE session_states ADD COLUMN consultation_needs_json TEXT NOT NULL DEFAULT '{}'"
+            )
+            conn.commit()
+        self._schema_ready = True
 
     @staticmethod
     def make_session_id(user_id: str, conversation_id: str) -> str:
@@ -64,6 +151,7 @@ class SessionStateManager:
         with self.db._lock:
             conn = self.db._connect()
             try:
+                self._ensure_columns(conn)
                 row = conn.execute(
                     """
                     SELECT * FROM session_states
@@ -73,6 +161,7 @@ class SessionStateManager:
                 ).fetchone()
                 if row is None:
                     return None
+                keys = set(row.keys())
                 return SessionState(
                     team_id=str(row["team_id"]),
                     session_id=str(row["session_id"]),
@@ -86,6 +175,11 @@ class SessionStateManager:
                     last_disclaimers_sent=[
                         str(x) for x in _safe_json_list(row["last_disclaimers_json"]) if x
                     ],
+                    consultation_needs=(
+                        _safe_json_dict(row["consultation_needs_json"])
+                        if "consultation_needs_json" in keys
+                        else {}
+                    ),
                     updated_at=str(row["updated_at"]),
                     expires_at=str(row["expires_at"]),
                 )
@@ -102,6 +196,8 @@ class SessionStateManager:
         customer_segment: str | None = None,
         quoted_fact: dict[str, Any] | None = None,
         disclaimers_sent: list[str] | None = None,
+        consultation_needs: dict[str, Any] | None = None,
+        reset_consultation_needs: bool = False,
         ttl_minutes: float | None = None,
     ) -> SessionState:
         now_dt = datetime.now(timezone.utc)
@@ -111,12 +207,14 @@ class SessionStateManager:
         with self.db._lock:
             conn = self.db._connect()
             try:
+                self._ensure_columns(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT * FROM session_states WHERE team_id = ? AND session_id = ?",
                     (team_id, session_id),
                 ).fetchone()
                 if row is not None and str(row["expires_at"]) > now:
+                    keys = set(row.keys())
                     prev_turn = int(row["turn_count"] or 0)
                     prev_active = [str(x) for x in _safe_json_list(row["active_skus_json"]) if x]
                     prev_recent = [str(x) for x in _safe_json_list(row["recent_skus_json"]) if x]
@@ -125,6 +223,11 @@ class SessionStateManager:
                         dict(x) for x in _safe_json_list(row["quoted_facts_json"]) if isinstance(x, dict)
                     ]
                     prev_disc = [str(x) for x in _safe_json_list(row["last_disclaimers_json"]) if x]
+                    prev_needs = (
+                        _safe_json_dict(row["consultation_needs_json"])
+                        if "consultation_needs_json" in keys
+                        else {}
+                    )
                 else:
                     prev_turn = 0
                     prev_active = []
@@ -132,6 +235,7 @@ class SessionStateManager:
                     prev_seg = "unknown"
                     prev_quotes = []
                     prev_disc = []
+                    prev_needs = {}
 
                 new_turn = prev_turn + 1
                 if clear_active_skus:
@@ -164,12 +268,18 @@ class SessionStateManager:
                             new_disc.append(d)
                     new_disc = new_disc[-6:]
 
+                if reset_consultation_needs:
+                    new_needs = merge_consultation_needs({}, consultation_needs)
+                else:
+                    new_needs = merge_consultation_needs(prev_needs, consultation_needs)
+
                 conn.execute(
                     """
                     INSERT INTO session_states (
                         team_id, session_id, turn_count, active_skus_json, recent_skus_json,
-                        customer_segment, quoted_facts_json, last_disclaimers_json, updated_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        customer_segment, quoted_facts_json, last_disclaimers_json,
+                        consultation_needs_json, updated_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(team_id, session_id) DO UPDATE SET
                         turn_count = excluded.turn_count,
                         active_skus_json = excluded.active_skus_json,
@@ -177,6 +287,7 @@ class SessionStateManager:
                         customer_segment = excluded.customer_segment,
                         quoted_facts_json = excluded.quoted_facts_json,
                         last_disclaimers_json = excluded.last_disclaimers_json,
+                        consultation_needs_json = excluded.consultation_needs_json,
                         updated_at = excluded.updated_at,
                         expires_at = excluded.expires_at
                     """,
@@ -189,6 +300,7 @@ class SessionStateManager:
                         new_seg,
                         json.dumps(new_quotes, ensure_ascii=False),
                         json.dumps(new_disc, ensure_ascii=False),
+                        json.dumps(new_needs, ensure_ascii=False),
                         now,
                         exp,
                     ),
@@ -203,6 +315,7 @@ class SessionStateManager:
                     customer_segment=new_seg,
                     quoted_facts_cache=new_quotes,
                     last_disclaimers_sent=new_disc,
+                    consultation_needs=new_needs,
                     updated_at=now,
                     expires_at=exp,
                 )
