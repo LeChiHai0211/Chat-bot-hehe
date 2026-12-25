@@ -427,6 +427,27 @@ class ChatService:
         ascii_low = " ".join(strip_vietnamese_accents(question or "").lower().split())
         if not ascii_low:
             return False
+        # Negation guard: customer asking NOT to cancel/drop their order must never delete the draft.
+        negated_cancel_phrases = (
+            "giu nguyen don",
+            "van dat don",
+            "van lay don",
+            "khong phai huy don",
+            "dung huy don",
+            "khoan huy don",
+            "khong huy don",
+            "dung bo don",
+            "don't cancel",
+            "dont cancel",
+            "do not cancel",
+            "please don't cancel",
+            "not cancel",
+        )
+        if any(p in ascii_low for p in negated_cancel_phrases) or re.search(
+            r"\b(?:dung|khong|ko|k|khoan|chua)\s+(?:co\s+)?(?:huy|bo)\s+(?:don|hang)\b",
+            ascii_low,
+        ):
+            return False
         cancel_markers = (
             "huy don",
             "dung len don",
@@ -438,6 +459,11 @@ class ChatService:
             "bo don",
             "huy bo don",
             "chua can gap",
+            "cancel order",
+            "cancel my order",
+            "cancel this order",
+            "dont want to order",
+            "don't want to order",
         )
         return any(m in ascii_low for m in cancel_markers)
 
@@ -481,6 +507,23 @@ class ChatService:
                     "nhieu diem giao",
                     "dia chi khac nhau",
                     "giao rieng",
+                    "them 1 dia chi",
+                    "them mot dia chi",
+                    "them dia chi",
+                    "dia chi nua",
+                    "dia chi thu 2",
+                    "noi nhan thu 2",
+                    "giao them 1 dia chi",
+                    "giao them 1 noi",
+                    "gui them 1 dia chi",
+                    "them 1 dc",
+                    "them dc",
+                    "1 dc nua",
+                    "dc thu 2",
+                    "another address",
+                    "second address",
+                    "2 addresses",
+                    "multiple addresses",
                 )
             )
             or bool(re.search(r"\b[2-9]\d*\s*(?:dia chi|noi nhan|nguoi nhan|diem giao)\b", ascii_low))
@@ -495,6 +538,25 @@ class ChatService:
 
         has_multi_signal = explicit_multi_addr or len(unique_phones) >= 2 or len(delivery_clauses) >= 2
         if not has_multi_signal:
+            return "none"
+
+        # Exclude undecided single-address choice questions ("giao về nhà hay giao về công ty?")
+        if (
+            len(unique_phones) < 2
+            and not explicit_multi_addr
+            and re.search(r"\b(?:hay|hoac)\b", ascii_low)
+            and not any(k in ascii_low for k in ("ca hai", "ca 2", "2 noi", "2 don", "tach"))
+        ):
+            return "none"
+
+        # Exclude shipping coverage questions ("có ship về Hà Nội với ship về Đà Nẵng không?")
+        if (
+            len(unique_phones) < 2
+            and not explicit_multi_addr
+            and re.search(r"\bco\s+(?:ship|giao|gui)\b", ascii_low)
+            and re.search(r"\b(?:khong|ko|k)\b", ascii_low)
+            and not any(k in ascii_low for k in ("dat", "chot", "len don", "giao giup", "gui giup", "lay"))
+        ):
             return "none"
 
         # Exclude pure policy/shipping-time questions (no order verb, no explicit multi-address, < 2 phones)
@@ -1774,17 +1836,19 @@ class ChatService:
             return None
         ascii_lower = strip_vietnamese_accents(clean_question).lower()
         tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
-        if not tokens or len(tokens) > 8:
+        if not tokens:
             return None
-        if not all(tok in cls._SMALL_TALK_ALLOWED_TOKENS for tok in tokens):
+        if len(tokens) <= 8 and all(tok in cls._SMALL_TALK_ALLOWED_TOKENS for tok in tokens):
+            if any(tok in cls._GREETING_CORE_TOKENS for tok in tokens):
+                return "greeting"
+            if any(tok in cls._THANKS_FAREWELL_CORE_TOKENS for tok in tokens):
+                return "thanks_farewell"
+            if "oi" in tokens and len(tokens) <= 5:
+                return "greeting"
+        # Safe natural/playful greeting & closing check (strictly domain-clean, non-identity)
+        if cls._is_identity_question(clean_question):
             return None
-        if any(tok in cls._GREETING_CORE_TOKENS for tok in tokens):
-            return "greeting"
-        if any(tok in cls._THANKS_FAREWELL_CORE_TOKENS for tok in tokens):
-            return "thanks_farewell"
-        if "oi" in tokens and len(tokens) <= 5:
-            return "greeting"
-        return None
+        return ResponseDecisionEngine.classify_natural_small_talk(clean_question)
 
     @staticmethod
     def _is_phone_only_message(clean_question: str) -> bool:
@@ -1853,6 +1917,12 @@ class ChatService:
         ascii_lower = strip_vietnamese_accents(clean_question).lower()
         tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
         if not tokens or len(tokens) > 16:
+            return False
+        hesitation_or_question_tokens = {
+            "chua", "khong", "ko", "khoan", "nhung", "gi", "sao",
+            "bao", "nhieu", "freeship", "ship", "huy", "gia", "may",
+        }
+        if any(t in hesitation_or_question_tokens for t in tokens):
             return False
         normalized = " ".join(tokens)
 

@@ -200,10 +200,32 @@ _PUSHBACK_MARKERS = (
 def _detect_interaction_mode(ascii_low: str, has_order_tool: bool) -> str:
     if has_order_tool:
         return "order_action"
-    if any(
+    has_personal_incident = any(
         re.search(rf"\b{re.escape(k)}\b", ascii_low)
-        for k in ("gap nhan vien", "noi chuyen voi nhan vien", "khieu nai", "don minh", "vua nhan bi vo", "giao thieu", "boi thuong", "den bu", "lua dao", "hang gia")
-    ):
+        for k in (
+            "don minh", "don em", "vua nhan", "hang da giao", "bi vo", "vo mat",
+            "giao thieu", "giao nham", "tem la", "tem hoi la", "boi thuong", "den bu",
+        )
+    )
+    is_authenticity_inquiry = (
+        any(
+            k in ascii_low
+            for k in (
+                "phan biet", "hang that", "chinh hang", "tem chong gia",
+                "kiem tra tem", "check ma vach", "cho khac", "shop khac",
+                "noi khac", "ben khac",
+            )
+        )
+        and not has_personal_incident
+        and not any(k in ascii_low for k in ("khieu nai", "hoan tien", "boi thuong", "den bu", "te qua", "that vong"))
+    )
+    complaint_terms = (
+        "gap nhan vien", "noi chuyen voi nhan vien", "khieu nai", "don minh",
+        "vua nhan bi vo", "giao thieu", "boi thuong", "den bu",
+    )
+    if not is_authenticity_inquiry:
+        complaint_terms = (*complaint_terms, "lua dao", "hang gia")
+    if any(re.search(rf"\b{re.escape(k)}\b", ascii_low) for k in complaint_terms):
         return "actual_complaint"
     if any(k in ascii_low for k in ("lam rot", "lo lam", "con minh lo", "rach trung tem", "tu lam vo", "uong thu")):
         return "warranty_exclusion"

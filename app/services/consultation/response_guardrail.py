@@ -627,7 +627,9 @@ class ResponseGuardrail:
         approval_phrases = (
             pol.guardrail.get("return_exception_approval_phrases")
             or (
-                "doi moi ngay", "tien hanh doi moi", "se doi moi", "xu ly doi moi",
+                "doi moi ngay", "duoc doi ngay", "doi ngay", "se doi ngay",
+                "ho tro doi ngay", "doi moi luon", "se doi luon",
+                "tien hanh doi moi", "se doi moi", "xu ly doi moi",
                 "duyet doi tra", "dong y doi tra", "chap nhan doi tra", "hoan tien ngay",
                 "ho tro doi moi ngay", "san sang doi moi", "se hoan tien ngay",
                 "chac chan doi moi", "mien phi ship 2 chieu",
@@ -793,7 +795,20 @@ class ResponseGuardrail:
                 f"để được tư vấn chính sách đại lý phù hợp nhất nhé ạ."
             )
 
-        if any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan")):
+        is_bank_landmark_fallback = (
+            bool(
+                re.search(
+                    r"\b(?:gan|doi dien|canh|sat|truoc cong|ben canh|ngay canh|nha o gan|nha gan)\s+"
+                    r"(?:ngan hang|vietcombank|vietinbank|vcb|atm)\b",
+                    q_ascii,
+                )
+            )
+            and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "tai khoan"))
+        )
+        if (
+            not is_bank_landmark_fallback
+            and any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan"))
+        ):
             return (
                 f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
                 f"trợ lý AI của {pol.brand_display_name} không tự động gửi số tài khoản ngân hàng ạ. "
@@ -836,7 +851,7 @@ class ResponseGuardrail:
             )
 
         if decision is not None:
-            return cls._build_safe_fallback(decision)
+            return cls._build_safe_fallback(decision, query=query)
 
         return (
             f"Dạ anh/chị vui lòng cho {pol.brand_display_name} biết thêm chi tiết cần hỗ trợ, "
@@ -847,7 +862,22 @@ class ResponseGuardrail:
     def _build_safe_fallback(cls, decision: "DecisionResult") -> str:
         pol = load_policy_rules()
         if decision.controlled_fallback_reply and decision.controlled_fallback_reply.strip():
-            return decision.controlled_fallback_reply.strip()
+            ctrl = decision.controlled_fallback_reply.strip()
+            if cls._check_sensitive_bank_info(ctrl) is not None:
+                return bank_guard_msg
+            return internal_id_re.sub("", ctrl).strip()
+
+        if decision.reason == "policy_grounded_in_rag" and query:
+            q_ascii = strip_vietnamese_accents(query).lower()
+            if any(k in q_ascii for k in ("freeship", "ship", "giao hang", "da gel", "chuoi lanh", "van chuyen")):
+                return cls.build_intent_aware_fallback(intents=("shipping_coldchain",), decision=None, query=query, policy_rules=pol)
+            if any(k in q_ascii for k in ("doi tra", "hoan tien", "unboxing", "video", "bao hanh", "vip", "ngoai le")):
+                return cls.build_intent_aware_fallback(intents=("warranty_pushback",), decision=None, query=query, policy_rules=pol)
+            if any(k in q_ascii for k in ("bao mat", "xoa du lieu", "xoa thong tin", "thong tin ca nhan", "tin nhan khuyen mai")):
+                return cls.build_intent_aware_fallback(intents=("privacy",), decision=None, query=query, policy_rules=pol)
+            if any(k in q_ascii for k in ("dai ly", "chiet khau", "map", "nha phan phoi", "lay si")):
+                return cls.build_intent_aware_fallback(intents=("payment_legal_b2b",), decision=None, query=query, policy_rules=pol)
+
         if decision.verified_facts:
             prod_fact_count = sum(
                 1 for f in decision.verified_facts if f.strip().startswith("Sản phẩm:")
@@ -879,7 +909,7 @@ class ResponseGuardrail:
         if not text:
             return GuardrailResult(
                 is_safe=False,
-                final_reply=cls._build_safe_fallback(decision),
+                final_reply=cls._build_safe_fallback(decision, query=query),
                 violation_codes=("EMPTY_REPLY",),
                 reasons=("Câu trả lời trống.",),
                 fallback_used=True,
@@ -1017,7 +1047,7 @@ class ResponseGuardrail:
                     query=query,
                 )
             else:
-                fallback_text = cls._build_safe_fallback(decision)
+                fallback_text = cls._build_safe_fallback(decision, query=query)
             return GuardrailResult(
                 is_safe=False,
                 final_reply=fallback_text,

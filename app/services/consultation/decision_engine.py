@@ -19,6 +19,7 @@ from app.services.consultation.promotion_engine import (
     PriceCalculator,
     PromotionRule,
     extract_requested_quantity,
+    has_negative_quantity_query,
     is_target_total_quantity_query,
 )
 from app.services.consultation.response_guardrail import ResponseGuardrail
@@ -57,12 +58,16 @@ class ResponseDecisionEngine:
         "gap nhan vien", "noi chuyen voi nhan vien", "noi chuyen voi tu van vien",
         "gap tu van vien", "cho gap nguoi", "ket noi nhan vien",
         "chuyen nhan vien", "ho tro truc tiep",
+        "gap nv", "cho gap nv", "noi chuyen voi nv",
+        "human agent", "talk to a human", "speak to a human",
+        "talk to staff", "gap staff", "live agent", "customer support agent",
     )
     _COMPLAINT_MARKERS = (
         "khieu nai", "be vo", "bi vo", "vo mat", "vo nat", "vo nap", "hong hang", "bi hong", "hang gia", "lua dao",
         "hoan tien", "den bu", "boi thuong", "te qua", "that vong", "sai don", "phan nan",
         "giao thieu", "thieu san pham", "sai gia", "tinh sai", "khong hai long", "chat luong kem",
         "giao nham", "hang giao nham", "giao sai", "sai san pham", "sai hang", "tem la", "tem hoi la",
+        "broken", "damaged", "cracked", "leaking", "missing item", "wrong item", "expired product", "spoiled",
     )
     _SMALL_TALK_PHRASES = {
         "hello", "helo", "hi", "hii", "hi shop", "hello shop", "hello dt food",
@@ -71,6 +76,63 @@ class ResponseDecisionEngine:
         "alo", "alooo", "chao", "xin chao", "shop oi", "dt food oi",
         "cam on", "cam on shop", "cam on shop nhe", "thank", "thanks", "tam biet", "bye",
     }
+    _SMALL_TALK_DOMAIN_EXCLUSIONS = (
+        "yen", "rong", "nho", "thach", "che", "sua", "sam", "dong trung", "gia",
+        "mua", "dat", "ban", "ship", "fs", "freeship", "doi tra", "hoan", "vo",
+        "hong", "stk", "tai khoan", "ngan hang", "nhan vien", "nguoi that",
+        "khuyen mai", "uu dai", "giam", "tang", "tu van", "tieu duong", "tre em",
+        "an kieng", "qua", "hop", "loc", "hu", "tho", "thung", "bao quan",
+        "cach dung", "cua hang", "dia chi", "thanh toan", "cod", "chuyen khoan",
+        "hang gia", "chinh hang", "lua dao", "bao mat", "dai ly", "map",
+        "barcode", "ma vach", "taurine", "saffron", "canxi", "menu", "san pham",
+        "loai", "khieu nai", "boi thuong", "den bu", "bao hanh", "kiem hang",
+        "la ai", "ten gi", "danh tinh", "bot a", "robot", "chatbot",
+        "phap nhan", "cong ty", "tnhh", "co phan", "giay phep", "kinh doanh",
+        "quacert", "chung nhan", "gia dinh",
+    )
+
+    @classmethod
+    def classify_natural_small_talk(cls, query: str) -> str | None:
+        """Safely classify natural/playful greetings and polite closings without swallowing domain queries."""
+        if not query or any(ch.isdigit() for ch in query):
+            return None
+        ascii_lower = " ".join(strip_vietnamese_accents(query).lower().split())
+        tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
+        if not tokens or len(tokens) > 14:
+            return None
+        if re.search(r"\b(?:kn|dt)-[a-z0-9]+\b", ascii_lower):
+            return None
+        ascii_for_excl = re.sub(r"\b(?:buon may ban dat|dat khach)\b", " ", ascii_lower)
+        excl_tokens = re.findall(r"[^\W_]+", ascii_for_excl, flags=re.UNICODE)
+        for excl in cls._SMALL_TALK_DOMAIN_EXCLUSIONS:
+            if " " in excl:
+                if excl in ascii_for_excl:
+                    return None
+            elif excl in excl_tokens:
+                return None
+
+        greeting_phrases = (
+            "con thuc khong", "co ai truc khong", "co ai o day khong",
+            "shop con mo khong", "shop con lam khong", "dung day tu chieu",
+            "nguoi dep oi", "shop oi", "em oi", "ad oi", "he lo",
+        )
+        greeting_tokens = {"chao", "hello", "helo", "hi", "hii", "hiii", "alo", "alooo", "hey", "yo", "morning"}
+        if any(p in ascii_lower for p in greeting_phrases) or any(t in greeting_tokens for t in tokens):
+            return "greeting"
+
+        closing_phrases = (
+            "cam on", "tam biet", "chuc shop", "dat khach", "buon may ban dat",
+            "nhan lai sau", "de minh xem", "de anh xem", "de chi xem", "hen gap lai",
+        )
+        closing_tokens = {"thank", "thanks", "tks", "bye"}
+        if (
+            any(p in ascii_lower for p in closing_phrases)
+            or any(t in closing_tokens for t in tokens)
+            or ("ty" in tokens and len(tokens) <= 2 and "cong" not in tokens)
+        ):
+            return "thanks_farewell"
+
+        return None
 
     def __init__(self, catalog: KnowledgeCatalogService) -> None:
         self.catalog = catalog
@@ -85,7 +147,10 @@ class ResponseDecisionEngine:
         ascii_lower = strip_vietnamese_accents(query or "").lower().strip()
         has_accents = ascii_lower != raw_low
         cleaned_ascii = re.sub(r"[^\w\s]", "", ascii_lower).strip()
-        is_small_talk = cleaned_ascii in cls._SMALL_TALK_PHRASES
+        is_small_talk = (
+            cleaned_ascii in cls._SMALL_TALK_PHRASES
+            or cls.classify_natural_small_talk(query or "") is not None
+        )
         wants_policy = (
             any(
                 cls._wb(k, ascii_lower)
@@ -96,23 +161,31 @@ class ResponseDecisionEngine:
                     "tai khoan", "stk", "chuyen khoan", "vietcombank", "vietinbank",
                     "dai ly", "chiet khau", "chuoi lanh", "da gel", "tinh phi ship",
                     "chua vat", "tich luy", "phe duyet", "tong giam doc", "quacert", "chung nhan",
+                    "phan biet", "chinh hang", "tem chong gia", "cua hang", "gio mo cua", "ghe cua hang", "dia chi shop",
+                    "bank transfer", "payment", "pay by", "cod", "delivery", "shipping", "refund", "return policy",
+                    "hsd", "bq",
                 )
             )
             or cls._wb("fs", ascii_lower)
             or (cls._wb("map", ascii_lower) and any(cls._wb(k, ascii_lower) for k in ("gia ban", "dai ly", "quy dinh", "muc phat")))
         )
-        wants_usage_or_storage = any(
-            k in ascii_lower
-            for k in (
-                "xao", "nau", "che bien", "cach dung", "cach an", "ngam",
-                "bao quan", "nhiet do phong", "tu lanh", "han su dung", "an kem",
+        wants_usage_or_storage = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "xao", "nau", "che bien", "cach dung", "cach an", "ngam",
+                    "bao quan", "nhiet do phong", "tu lanh", "han su dung", "an kem",
+                    "expiry", "shelf life", "storage", "how to use",
+                )
             )
+            or bool(re.search(r"\b(?:bq|hsd)\b", ascii_lower))
         )
         # Distinguish hypothetical policy/risk questions and self-caused damage
         # from actual delivery/product complaints that need immediate HANDOFF.
         # Use word boundaries so e.g. "hang gia" (fake goods) never matches inside "hang giao" (delivery).
         has_unaccented_breakage_qty = bool(
             re.search(r"\bvo\s+\d+\s*(?:hu|tho|hop|lo|chai|chen|loc)\b", ascii_lower)
+            or re.search(r"\b(?:broken|damaged|cracked)\s+\d+\s*(?:jar|jars|box|boxes|bottle|bottles|hu|hop)\b", ascii_lower)
         )
         has_complaint_marker = (
             has_unaccented_breakage_qty
@@ -126,6 +199,22 @@ class ResponseDecisionEngine:
             for k in (
                 "don minh", "don em", "vua nhan", "hang da giao", "bi vo", "vo mat",
                 "giao thieu", "giao nham", "tem la", "tem hoi la", "boi thuong", "den bu",
+                "forgot to record", "no unboxing video",
+            )
+        )
+        is_authenticity_inquiry = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "phan biet", "hang that", "chinh hang", "tem chong gia",
+                    "kiem tra tem", "check ma vach", "cho khac", "shop khac",
+                    "noi khac", "ben khac",
+                )
+            )
+            and not has_personal_incident_marker
+            and not any(
+                k in ascii_lower
+                for k in ("khieu nai", "hoan tien", "boi thuong", "den bu", "te qua", "that vong")
             )
         )
         is_policy_timeline_question = (
@@ -144,6 +233,7 @@ class ResponseDecisionEngine:
         ) and not has_personal_incident_marker
         is_strong_complaint = (
             not is_policy_timeline_question
+            and not is_authenticity_inquiry
             and (
                 has_unaccented_breakage_qty
                 or any(
@@ -179,33 +269,60 @@ class ResponseDecisionEngine:
                 for k in ("lam rot", "lo lam", "con minh lo", "minh lo", "rach trung tem", "tu lam roi", "tu lam vo")
             )
         )
-        wants_bank_transfer_details = (
-            any(
+        is_bank_landmark = (
+            (
+                bool(
+                    re.search(
+                        r"\b(?:gan|doi dien|canh|sat|truoc cong|ben canh|ngay canh|nha o gan|nha gan)\s+"
+                        r"(?:ngan hang|vietcombank|vietinbank|vcb|atm)\b",
+                        ascii_lower,
+                    )
+                )
+                or "nha o gan" in ascii_lower
+            )
+            and not any(
                 k in ascii_lower
                 for k in (
-                    "stk",
-                    "so tai khoan",
-                    "tai khoan ngan hang",
-                    "ngan hang nao",
-                    "ngan hang gi",
-                    "thong tin chuyen khoan",
-                    "thong tin tai khoan",
-                    "thong tin ngan hang",
-                    "chuyen vao",
-                    "chuyen khoan vao",
-                    "ck vao",
-                    "ck stk",
-                    "vietcombank",
-                    "vietinbank",
-                    "chu tai khoan",
+                    "stk", "so tai khoan", "tai khoan", "chuyen khoan",
+                    "ck ", "chuyen vao", "chu tai khoan", "thanh toan", "gui tien",
                 )
             )
-            or bool(re.search(r"\bvcb\b", ascii_lower))
-            or (
-                "chuyen khoan" in ascii_lower
-                and any(
+        )
+        wants_bank_transfer_details = (
+            not is_bank_landmark
+            and (
+                any(
                     k in ascii_lower
-                    for k in ("nao", "dau", "gi", "sao", "xin", "cho hoi", "cho minh", "cho em", "gui")
+                    for k in (
+                        "stk",
+                        "so tai khoan",
+                        "tai khoan ngan hang",
+                        "ngan hang nao",
+                        "ngan hang gi",
+                        "thong tin chuyen khoan",
+                        "thong tin tai khoan",
+                        "thong tin ngan hang",
+                        "chuyen vao",
+                        "chuyen khoan vao",
+                        "ck vao",
+                        "ck stk",
+                        "vietcombank",
+                        "vietinbank",
+                        "chu tai khoan",
+                        "bank account",
+                        "transfer info",
+                        "account number",
+                        "banking info",
+                        "wire info",
+                    )
+                )
+                or bool(re.search(r"\bvcb\b", ascii_lower))
+                or (
+                    "chuyen khoan" in ascii_lower
+                    and any(
+                        k in ascii_lower
+                        for k in ("nao", "dau", "gi", "sao", "xin", "cho hoi", "cho minh", "cho em", "gui")
+                    )
                 )
             )
         )
@@ -241,7 +358,10 @@ class ResponseDecisionEngine:
             "wants_price": wants_price,
             "wants_wholesale": wants_wholesale,
             "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
-            "wants_bank_transfer": any(k in ascii_lower for k in ("stk", "so tai khoan", "tai khoan", "chuyen khoan", "vietcombank", "vietinbank")),
+            "wants_bank_transfer": (
+                not is_bank_landmark
+                and any(k in ascii_lower for k in ("stk", "so tai khoan", "tai khoan", "chuyen khoan", "vietcombank", "vietinbank"))
+            ),
             "wants_bank_transfer_details": wants_bank_transfer_details,
             "wants_promo": wants_promo,
             "wants_comparison": wants_comparison,
@@ -475,6 +595,12 @@ class ResponseDecisionEngine:
 
         # 0. Small-talk greeting / thanks / farewell (consistent with ChatService)
         if needs["is_small_talk"] and (pu_res is None or pu_res.matched_product is None):
+            st_kind = self.classify_natural_small_talk(query)
+            reply_txt = (
+                f"Dạ cảm ơn quý khách đã ghé {BRAND_DISPLAY_NAME} ạ! Khi nào cần tư vấn thêm sản phẩm, quý khách cứ nhắn em nhé!"
+                if st_kind == "thanks_farewell"
+                else f"{BRAND_DISPLAY_NAME} xin chào quý khách ạ! Quý khách cần {BRAND_DISPLAY_NAME} hỗ trợ gì ạ?"
+            )
             return DecisionResult(
                 decision="ANSWER",
                 reason="small_talk_greeting_or_farewell",
@@ -1126,6 +1252,36 @@ class ResponseDecisionEngine:
                 if str(pr.get("title", "")).lower() not in prev_summary
             ]
 
+            # Reject negative purchase quantities explicitly so the LLM never silently converts '-3' to '3'
+            if has_negative_quantity_query(query):
+                retail_note_bits: list[str] = []
+                for p in prices:
+                    if str(p.get("price_type", "")).lower() == "retail_vat" and int(p.get("amount_vnd", 0) or 0) > 0:
+                        retail_note_bits.append(
+                            f"giá bán lẻ {int(p['amount_vnd']):,}đ/{str(p.get('spec_unit') or 'đơn vị').strip()}"
+                        )
+                        break
+                price_note = f" ({', '.join(retail_note_bits)})" if retail_note_bits else ""
+                neg_reply = (
+                    f"Dạ số lượng đặt hàng cần là số nguyên dương (từ 1 trở lên) ạ. "
+                    f"Sản phẩm {mp.name}{price_note} — anh/chị vui lòng xác nhận lại số lượng muốn mua "
+                    f"(ví dụ 3 hũ) để em tính tổng tiền và kiểm tra khuyến mãi chính xác nhé ạ!"
+                )
+                return DecisionResult(
+                    decision="ASK_CLARIFICATION",
+                    reason="invalid_negative_quantity",
+                    confidence=0.95,
+                    matched_product=mp,
+                    verified_facts=[
+                        *facts,
+                        "Lưu ý quan trọng: Khách nhập số lượng âm (không hợp lệ) — TUYỆT ĐỐI KHÔNG tự tính tổng tiền cho số lượng âm hay tự đổi thành số dương; chỉ báo đơn giá xác minh và mời khách xác nhận lại số lượng nguyên dương (từ 1 trở lên).",
+                    ],
+                    missing_information=["số lượng nguyên dương hợp lệ"],
+                    clarification_question=neg_reply,
+                    source_refs=sources,
+                    controlled_fallback_reply=neg_reply,
+                )
+
             # Resolve requested quantity (from current query, or inherit from prior turn ONLY
             # when continuing the exact same product or answering an ambiguous/missing_context clarification)
             qty = requested_quantity or extract_requested_quantity(query)
@@ -1165,11 +1321,20 @@ class ResponseDecisionEngine:
             if retail_unit_price <= 0 and len(prices) == 1:
                 retail_unit_price = int(prices[0].get("amount_vnd", 0) or 0)
 
+            q_raw_unit = (query or "").lower()
             q_ascii_unit = strip_vietnamese_accents(query or "").lower()
+            for idiom in ("hop ly", "phu hop", "hop tac", "hop mat", "hop dong", "hop le", "goi dien", "goi lai", "goi cho", "bi hu", "hu hong", "hu hai", "nuoc loc", "loc nuoc"):
+                if idiom in q_ascii_unit:
+                    q_ascii_unit = re.sub(rf"\b{re.escape(idiom)}\b", " ", q_ascii_unit)
             has_case_unit = bool(re.search(r"\b(?:thung|kien|case)\b", q_ascii_unit))
-            has_retail_pack_unit = bool(
-                re.search(r"\b(?:loc|log|hu|tho|chen|hop|khay|goi)\b", q_ascii_unit)
-            )
+            if q_raw_unit != strip_vietnamese_accents(query or "").lower():
+                has_retail_pack_unit = bool(
+                    re.search(r"\b(?:lốc|log|hũ|thố|chén|hộp|khay|gói)\b", q_raw_unit)
+                )
+            else:
+                has_retail_pack_unit = bool(
+                    re.search(r"\b(?:loc|log|hu|tho|chen|hop|khay|goi)\b", q_ascii_unit)
+                )
             is_case_only_qty = has_case_unit and not has_retail_pack_unit
 
             promo_rules = [
