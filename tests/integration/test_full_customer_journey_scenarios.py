@@ -19,7 +19,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from app.config import Settings
 from app.main import create_app
 from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
-from tests.conftest import FakeToolCallingChatModel
+from tests.conftest import FakeToolCallingChatModel, copy_or_seed_dtfood_db
 from tests.test_escalation import FakeSpreadsheet, FakeWorksheet, install_fake_gspread
 
 
@@ -215,11 +215,8 @@ def _setup_real_copy_app(
     fake_embeddings: Any,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo_db = Path("storage/chatbot.db")
-    db_copy = tmp_path / "chatbot_journey.db"
-    has_repo_db = repo_db.exists()
-    if has_repo_db:
-        shutil.copy2(repo_db, db_copy)
+    db_copy = copy_or_seed_dtfood_db(tmp_path, "chatbot_journey.db")
+    has_repo_db = True
 
     donhang_ws = FakeWorksheet(
         title="DonHang",

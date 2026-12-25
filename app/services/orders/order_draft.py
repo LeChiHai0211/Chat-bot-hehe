@@ -11,8 +11,90 @@ from typing import Any
 from app.db import Database, utc_now_iso
 from app.services.rag_service import strip_vietnamese_accents
 
-_PRODUCT_LOCKED_FIELDS = frozenset({"product_id", "product_name", "quantity", "unit_price"})
+_PRODUCT_LOCKED_FIELDS = frozenset({"product_id", "product_name", "quantity", "unit_price", "items"})
 _COMPUTED_TOTAL_FIELDS = frozenset({"gift_quantity", "total_quantity", "subtotal", "discount", "shipping_fee", "total_amount"})
+
+
+def _normalize_cart_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize one OrderDraft line item into {product_id, product_name, quantity, unit_price, subtotal}."""
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("product_name") or "").strip()
+    pid = str(item.get("product_id") or "").strip()
+    if not name and not pid:
+        return None
+    qty = max(0, int(item.get("quantity", 0) or 0))
+    unit_price = max(0, int(item.get("unit_price", 0) or 0))
+    subtotal = int(item.get("subtotal", qty * unit_price) or (qty * unit_price))
+    out: dict[str, Any] = {
+        "product_id": pid,
+        "product_name": name or pid,
+        "quantity": qty,
+        "unit_price": unit_price,
+        "subtotal": subtotal,
+    }
+    sku = str(item.get("sku") or "").strip()
+    if sku:
+        out["sku"] = sku
+    return out
+
+
+def _format_items_product_name(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return ""
+    if len(items) == 1:
+        return str(items[0].get("product_name") or "").strip()
+    return " + ".join(
+        f"{max(1, int(it.get('quantity', 1) or 1))}x {str(it.get('product_name') or '').strip()}"
+        for it in items
+        if str(it.get("product_name") or "").strip()
+    )
+
+
+def _sync_top_level_from_items(payload: dict[str, Any]) -> dict[str, Any]:
+    """Synchronize legacy top-level single-SKU fields from payload['items'] (and vice versa)."""
+    raw_items = payload.get("items")
+    if isinstance(raw_items, list):
+        norm_items = [ni for it in raw_items if (ni := _normalize_cart_item(it)) is not None]
+        payload["items"] = norm_items
+        if norm_items:
+            total_qty = sum(int(it.get("quantity", 0) or 0) for it in norm_items)
+            total_sub = sum(int(it.get("subtotal", 0) or 0) for it in norm_items)
+            payload["product_id"] = str(norm_items[0].get("product_id") or "")
+            payload["product_name"] = _format_items_product_name(norm_items)
+            payload["quantity"] = total_qty
+            if len(norm_items) == 1:
+                payload["unit_price"] = int(norm_items[0].get("unit_price", 0) or 0)
+            else:
+                payload["unit_price"] = int(round(total_sub / total_qty)) if total_qty > 0 else 0
+            if payload.get("subtotal") in (None, 0) and total_sub > 0:
+                payload["subtotal"] = total_sub
+            if payload.get("total_amount") in (None, 0) and total_sub > 0:
+                discount = int(payload.get("discount", 0) or 0)
+                ship = int(payload.get("shipping_fee", 0) or 0)
+                payload["total_amount"] = max(0, total_sub - discount + ship)
+        else:
+            payload["product_id"] = ""
+            payload["product_name"] = ""
+            payload["quantity"] = 0
+            payload["unit_price"] = 0
+            payload["subtotal"] = 0
+            payload["gift_quantity"] = 0
+            payload["total_quantity"] = 0
+            payload["discount"] = 0
+            payload["total_amount"] = 0
+    elif payload.get("product_name"):
+        single = _normalize_cart_item(
+            {
+                "product_id": payload.get("product_id", ""),
+                "product_name": payload.get("product_name", ""),
+                "quantity": int(payload.get("quantity", 0) or 0),
+                "unit_price": int(payload.get("unit_price", 0) or 0),
+            }
+        )
+        if single is not None:
+            payload["items"] = [single]
+    return payload
 
 
 class OrderDraftService:
@@ -100,9 +182,12 @@ class OrderDraftService:
                         merged.pop(key, None)
 
                 for k, v in patch.items():
-                    if v is not None and str(v).strip() != "":
+                    if k == "items" and isinstance(v, list):
+                        merged["items"] = v
+                    elif v is not None and (isinstance(v, (dict, list, bool, int, float)) or str(v).strip() != ""):
                         merged[k] = v
 
+                _sync_top_level_from_items(merged)
                 payload_json = json.dumps(merged, ensure_ascii=False)
                 conn.execute(
                     """
@@ -229,13 +314,30 @@ class OrderDraftService:
                 continue
             if isinstance(val, str) and not val.strip():
                 continue
-            if key in _PRODUCT_LOCKED_FIELDS and prev_payload.get(key) not in (None, "", 0) and not explicit_product_change:
+            if key in _PRODUCT_LOCKED_FIELDS and prev_payload.get(key) not in (None, "", 0, []) and not explicit_product_change:
                 continue
             if key in _COMPUTED_TOTAL_FIELDS and prev_payload.get(key) is not None and not (explicit_product_change or allow_recalculated_totals):
                 continue
             if explicit_product_change and key in _PRODUCT_LOCKED_FIELDS and prev_payload.get(key) != val:
                 product_field_changed = True
             safe_patch[key] = val
+
+        # If caller explicitly replaced single-SKU fields without providing items, keep items synced
+        if explicit_product_change and "items" not in safe_patch and any(
+            k in safe_patch for k in ("product_id", "product_name", "quantity", "unit_price")
+        ):
+            prev_items = prev_payload.get("items")
+            if not isinstance(prev_items, list) or len(prev_items) <= 1:
+                updated_item = _normalize_cart_item(
+                    {
+                        "product_id": safe_patch.get("product_id", prev_payload.get("product_id", "")),
+                        "product_name": safe_patch.get("product_name", prev_payload.get("product_name", "")),
+                        "quantity": safe_patch.get("quantity", prev_payload.get("quantity", 0)),
+                        "unit_price": safe_patch.get("unit_price", prev_payload.get("unit_price", 0)),
+                    }
+                )
+                if updated_item is not None:
+                    safe_patch["items"] = [updated_item]
 
         if "address_components" in patch and isinstance(patch["address_components"], dict):
             merged_comp = self.merge_address_components(
@@ -276,6 +378,250 @@ class OrderDraftService:
             clear_fields=fields_to_clear,
         )
 
+    @staticmethod
+    def _existing_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = payload.get("items")
+        if isinstance(raw, list) and raw:
+            return [ni for it in raw if (ni := _normalize_cart_item(it)) is not None]
+        if payload.get("product_name"):
+            single = _normalize_cart_item(
+                {
+                    "product_id": payload.get("product_id", ""),
+                    "product_name": payload.get("product_name", ""),
+                    "quantity": int(payload.get("quantity", 0) or 0),
+                    "unit_price": int(payload.get("unit_price", 0) or 0),
+                }
+            )
+            return [single] if single is not None else []
+        return []
+
+    @staticmethod
+    def _items_match(item: dict[str, Any], product_id: str = "", product_name: str = "") -> bool:
+        if product_id and str(item.get("product_id") or "").strip() == product_id.strip():
+            return True
+        if product_name:
+            a = strip_vietnamese_accents(str(item.get("product_name") or "")).lower().strip()
+            b = strip_vietnamese_accents(product_name).lower().strip()
+            if a and b and (a == b or b in a or a in b):
+                return True
+        return False
+
+    def add_item(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        *,
+        product_id: str,
+        product_name: str,
+        quantity: int,
+        unit_price: int,
+        sku: str = "",
+        ttl_hours: float | None = None,
+    ) -> dict[str, Any]:
+        """Add a product line item to the draft cart (or increment quantity if already present)."""
+        existing = self.get_draft(team_id, user_id, conversation_id)
+        prev_payload = dict((existing or {}).get("payload") or {})
+        items = self._existing_items(prev_payload)
+        qty_add = max(1, int(quantity or 1))
+        price_val = max(0, int(unit_price or 0))
+
+        matched_idx = next(
+            (i for i, it in enumerate(items) if self._items_match(it, product_id, product_name)),
+            None,
+        )
+        if matched_idx is not None:
+            cur = dict(items[matched_idx])
+            new_qty = int(cur.get("quantity", 0) or 0) + qty_add
+            new_price = price_val if price_val > 0 else int(cur.get("unit_price", 0) or 0)
+            cur["quantity"] = new_qty
+            cur["unit_price"] = new_price
+            cur["subtotal"] = new_qty * new_price
+            if sku:
+                cur["sku"] = sku
+            items[matched_idx] = cur
+        else:
+            new_item = _normalize_cart_item(
+                {
+                    "product_id": product_id,
+                    "product_name": product_name,
+                    "quantity": qty_add,
+                    "unit_price": price_val,
+                    "subtotal": qty_add * price_val,
+                    "sku": sku,
+                }
+            )
+            if new_item is not None:
+                items.append(new_item)
+
+        subtotal = sum(int(it.get("subtotal", 0) or 0) for it in items)
+        return self.merge_slots(
+            team_id,
+            user_id,
+            conversation_id,
+            {
+                "items": items,
+                "gift_quantity": 0,
+                "total_quantity": sum(int(it.get("quantity", 0) or 0) for it in items),
+                "subtotal": subtotal,
+                "discount": 0,
+                "total_amount": subtotal + int(prev_payload.get("shipping_fee", 0) or 0),
+            },
+            explicit_product_change=True,
+            allow_recalculated_totals=True,
+            ttl_hours=ttl_hours,
+        )
+
+    def replace_item(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        *,
+        product_id: str,
+        product_name: str,
+        quantity: int | None = None,
+        unit_price: int = 0,
+        target_product_id: str | None = None,
+        sku: str = "",
+        ttl_hours: float | None = None,
+    ) -> dict[str, Any]:
+        """Swap an existing item (or the single active item) while preserving shipping/customer slots."""
+        existing = self.get_draft(team_id, user_id, conversation_id)
+        prev_payload = dict((existing or {}).get("payload") or {})
+        items = self._existing_items(prev_payload)
+        price_val = max(0, int(unit_price or 0))
+
+        target_idx: int | None = None
+        if target_product_id:
+            target_idx = next(
+                (i for i, it in enumerate(items) if self._items_match(it, target_product_id, "")),
+                None,
+            )
+        if target_idx is None and items:
+            target_idx = len(items) - 1
+
+        fallback_qty = int(items[target_idx].get("quantity", 1) or 1) if target_idx is not None else 1
+        new_qty = max(1, int(quantity)) if (quantity is not None and int(quantity) > 0) else fallback_qty
+        replacement = _normalize_cart_item(
+            {
+                "product_id": product_id,
+                "product_name": product_name,
+                "quantity": new_qty,
+                "unit_price": price_val,
+                "subtotal": new_qty * price_val,
+                "sku": sku,
+            }
+        )
+        if replacement is not None:
+            if target_idx is not None:
+                items[target_idx] = replacement
+            else:
+                items = [replacement]
+
+        subtotal = sum(int(it.get("subtotal", 0) or 0) for it in items)
+        return self.merge_slots(
+            team_id,
+            user_id,
+            conversation_id,
+            {
+                "items": items,
+                "gift_quantity": 0,
+                "total_quantity": sum(int(it.get("quantity", 0) or 0) for it in items),
+                "subtotal": subtotal,
+                "discount": 0,
+                "total_amount": subtotal + int(prev_payload.get("shipping_fee", 0) or 0),
+            },
+            explicit_product_change=True,
+            allow_recalculated_totals=True,
+            ttl_hours=ttl_hours,
+        )
+
+    def remove_item(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        *,
+        product_id: str = "",
+        product_name: str = "",
+        ttl_hours: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Remove a matching item from the draft cart while preserving customer/shipping/payment slots."""
+        existing = self.get_draft(team_id, user_id, conversation_id)
+        if existing is None:
+            return None
+        prev_payload = dict(existing.get("payload") or {})
+        items = self._existing_items(prev_payload)
+        remaining = [
+            it for it in items if not self._items_match(it, product_id, product_name)
+        ]
+        if len(remaining) == len(items):
+            return existing
+        subtotal = sum(int(it.get("subtotal", 0) or 0) for it in remaining)
+        return self.merge_slots(
+            team_id,
+            user_id,
+            conversation_id,
+            {
+                "items": remaining,
+                "gift_quantity": 0,
+                "total_quantity": sum(int(it.get("quantity", 0) or 0) for it in remaining),
+                "subtotal": subtotal,
+                "discount": 0,
+                "total_amount": subtotal + (int(prev_payload.get("shipping_fee", 0) or 0) if remaining else 0),
+            },
+            explicit_product_change=True,
+            allow_recalculated_totals=True,
+            ttl_hours=ttl_hours,
+        )
+
+    def update_item_quantity(
+        self,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        *,
+        quantity: int,
+        product_id: str = "",
+        product_name: str = "",
+        ttl_hours: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Update quantity of a specific or active cart item while preserving shipping slots."""
+        existing = self.get_draft(team_id, user_id, conversation_id)
+        if existing is None:
+            return None
+        prev_payload = dict(existing.get("payload") or {})
+        items = self._existing_items(prev_payload)
+        if not items:
+            return existing
+        new_qty = max(1, int(quantity))
+        target_idx = next(
+            (i for i, it in enumerate(items) if self._items_match(it, product_id, product_name)),
+            len(items) - 1,
+        )
+        cur = dict(items[target_idx])
+        cur["quantity"] = new_qty
+        cur["subtotal"] = new_qty * int(cur.get("unit_price", 0) or 0)
+        items[target_idx] = cur
+        subtotal = sum(int(it.get("subtotal", 0) or 0) for it in items)
+        return self.merge_slots(
+            team_id,
+            user_id,
+            conversation_id,
+            {
+                "items": items,
+                "gift_quantity": 0,
+                "total_quantity": sum(int(it.get("quantity", 0) or 0) for it in items),
+                "subtotal": subtotal,
+                "discount": 0,
+                "total_amount": subtotal + int(prev_payload.get("shipping_fee", 0) or 0),
+            },
+            explicit_product_change=True,
+            allow_recalculated_totals=True,
+            ttl_hours=ttl_hours,
+        )
+
     def recalculate_totals(
         self,
         team_id: str,
@@ -293,20 +639,39 @@ class OrderDraftService:
         if draft is None:
             return None
         p = draft["payload"]
-        qty = int(p.get("quantity", 0) or 0)
-        unit_price = int(p.get("unit_price", 0) or 0)
-        if qty <= 0 or unit_price <= 0:
+        items = self._existing_items(p)
+        line_items: list[OrderLineItem] = []
+        if items:
+            for it in items:
+                iq = int(it.get("quantity", 0) or 0)
+                ip = int(it.get("unit_price", 0) or 0)
+                if iq > 0 and ip > 0:
+                    line_items.append(
+                        OrderLineItem(
+                            product_id=str(it.get("product_id", "") or it.get("product_name", "")),
+                            product_name=str(it.get("product_name", "")),
+                            unit_price_vnd=ip,
+                            quantity=iq,
+                        )
+                    )
+        else:
+            qty = int(p.get("quantity", 0) or 0)
+            unit_price = int(p.get("unit_price", 0) or 0)
+            if qty > 0 and unit_price > 0:
+                line_items.append(
+                    OrderLineItem(
+                        product_id=str(p.get("product_id", "") or p.get("product_name", "")),
+                        product_name=str(p.get("product_name", "")),
+                        unit_price_vnd=unit_price,
+                        quantity=qty,
+                    )
+                )
+
+        if not line_items:
             raise ValueError("Sản phẩm, số lượng và đơn giá xác minh phải hợp lệ trước khi tính tổng tiền.")
 
         bd = PriceCalculator.calculate(
-            items=[
-                OrderLineItem(
-                    product_id=str(p.get("product_id", "") or p.get("product_name", "")),
-                    product_name=str(p.get("product_name", "")),
-                    unit_price_vnd=unit_price,
-                    quantity=qty,
-                )
-            ],
+            items=line_items,
             promotions=promotions,
             shipping_fee_vnd=shipping_fee_vnd,
             as_of_date=as_of_date,
@@ -432,12 +797,23 @@ class OrderDraftService:
     @staticmethod
     def build_structured_summary(draft_payload: dict[str, Any]) -> str:
         """Build deterministic order summary strictly from structured draft fields (never LLM memory)."""
+        raw_items = draft_payload.get("items")
+        items = (
+            [ni for it in raw_items if (ni := _normalize_cart_item(it)) is not None]
+            if isinstance(raw_items, list)
+            else []
+        )
         prod = str(draft_payload.get("product_name", "") or "Chưa rõ sản phẩm").strip()
         qty = int(draft_payload.get("quantity", 0) or 0)
         gift_qty = int(draft_payload.get("gift_quantity", 0) or 0)
         total_delivered = qty + gift_qty
         unit_price = int(draft_payload.get("unit_price", 0) or 0)
-        subtotal = int(draft_payload.get("subtotal", qty * unit_price) or 0)
+        default_subtotal = (
+            sum(int(it.get("subtotal", 0) or 0) for it in items)
+            if items
+            else qty * unit_price
+        )
+        subtotal = int(draft_payload.get("subtotal", default_subtotal) or default_subtotal)
         discount = int(draft_payload.get("discount", 0) or 0)
         shipping_fee = int(draft_payload.get("shipping_fee", 0) or 0)
         total_amount = int(draft_payload.get("total_amount", max(0, subtotal - discount + shipping_fee)) or 0)
@@ -445,6 +821,31 @@ class OrderDraftService:
         phone = str(draft_payload.get("phone", "") or "Chưa có").strip()
         address = str(draft_payload.get("address", "") or "Chưa có").strip()
         payment = str(draft_payload.get("payment_method", "") or "Chưa chọn").strip()
+
+        if len(items) >= 2:
+            item_lines = []
+            for it in items:
+                it_name = str(it.get("product_name", "")).strip()
+                it_qty = int(it.get("quantity", 0) or 0)
+                it_price = int(it.get("unit_price", 0) or 0)
+                it_sub = int(it.get("subtotal", it_qty * it_price) or 0)
+                if it_price > 0:
+                    item_lines.append(f"   - {it_name} x {it_qty} ({it_price:,}đ = {it_sub:,}đ)")
+                else:
+                    item_lines.append(f"   - {it_name} x {it_qty}")
+            lines = [
+                "Dạ em xin tóm tắt thông tin đơn hàng của anh/chị:",
+                "1. Danh sách sản phẩm:\n" + "\n".join(item_lines),
+                f"2. Tổng số lượng mua: {qty}" + (f" (Tặng: {gift_qty}, Tổng nhận: {total_delivered})" if gift_qty > 0 else ""),
+                f"3. Tạm tính: {subtotal:,}đ"
+                + (f" | Giảm giá: {discount:,}đ" if discount > 0 else "")
+                + (f" | Phí ship: {shipping_fee:,}đ" if shipping_fee > 0 else ""),
+                f"4. Tổng thanh toán: {total_amount:,}đ",
+                f"5. Người nhận: {name} - SĐT: {phone}",
+                f"6. Địa chỉ giao hàng: {address}",
+                f"7. Thanh toán: {payment}",
+            ]
+            return "\n".join(lines)
 
         lines = [
             "Dạ em xin tóm tắt thông tin đơn hàng của anh/chị:",

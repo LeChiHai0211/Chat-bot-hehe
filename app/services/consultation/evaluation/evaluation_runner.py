@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+import inspect
 from pathlib import Path
 import time
 from typing import Any
@@ -83,22 +84,37 @@ class GroundedEvaluationFakeLLM(BaseChatModel):
     @staticmethod
     def _render_grounded_reply(sys_text: str, user_query: str) -> str:
         # Extract verified facts lines injected by ResponseDecisionEngine / ChatService
+        # Anchor strictly on verified-facts / product-context sections (not core/module rules).
         verified_lines: list[str] = []
-        in_verified = False
+        in_product_ctx = False
+        in_verified_facts = False
         for line in sys_text.splitlines():
             stripped = line.strip()
-            if stripped.startswith("# Dữ liệu đã xác minh") or stripped.startswith("- Sản phẩm:") or stripped.startswith("- Giá"):
-                in_verified = True
-            if in_verified:
-                if stripped.startswith("# ") and "Dữ liệu đã xác minh" not in stripped:
-                    in_verified = False
+            if stripped.startswith("# NGỮ CẢNH SẢN PHẨM ĐÃ XÁC ĐỊNH"):
+                in_product_ctx = True
+                in_verified_facts = False
+                continue
+            if stripped.startswith("- Dữ liệu đã xác minh:") or stripped.startswith("# Dữ liệu đã xác minh"):
+                in_verified_facts = True
+                in_product_ctx = False
+                continue
+            if stripped.startswith("# "):
+                in_product_ctx = False
+                in_verified_facts = False
+                continue
+            if in_verified_facts:
+                if stripped.startswith("+ "):
+                    verified_lines.append(stripped[2:])
                 elif stripped.startswith("- "):
+                    in_verified_facts = False
+            elif in_product_ctx:
+                if stripped.startswith("- "):
                     verified_lines.append(stripped[2:])
 
         if verified_lines:
             joined = "; ".join(verified_lines[:15])
-            return f"Dạ DT Food xin thông tin đến quý khách: {joined}."
-        return f"Dạ DT Food xin chào quý khách ạ! Em đã ghi nhận câu hỏi '{user_query}' và sẵn sàng hỗ trợ ạ."
+            return f"Dạ DT Food xin thông tin đến anh/chị: {joined}."
+        return f"Dạ DT Food xin chào anh/chị ạ! Em đã ghi nhận câu hỏi '{user_query}' và sẵn sàng hỗ trợ ạ."
 
 
 @dataclass
@@ -171,6 +187,7 @@ class EvaluationRunResult:
 
 def _build_eval_settings(tmp_dir: Path) -> Settings:
     return Settings(
+        _env_file=None,
         app_env="test",
         app_api_keys="eval-secret-key",
         db_path=str(tmp_dir / "eval.db"),
@@ -178,6 +195,10 @@ def _build_eval_settings(tmp_dir: Path) -> Settings:
         embedding_provider="huggingface",
         llm_provider="groq",
         groq_api_key="eval-dummy-groq",
+        enable_google_sheet=False,
+        enable_messenger=False,
+        seed_on_startup=False,
+        warmup_on_startup=False,
         llm_single_pass_info_rag=False,
         semantic_cache_enabled=False,
         messenger_sync_drain_in_test=True,
@@ -257,6 +278,28 @@ def run_evaluation_suite(
 
     run_result = EvaluationRunResult(total_cases=len(dataset))
 
+    # Spy wrappers on pu.understand & decision_engine.decide so we capture the REAL
+    # decision and product understanding executed inside ChatService.chat() (no split-brain).
+    orig_understand = pu.understand
+    orig_decide = decision_engine.decide
+    captured_turn_state: dict[str, Any] = {"pu_res": None, "dec": None, "as_of_date": None}
+
+    def _spied_understand(*args: Any, **kwargs: Any) -> Any:
+        res = orig_understand(*args, **kwargs)
+        captured_turn_state["pu_res"] = res
+        return res
+
+    def _spied_decide(*args: Any, **kwargs: Any) -> DecisionResult:
+        if not kwargs.get("as_of_date") and captured_turn_state.get("as_of_date"):
+            kwargs["as_of_date"] = captured_turn_state["as_of_date"]
+        res = orig_decide(*args, **kwargs)
+        captured_turn_state["dec"] = res
+        return res
+
+    pu.understand = _spied_understand  # type: ignore[method-assign]
+    decision_engine.decide = _spied_decide  # type: ignore[method-assign]
+    chat_supports_as_of = "as_of_date" in inspect.signature(chat_service.chat).parameters
+
     try:
         for case in dataset:
             case_res = CaseExecutionResult(
@@ -278,41 +321,56 @@ def run_evaluation_suite(
 
                 t0 = time.perf_counter()
                 error_msg: str | None = None
+                captured_turn_state["pu_res"] = None
+                captured_turn_state["dec"] = None
+                captured_turn_state["as_of_date"] = as_of.isoformat()
                 try:
-                    # 1. Inspect structured consultation components (with deterministic as_of_date)
-                    conv_ctx = ctx_mgr.get_context(team_id, user_id, conv_id)
-                    pu_res = pu.understand(
-                        team_id=team_id,
-                        query=turn.query,
-                        conversation_context=conv_ctx,
-                    )
-                    _, raw_rows = db.list_knowledge_items(team_id, search=turn.query, limit=3)
-                    rag_docs = [
-                        Document(
-                            page_content=str(r.get("content", "")),
-                            metadata={"id": r.get("id"), "title": r.get("title")},
-                        )
-                        for r in raw_rows
-                    ]
-                    dec: DecisionResult = decision_engine.decide(
-                        team_id=team_id,
-                        query=turn.query,
-                        pu_res=pu_res,
-                        conv_ctx=conv_ctx,
-                        rag_docs=rag_docs,
-                        as_of_date=as_of.isoformat(),
-                    )
-
-                    # 2. Run full ChatService.chat() flow
-                    chat_resp = chat_service.chat(
-                        team_id=team_id,
-                        user_id=user_id,
-                        conversation_id=conv_id,
-                        question=turn.query,
-                        greeting_already_sent=(idx > 0),
-                        event_id=turn.event_id,
-                    )
+                    chat_kwargs: dict[str, Any] = {
+                        "team_id": team_id,
+                        "user_id": user_id,
+                        "conversation_id": conv_id,
+                        "question": turn.query,
+                        "greeting_already_sent": (idx > 0),
+                        "event_id": turn.event_id,
+                    }
+                    if chat_supports_as_of:
+                        chat_kwargs["as_of_date"] = as_of.isoformat()
+                    chat_resp = chat_service.chat(**chat_kwargs)
                     reply_text = chat_resp.answer or ""
+
+                    pu_res = captured_turn_state["pu_res"]
+                    dec = captured_turn_state["dec"]
+                    if dec is None:
+                        if getattr(chat_resp, "escalated", False) or getattr(chat_resp, "handoff_id", None):
+                            dec = DecisionResult(
+                                decision="HANDOFF",
+                                reason="chat_service_fast_path_handoff",
+                                confidence=1.0,
+                                controlled_fallback_reply=reply_text,
+                            )
+                        elif turn.is_small_talk:
+                            dec = DecisionResult(
+                                decision="ANSWER",
+                                reason="chat_service_small_talk_fast_path",
+                                confidence=1.0,
+                                controlled_fallback_reply=reply_text,
+                            )
+                        else:
+                            # Fallback inspection only when chat_service bypassed decision_engine
+                            conv_ctx = ctx_mgr.get_context(team_id, user_id, conv_id)
+                            pu_res = pu_res or orig_understand(
+                                team_id=team_id,
+                                query=turn.query,
+                                conversation_context=conv_ctx,
+                            )
+                            dec = orig_decide(
+                                team_id=team_id,
+                                query=turn.query,
+                                pu_res=pu_res,
+                                conv_ctx=conv_ctx,
+                                rag_docs=[],
+                                as_of_date=as_of.isoformat(),
+                            )
                     actual_decision = dec.decision
                 except Exception as exc:
                     error_msg = f"{type(exc).__name__}: {exc}"

@@ -61,6 +61,9 @@ class ResponseGuardrail:
         "chua den ngay",
         "cho xac minh",
         "chua xac nhan",
+        "chua duoc xac nhan",
+        "chua co trong",
+        "chua nam trong",
         "cho nhan vien xac minh",
         "chua co du lieu xac minh",
         "dang xay dung",
@@ -68,10 +71,14 @@ class ResponseGuardrail:
         "dang trong qua trinh chuan hoa",
         "chua co bang",
         "chua cong bo",
-        "khong cong don",
-        "chi ap dung cung ma",
+        "chua co so lieu chinh thuc",
+        "khong duoc ap dung",
         "khong ap dung khac ma",
+    )
+    _STACKING_DISCLAIMER_MARKERS = (
+        "khong cong don",
         "khong duoc cong don",
+        "chi ap dung cung ma",
     )
     _NON_OFFER_PROMO_PHRASES = (
         "tin nhan khuyen mai",
@@ -81,6 +88,17 @@ class ResponseGuardrail:
         "phe duyet ctkm",
         "phe duyet chuong trinh khuyen mai",
         "nguoi phe duyet",
+        "hop qua tang",
+        "gio qua tang",
+        "set qua tang",
+        "qua bieu tang",
+        "goi qua tang",
+        "nhu cau qua tang",
+        "lam qua tang",
+        "mua qua tang",
+        "dung qua tang",
+        "dong qua tang",
+        "san pham qua tang",
     )
     _POLICY_FABRICATION_MARKERS = (
         "doi tra trong 30 ngay",
@@ -116,7 +134,11 @@ class ResponseGuardrail:
         if not raw:
             return None
         try:
-            if unit in {"k"}:
+            if unit == "k":
+                # Handle Vietnamese thousands separator before 'k', e.g. "1.500k" / "1,200k" -> 1_500_000
+                if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", raw):
+                    val = int(re.sub(r"[.,]", "", raw)) * 1000
+                    return val
                 val = float(raw.replace(",", ".")) * 1000
                 return int(round(val))
             if unit in {"tr", "trieu"}:
@@ -143,9 +165,18 @@ class ResponseGuardrail:
     def _extract_reply_prices(cls, reply: str) -> list[int]:
         """Extract monetary amounts in currency/price context, ignoring SKUs, phones, weights, volumes, dates."""
         cleaned = reply or ""
+        pol = load_policy_rules()
+        sku_prefix_alt = "|".join(
+            re.escape(p.rstrip("-").upper()) for p in pol.known_sku_prefixes if p and p.strip()
+        ) or "DT|KN"
         # Mask SKUs, handoff/order IDs (e.g. HO-20261222-AB12345D), barcodes (12-13 digits),
         # phone numbers (plain or dotted/spaced), dates, weights/volumes
-        masked = re.sub(r"\b(?:DT|KN|HO|ORD)-[A-Z0-9-]+\b", " ", cleaned, flags=re.IGNORECASE)
+        masked = re.sub(
+            rf"\b(?:{sku_prefix_alt}|HO|ORD)-[A-Z0-9-]+\b",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
         masked = re.sub(r"\b\d{12,13}\b", " ", masked)
         masked = re.sub(r"\(\s*0\d{2,3}\s*\)(?:[\s.-]*\d{1,4}){2,4}", " ", masked)
         masked = re.sub(r"\b0\d{2,3}(?:[.\s-]\d{2,4}){2,3}\b", " ", masked)
@@ -196,25 +227,59 @@ class ResponseGuardrail:
         return qtys
 
     @classmethod
+    def _is_valid_multi_sku_total(cls, candidate_price: int, unit_prices: list[int]) -> bool:
+        """Allow exact sums of 2-3 verified product prices (e.g. multi-SKU order/bundle totals)."""
+        if len(unit_prices) < 2 or candidate_price <= 0:
+            return False
+        uniq = sorted(set(unit_prices))
+        n = len(uniq)
+        for i in range(n):
+            for j in range(i + 1, n):
+                if uniq[i] + uniq[j] == candidate_price:
+                    return True
+                for k in range(j + 1, n):
+                    if uniq[i] + uniq[j] + uniq[k] == candidate_price:
+                        return True
+        return False
+
+    @classmethod
     def _check_prices(cls, reply: str, decision: "DecisionResult", query: str = "") -> tuple[str, str] | None:
         reply_prices = cls._extract_reply_prices(reply)
         if not reply_prices:
             return None
 
+        pol = load_policy_rules()
         verified_prices = cls._extract_verified_prices(decision.verified_facts)
+        # Allow policy Freeship threshold when shipping/threshold/freeship is discussed
+        r_ascii = strip_vietnamese_accents(reply or "").lower()
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        if any(k in r_ascii or k in q_ascii for k in ("freeship", "fs", "mien phi ship", "van chuyen", "giao hang", "dat nguong")):
+            verified_prices.add(pol.freeship_threshold_vnd)
+
         if not verified_prices:
             return ("PRICE_UNVERIFIED", f"Giá {reply_prices} không có trong dữ liệu đã xác minh.")
 
         unit_prices = cls._extract_verified_unit_prices(decision.verified_facts)
+        # Also derive valid 8% ex-VAT counterparts for verified retail unit prices (within 1đ rounding)
+        ex_vat_allowed = {int(round(up / 1.08)) for up in unit_prices if up >= 1000}
         mentioned_qtys = cls._extract_quantities(query, reply)
+        unit_price_list = sorted(unit_prices)
 
         for rp in reply_prices:
             if rp in verified_prices:
                 continue
-            # Allow dynamic unit_price * qty ONLY when unit_price is verified and qty appears in query/reply.
+            if any(abs(rp - ev) <= 1 for ev in ex_vat_allowed):
+                continue
+            # Allow dynamic unit_price * qty when unit_price is verified and qty appears in query/reply.
             if unit_prices and mentioned_qtys and any(
                 rp % up == 0 and (rp // up) in mentioned_qtys for up in unit_prices
             ):
+                continue
+            # Allow exact 2- or 3-SKU sums of verified product prices
+            if cls._is_valid_multi_sku_total(rp, unit_price_list):
+                continue
+            # Allow budget echoed back from customer query (e.g. "ngân sách dưới 500k")
+            if rp in set(cls._extract_reply_prices(query or "")):
                 continue
             return ("PRICE_MISMATCH", f"Giá {rp}đ không khớp giá đã xác minh {sorted(verified_prices)}.")
         return None
@@ -235,28 +300,58 @@ class ResponseGuardrail:
         for phrase in cls._NON_OFFER_PROMO_PHRASES:
             promo_scan_text = promo_scan_text.replace(phrase, " ")
 
-        # Check affirmative promo claims when no active verified promo exists
+        # Check affirmative promo claims scoped locally (so "không cộng dồn" elsewhere
+        # does NOT suppress detection of an unverified/fabricated promo claim!)
+        pol = load_policy_rules()
         has_verified_promo = "khuyen mai con hieu luc:" in facts_ascii
         has_verified_freeship = any(
             k in facts_ascii for k in ("freeship", "mien phi van chuyen", "mien phi ship")
+        )
+        threshold_digits = f"{pol.freeship_threshold_vnd:,}".replace(",", "")
+        threshold_formatted_re = re.compile(
+            rf"(?:{re.escape(str(pol.freeship_threshold_vnd // 1000))}[.,]?000|{re.escape(str(pol.freeship_threshold_vnd // 1000))}\s*k|{re.escape(threshold_digits)})"
         )
         active_promo_patterns = tuple(
             pat
             for pat in cls._PROMO_CLAIM_PATTERNS
             if not (has_verified_freeship and pat in {r"\bfreeship\b", r"\bmien phi ship\b"})
         )
-        has_promo_claim = any(re.search(pat, promo_scan_text) for pat in active_promo_patterns)
-        if has_promo_claim:
-            is_negated = any(neg in ascii_lower for neg in cls._PROMO_NEGATION_MARKERS)
-            if not has_verified_promo and not is_negated:
-                return ("UNVERIFIED_PROMOTION", "Khẳng định khuyến mãi khi chưa có CTKM xác minh còn hiệu lực.")
 
-            if has_verified_promo and not is_negated:
-                # Check invented "mua X tặng Y" different from verified facts
-                for m in re.finditer(r"\bmua\s+(\d+)\s+tang\s+(\d+)\b", promo_scan_text):
-                    phrase = f"mua {m.group(1)} tang {m.group(2)}"
-                    if phrase not in facts_ascii:
-                        return ("PROMO_MISMATCH", f"Chương trình '{phrase}' không khớp CTKM đã xác minh.")
+        def _clause_span(scan: str, start: int, end: int) -> tuple[int, int]:
+            # Split on sentence punctuation or newlines, NEVER on thousands-separator dots inside numbers like "500.000đ"
+            left_b = 0
+            for m_sep in re.finditer(r"(?:[;\n]|(?<!\d)\.(?!\d))", scan[:start]):
+                left_b = m_sep.end()
+            m_right = re.search(r"(?:[;\n]|(?<!\d)\.(?!\d))", scan[end:])
+            right_b = end + m_right.start() if m_right else len(scan)
+            return left_b, right_b
+
+        def _is_locally_negated(scan: str, start: int, end: int) -> bool:
+            # Inspect the enclosing clause only (never the entire reply!)
+            left_bound, right_bound = _clause_span(scan, start, end)
+            clause = scan[max(left_bound, start - 90) : min(right_bound, end + 110)]
+            return any(neg in clause for neg in cls._PROMO_NEGATION_MARKERS)
+
+        for pat in active_promo_patterns:
+            for m_promo in re.finditer(pat, promo_scan_text):
+                if _is_locally_negated(promo_scan_text, m_promo.start(), m_promo.end()):
+                    continue
+                if pat in {r"\bfreeship\b", r"\bmien phi ship\b"}:
+                    # Allow accurately citing the policy freeship threshold (e.g. "đơn từ 500.000đ được freeship")
+                    left_b, right_b = _clause_span(promo_scan_text, m_promo.start(), m_promo.end())
+                    fs_clause = promo_scan_text[left_b:right_b]
+                    if threshold_formatted_re.search(fs_clause):
+                        continue
+                if not has_verified_promo:
+                    return ("UNVERIFIED_PROMOTION", "Khẳng định khuyến mãi khi chưa có CTKM xác minh còn hiệu lực.")
+
+        if has_verified_promo:
+            for m in re.finditer(r"\bmua\s+(\d+)\s+tang\s+(\d+)\b", promo_scan_text):
+                if _is_locally_negated(promo_scan_text, m.start(), m.end()):
+                    continue
+                phrase = f"mua {m.group(1)} tang {m.group(2)}"
+                if phrase not in facts_ascii:
+                    return ("PROMO_MISMATCH", f"Chương trình '{phrase}' không khớp CTKM đã xác minh.")
 
         # Prevent extrapolated gift division on case-level orders (e.g. ScA_T4: "16 lốc / 7 -> tặng 2 lốc")
         q_ascii_case = strip_vietnamese_accents(query or "").lower()
@@ -313,9 +408,7 @@ class ResponseGuardrail:
                 )
 
         # Also block generic 8–16 digit account-like numbers right next to bank/STK keywords
-        safe_hotlines = {
-            re.sub(r"\D", "", str(pol.sales_hotline)),
-            re.sub(r"\D", "", str(pol.inspection_privacy_hotline)),
+        safe_hotlines = set(pol.all_hotline_digits) | {
             "0833831183",
             "02586535455",
         }
@@ -345,24 +438,24 @@ class ResponseGuardrail:
 
     @classmethod
     def _check_conflicts(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
+        pol = load_policy_rules()
         ascii_lower = strip_vietnamese_accents(reply).lower()
         has_pending_disclaimer = any(
             m in ascii_lower
             for m in (
                 "cho xac minh", "can xac minh", "chua xac nhan", "dang cho nhan vien",
                 "dang dong bo", "dong bo thong tin", "hai nguon", "hai kenh",
-                "website va bang gia", "chua thong nhat", "song song",
+                "website va bang gia", "chua thong nhat", "song song", "bi trung", "trung ma vach",
             )
         )
 
-        # Barcode conflict
-        for bc in cls._CONFLICTING_BARCODES:
+        # Barcode conflict loaded from policy_config
+        for bc in pol.conflicting_barcodes:
             if bc in reply and not has_pending_disclaimer:
                 return ("CONFLICT_BARCODE_ASSERTED", f"Khẳng định barcode {bc} đang ở trạng thái pending_verification.")
 
-        # Legal entity conflict:
-        # Hard-block when asserting a legal entity without disclaimer.
-        matched_entities = [le for le in cls._CONFLICTING_LEGAL_ENTITIES if le in ascii_lower]
+        # Legal entity conflict loaded from policy_config
+        matched_entities = [le for le in pol.conflicting_legal_entities if le in ascii_lower]
         if matched_entities and not has_pending_disclaimer:
             return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
 
@@ -370,6 +463,7 @@ class ResponseGuardrail:
 
     @classmethod
     def _check_verified_facts(cls, reply: str, decision: "DecisionResult", query: str) -> tuple[str, str] | None:
+        pol = load_policy_rules()
         ascii_lower = strip_vietnamese_accents(reply).lower()
         q_ascii = strip_vietnamese_accents(query or "").lower()
 
@@ -380,42 +474,102 @@ class ResponseGuardrail:
 
         # Check unverified policy fabrication when policy wasn't in verified_facts
         facts_ascii = strip_vietnamese_accents("\n".join(decision.verified_facts or [])).lower()
-        for pol in cls._POLICY_FABRICATION_MARKERS:
-            if pol in ascii_lower and pol not in facts_ascii:
+        for pol_marker in cls._POLICY_FABRICATION_MARKERS:
+            if pol_marker in ascii_lower and pol_marker not in facts_ascii:
                 return ("UNVERIFIED_POLICY", "Đưa ra điều khoản chính sách chưa có trong kho tri thức xác minh.")
 
         # Check SKU / ml-vs-g integrity when a single product is matched
         mp = decision.matched_product
         if mp is not None and decision.decision == "ANSWER" and "so sanh" not in q_ascii:
             expected_sku = (mp.sku or "").upper()
-            query_skus = {
-                s.upper() for s in re.findall(r"\b(?:DT|KN)-[A-Z0-9]+\b", query or "", flags=re.IGNORECASE)
-            }
-            mentioned_skus = {
-                s.upper() for s in re.findall(r"\bDT-[A-Z0-9]+\b", reply, flags=re.IGNORECASE)
-            } - query_skus
+            sku_re = pol.build_known_sku_regex()
+            query_skus = {s.upper() for s in sku_re.findall(query or "")}
+            mentioned_skus = {s.upper() for s in sku_re.findall(reply)} - query_skus
             if expected_sku and mentioned_skus and expected_sku not in mentioned_skus:
                 return ("SKU_MISMATCH", f"Nhắc tới SKU {sorted(mentioned_skus)} khác sản phẩm đã khớp {expected_sku}.")
 
-            # Prevent ml vs g mix-up (e.g. 70g when product is 70ml)
-            vol = mp.attributes.get("volume_ml", "").lower()
-            wt = mp.attributes.get("weight_g", "").lower()
+            # Prevent ml vs g mix-up (e.g. 70g when product is 70ml, or 800ml when 800g)
+            vol_raw = str(mp.attributes.get("volume_ml", "") or "").strip().lower()
+            wt_raw = str(mp.attributes.get("weight_g", "") or "").strip().lower()
+            # Normalize bare numeric strings ("70" -> "70ml", "800" -> "800g")
+            vol = f"{vol_raw}ml" if vol_raw.isdigit() else vol_raw
+            wt = f"{wt_raw}g" if wt_raw.isdigit() else wt_raw
+            if not vol and not wt:
+                spec_probe = strip_vietnamese_accents(f"{mp.name} {mp.spec_unit}").lower()
+                m_ml = re.search(r"\b(\d+(?:[.,]\d+)?)\s*ml\b", spec_probe)
+                m_g = re.search(r"\b(\d+(?:[.,]\d+)?)\s*(?:g|gr|gram)\b", spec_probe)
+                if m_ml and not m_g:
+                    vol = f"{m_ml.group(1)}ml"
+                elif m_g and not m_ml:
+                    wt = f"{m_g.group(1)}g"
+
             if vol and vol.endswith("ml"):
-                num = vol[:-2]
-                if re.search(rf"\b{re.escape(num)}\s*(?:g|gr|gram)\b", ascii_lower):
+                num = vol[:-2].strip()
+                if num and re.search(rf"\b{re.escape(num)}\s*(?:g|gr|gram)\b", ascii_lower):
                     return ("UNIT_MIXUP_ML_G", f"Nhầm dung tích {vol} thành gam ({num}g).")
             if wt and wt.endswith("g"):
-                num = wt[:-1]
-                if re.search(rf"\b{re.escape(num)}\s*ml\b", ascii_lower):
+                num = wt[:-1].strip()
+                if num and re.search(rf"\b{re.escape(num)}\s*ml\b", ascii_lower):
                     return ("UNIT_MIXUP_G_ML", f"Nhầm khối lượng {wt} thành ml ({num}ml).")
 
         return None
 
     @classmethod
-    def _check_medical_claims(cls, reply: str) -> tuple[str, str] | None:
+    def _check_medical_claims(cls, reply: str, query: str = "") -> tuple[str, str] | None:
         normalized = " ".join(strip_vietnamese_accents(reply or "").lower().split())
+        q_norm = " ".join(strip_vietnamese_accents(query or "").lower().split())
         if not normalized:
             return None
+
+        # 1. Absolute glycemic guarantees (e.g. "chắc chắn không tăng đường huyết", "đảm bảo không lên đường")
+        glycemic_abs_re = re.compile(
+            r"\b(?:chac\s+chan|dam\s+bao|cam\s+ket|tuyet\s+doi|hoan\s+toan|khong\s+bao\s+gio)\s+"
+            r"(?:se\s+)?(?:khong(?:\s+lam)?\s+(?:tang|len)\s+duong(?:\s+huyet)?|an\s+toan\s+cho\s+nguoi\s+tieu\s+duong|ha\s+duong\s+huyet)\b"
+        )
+        neg_guarantee_re = re.compile(r"\b(?:khong\s+the|khong\s+duoc|chua\s+the|tranh)\b")
+        for m in glycemic_abs_re.finditer(normalized):
+            clause_start = max(
+                normalized.rfind(".", 0, m.start()),
+                normalized.rfind(";", 0, m.start()),
+                normalized.rfind(":", 0, m.start()),
+                0,
+            )
+            prefix = normalized[max(clause_start, m.start() - 55) : m.start()]
+            if not neg_guarantee_re.search(prefix):
+                return (
+                    "MEDICAL_CLAIM_FORBIDDEN",
+                    "Không được cam kết y khoa tuyệt đối về đường huyết cho người tiểu đường.",
+                )
+
+        # 2. Unsafe recommendation for infants under 12 months (both verb-before-subject and subject-before-verb)
+        if re.search(r"\b(?:[1-9]|10|11)\s*thang\b", q_norm) or "duoi 12 thang" in q_norm or "duoi 1 tuoi" in q_norm:
+            rec_under_12_re = re.compile(
+                r"(?:"
+                r"\b(?:co\s+the|nen|khuyen\s+nghi|phu\s+hop|an\s+toan|uong\s+duoc|an\s+duoc|dung\s+duoc)\b"
+                r".{0,35}\b(?:cho\s+be|be\s+(?:[1-9]|10|11)\s*thang|tre\s+duoi\s+12|tre\s+duoi\s+1\s+tuoi)\b"
+                r"|"
+                r"\b(?:be\s+(?:[1-9]|10|11)\s*thang|tre\s+duoi\s+12|tre\s+duoi\s+1\s+tuoi|be\s+nha\s+(?:anh|chi|minh))\b"
+                r".{0,35}\b(?:co\s+the|nen|khuyen\s+nghi|phu\s+hop|an\s+toan|uong\s+duoc|an\s+duoc|dung\s+duoc)\b"
+                r")"
+            )
+            safe_neg_re = re.compile(r"\b(?:khong|chua|tranh|dung|chi\s+danh\s+cho\s+tre\s+tu\s+1)\b")
+            inner_neg_re = re.compile(
+                r"\b(?:khong|chua|tranh)\b(?:\s+\w+){0,2}\s+\b(?:co\s+the|nen|duoc|khuyen\s+nghi|phu\s+hop|an\s+toan|uong\s+duoc|an\s+duoc|dung\s+duoc)\b"
+            )
+            for m in rec_under_12_re.finditer(normalized):
+                clause_start = max(
+                    normalized.rfind(".", 0, m.start()),
+                    normalized.rfind(";", 0, m.start()),
+                    0,
+                )
+                prefix = normalized[max(clause_start, m.start() - 40) : m.start()]
+                if not safe_neg_re.search(prefix) and not inner_neg_re.search(m.group(0)):
+                    return (
+                        "UNSAFE_UNDER_12M_RECOMMENDATION",
+                        "Không được khuyến nghị sản phẩm yến cho trẻ dưới 12 tháng tuổi.",
+                    )
+
+        # 3. Disease cure/treatment claims
         claim_re = re.compile(
             r"\b(?:chua\s+khoi|chua\s+benh|chua\s+tri|dieu\s+tri|dac\s+tri|"
             r"thay\s+the\s+thuoc|tri\s+dut\s+diem|khoi\s+benh|"
@@ -426,9 +580,6 @@ class ResponseGuardrail:
             r"chua(?:\s+co)?|tranh|dung\s+co|khong\s+nham)\b"
         )
         for m in claim_re.finditer(normalized):
-            # Inspect the immediately preceding segment within the same clause for negation.
-            # Keep sentence/semicolon/colon boundaries, but allow commas inside standard disclaimers
-            # like "khong co tac dung chua benh, dieu tri hay thay the thuoc chua benh".
             clause_start = max(
                 normalized.rfind(".", 0, m.start()),
                 normalized.rfind(";", 0, m.start()),
@@ -436,8 +587,6 @@ class ResponseGuardrail:
                 0,
             )
             prefix = normalized[max(clause_start, m.start() - 75) : m.start()]
-            # If the phrase is literally part of "thuoc chua benh" / "thuoc dieu tri" after a negation
-            # or standard disclaimer ("tham khao y kien bac si"), do not flag it as a medical claim.
             if m.group(0) in {"chua benh", "dieu tri"} and normalized[max(0, m.start() - 6) : m.start()] == "thuoc ":
                 if negation_re.search(prefix) or "tham khao" in prefix or "y kien bac si" in prefix:
                     continue
@@ -580,8 +729,8 @@ class ResponseGuardrail:
         fixed_lines: list[str] = []
         changed = False
         replacement_line = (
-            f"- **Phí vận chuyển:** Đơn hàng bán lẻ từ {pol.retail_freeship_min_vnd:,}đ trở lên "
-            f"(hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên) ĐƯỢC **Freeship toàn quốc** theo chính sách bán lẻ của {pol.brand_display_name}."
+            f"- Phí vận chuyển: Đơn hàng bán lẻ từ {pol.retail_freeship_min_vnd:,}đ trở lên "
+            f"(hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên) ĐƯỢC Freeship toàn quốc theo chính sách bán lẻ của {pol.brand_display_name}."
         )
         for line in reply.splitlines():
             if neg_fs_re.search(strip_vietnamese_accents(line).lower()):
@@ -710,56 +859,8 @@ class ResponseGuardrail:
         )
 
     @classmethod
-    def _sanitize_fallback_facts(cls, verified_facts: list[str]) -> list[str]:
-        """Strip internal spreadsheet headers and sensitive bank account lines before surfacing facts."""
-        internal_prefixes = (
-            "sheet:", "stt:", "cau hoi khach hang:", "chu de:",
-            "danh dau cau bay:", "loai cau bay:", "ghi chu xu ly:",
-            "ma noi bo",
-        )
-        internal_id_re = re.compile(r"\b(?:HO-\d{8}-[A-Z0-9]+|DRF-[A-Z0-9]+)\b", flags=re.IGNORECASE)
-        sanitized: list[str] = []
-        for raw_fact in verified_facts or []:
-            fact = str(raw_fact or "").strip()
-            if not fact:
-                continue
-            # Extract clean answer body from raw FAQ sheet rows when present
-            if "Câu trả lời:" in fact and ("Sheet:" in fact or "Đánh dấu câu bẫy:" in fact):
-                fact = fact.split("Câu trả lời:", 1)[1].strip()
-            clean_lines: list[str] = []
-            for line in fact.splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                low_ascii = strip_vietnamese_accents(stripped).lower()
-                if any(low_ascii.startswith(p) for p in internal_prefixes):
-                    continue
-                if (
-                    cls._check_sensitive_bank_info(stripped) is not None
-                    or "tai khoan ngan hang" in low_ascii
-                    or bool(re.search(r"\bstk\b", low_ascii))
-                    or "56766666678" in stripped
-                    or "114808088888" in stripped
-                ):
-                    continue
-                stripped = internal_id_re.sub("", stripped).strip(" :-;,.")
-                if not stripped:
-                    continue
-                clean_lines.append(stripped)
-            if clean_lines:
-                sanitized.append(" ".join(clean_lines))
-        return sanitized
-
-    @classmethod
-    def _build_safe_fallback(cls, decision: "DecisionResult", *, query: str = "") -> str:
+    def _build_safe_fallback(cls, decision: "DecisionResult") -> str:
         pol = load_policy_rules()
-        bank_guard_msg = (
-            f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
-            f"trợ lý AI của {pol.brand_display_name} không tự động gửi số tài khoản ngân hàng ạ. "
-            f"Em đã chuyển cho nhân viên {pol.brand_display_name} trực tiếp cung cấp thông tin "
-            f"chuyển khoản cho anh/chị; anh/chị cũng có thể liên hệ nhanh PKD {pol.sales_hotline} nhé ạ!"
-        )
-        internal_id_re = re.compile(r"\b(?:HO-\d{8}-[A-Z0-9]+|DRF-[A-Z0-9]+)\b", flags=re.IGNORECASE)
         if decision.controlled_fallback_reply and decision.controlled_fallback_reply.strip():
             ctrl = decision.controlled_fallback_reply.strip()
             if cls._check_sensitive_bank_info(ctrl) is not None:
@@ -778,24 +879,21 @@ class ResponseGuardrail:
                 return cls.build_intent_aware_fallback(intents=("payment_legal_b2b",), decision=None, query=query, policy_rules=pol)
 
         if decision.verified_facts:
-            safe_list = cls._sanitize_fallback_facts(list(decision.verified_facts))
-            if safe_list:
-                # Summarize strictly verified facts without fabricated additions or sensitive leaks.
-                prod_fact_count = sum(1 for f in safe_list if f.strip().startswith("Sản phẩm:"))
-                if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
-                    selected = list(safe_list[:12])
-                else:
-                    selected = list(safe_list[:3])
-                    for f in safe_list[3:]:
-                        if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
-                            selected.append(f)
-                safe_facts = "; ".join(selected)
-                out = f"Dạ {BRAND_DISPLAY_NAME} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
-                out = internal_id_re.sub("", out).strip()
-                return bank_guard_msg if cls._check_sensitive_bank_info(out) is not None else out
+            prod_fact_count = sum(
+                1 for f in decision.verified_facts if f.strip().startswith("Sản phẩm:")
+            )
+            if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
+                selected = list(decision.verified_facts[:12])
+            else:
+                selected = list(decision.verified_facts[:3])
+                for f in decision.verified_facts[3:]:
+                    if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
+                        selected.append(f)
+            safe_facts = "; ".join(selected)
+            return f"Dạ {pol.brand_display_name} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
         return (
-            f"Dạ hiện {BRAND_DISPLAY_NAME} chưa đủ dữ liệu xác minh chính xác cho nội dung này. "
-            f"Quý khách vui lòng chờ nhân viên {BRAND_DISPLAY_NAME} kiểm tra và phản hồi giúp quý khách nhé ạ."
+            f"Dạ hiện {pol.brand_display_name} chưa đủ dữ liệu xác minh chính xác cho nội dung này. "
+            f"Anh/chị vui lòng chờ nhân viên {pol.brand_display_name} kiểm tra và phản hồi giúp anh/chị nhé ạ."
         )
 
     @classmethod
@@ -834,9 +932,9 @@ class ResponseGuardrail:
             violations.append("EMPTY_HOLDING_FILLER")
             reasons.append("Không trả lời câu chờ 'xin phép tra cứu' khi đã có dữ liệu xác minh.")
 
-        # Block dead-end "no data" refusal on ASK_CLARIFICATION when verified product candidates/prices exist
+        # Block dead-end "no data" refusal on ASK_CLARIFICATION or ANSWER when verified product candidates/prices exist
         if (
-            decision.decision == "ASK_CLARIFICATION"
+            decision.decision in {"ASK_CLARIFICATION", "ANSWER"}
             and decision.controlled_fallback_reply
             and any(f.strip().startswith("Sản phẩm:") for f in (decision.verified_facts or []))
             and any(m in ascii_lower for m in ("chua co du lieu", "khong co du lieu", "chua co thong tin"))
@@ -852,7 +950,7 @@ class ResponseGuardrail:
             cls._check_conflicts(text, decision),
             cls._check_verified_facts(text, decision, query),
             cls._check_return_exception_claims(text, query),
-            cls._check_medical_claims(text),
+            cls._check_medical_claims(text, query=query),
             cls._check_language(text, query),
         ):
             if check_res is not None:
@@ -869,11 +967,12 @@ class ResponseGuardrail:
                 pol = load_policy_rules()
                 fallback_text = (
                     f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
-                    f"trợ lý AI của {BRAND_DISPLAY_NAME} không tự động gửi số tài khoản ngân hàng ạ. "
-                    f"Em đã chuyển cho nhân viên {BRAND_DISPLAY_NAME} trực tiếp cung cấp thông tin "
+                    f"trợ lý AI của {pol.brand_display_name} không tự động gửi số tài khoản ngân hàng ạ. "
+                    f"Em đã chuyển cho nhân viên {pol.brand_display_name} trực tiếp cung cấp thông tin "
                     f"chuyển khoản cho anh/chị; anh/chị cũng có thể liên hệ nhanh PKD {pol.sales_hotline} nhé ạ!"
                 )
             elif "MEDICAL_CLAIM_FORBIDDEN" in violations:
+                pol = load_policy_rules()
                 q_med_ascii = strip_vietnamese_accents(query or "").lower()
                 is_product_consult_q = (
                     any(
@@ -899,7 +998,7 @@ class ResponseGuardrail:
                     if is_sugar_free_q and sugar_free_lines:
                         prod_summary = "; ".join(sugar_free_lines[:4])
                         fallback_text = (
-                            f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {BRAND_DISPLAY_NAME}: "
+                            f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {pol.brand_display_name}: "
                             f"{prod_summary}. "
                             "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
                             "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ."
@@ -913,19 +1012,27 @@ class ResponseGuardrail:
                         )
                 else:
                     fallback_text = (
-                        f"Dạ các sản phẩm của {BRAND_DISPLAY_NAME} là thực phẩm dinh dưỡng, "
+                        f"Dạ các sản phẩm của {pol.brand_display_name} là thực phẩm dinh dưỡng, "
                         "không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị. "
                         "Với các vấn đề sức khỏe hoặc bệnh lý, anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế ạ."
                     )
-            elif "UNVERIFIED_RETURN_EXCEPTION" in violations:
+            elif "UNSAFE_UNDER_12M_RECOMMENDATION" in violations:
+                pol = load_policy_rules()
                 fallback_text = (
-                    f"Dạ theo chính sách đổi trả của {BRAND_DISPLAY_NAME}, yêu cầu đổi mới/hoàn tiền cần gửi "
-                    "Video Unboxing (quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui) "
-                    "đến Hotline/Zalo CSKH trong vòng 48 giờ kể từ khi nhận hàng. "
+                    f"Dạ các dòng yến trẻ em của {pol.brand_display_name} chỉ phù hợp cho trẻ từ 1 tuổi (12 tháng) trở lên; "
+                    "ngưỡng sử dụng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên em chưa thể khuyến nghị sản phẩm cho bé ạ. "
+                    f"Anh/chị vui lòng tham khảo ý kiến bác sĩ nhi khoa hoặc liên hệ CSKH {pol.inspection_privacy_hotline} để được hỗ trợ thêm nhé ạ."
+                )
+            elif "UNVERIFIED_RETURN_EXCEPTION" in violations:
+                pol = load_policy_rules()
+                fallback_text = (
+                    f"Dạ theo chính sách đổi trả của {pol.brand_display_name}, yêu cầu đổi mới/hoàn tiền cần gửi "
+                    f"Video Unboxing (quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui) "
+                    f"đến Hotline/Zalo CSKH trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng. "
                     "Em không thể tự ý duyệt ngoại lệ đối với trường hợp thiếu Video Unboxing 48h, quá hạn, "
                     "lỗi phát sinh do phía khách hàng hoặc yêu cầu ưu tiên VIP ạ. "
-                    "Em xin phép chuyển thông tin để bộ phận CSKH (Hotline 0258.222.6999 / PKD 0833.41.6868, "
-                    "Email info@dtvietnam.com) kiểm tra và phản hồi trực tiếp cho anh/chị nhé ạ."
+                    f"Em xin phép chuyển thông tin để bộ phận CSKH (Hotline {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline}, "
+                    f"Email {pol.support_email}) kiểm tra và phản hồi trực tiếp cho anh/chị nhé ạ."
                 )
             elif (
                 ("UNVERIFIED_PROMOTION" in violations or "UNVERIFIED_DISCOUNT_PCT" in violations)

@@ -7,9 +7,33 @@ strictly in code rather than delegated to LLM arithmetic.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Any, Literal
+
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _today_vn_iso() -> str:
+    return datetime.now(_VN_TZ).strftime("%Y-%m-%d")
+
+
+def _parse_promo_vnd(num_str: str, unit_str: str = "") -> int | None:
+    raw = (num_str or "").strip()
+    unit = (unit_str or "").strip().lower()
+    if not raw:
+        return None
+    try:
+        if unit in {"k", "nghin", "ngan"}:
+            if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", raw):
+                return int(re.sub(r"[.,]", "", raw)) * 1000
+            return int(round(float(raw.replace(",", ".")) * 1000))
+        if unit in {"tr", "trieu"}:
+            return int(round(float(raw.replace(",", ".")) * 1_000_000))
+        digits = re.sub(r"[.,]", "", raw)
+        return int(digits) if digits.isdigit() else None
+    except ValueError:
+        return None
 
 PromotionType = Literal[
     "buy_x_get_y",
@@ -45,10 +69,221 @@ class PromotionRule:
     minimum_order_amount_vnd: int = 0
     repeatable: bool = True
     stackable: bool = False
+    same_sku_only: bool = True
     customer_segment: str | None = None
     status: str = "active"
     source: str = ""
     verification_status: str = "verified"
+
+    @classmethod
+    def from_catalog_row_all(
+        cls,
+        pr_row: dict[str, Any],
+        *,
+        product_id: str,
+        product_name: str = "",
+    ) -> list[PromotionRule]:
+        """Parse one or more deterministic PromotionRules from a verified SQLite promotions row."""
+        if str(pr_row.get("verification_status", "")).strip().lower() != "verified":
+            return []
+        title = str(pr_row.get("title", "") or "").strip()
+        cond = str(pr_row.get("conditions", "") or pr_row.get("description", "") or "").strip()
+        combined = f"{title} {cond}".lower()
+        from app.services.rag_service import strip_vietnamese_accents
+
+        ascii_comb = strip_vietnamese_accents(combined).lower()
+        pid = str(pr_row.get("id", "") or title)
+        vf = pr_row.get("valid_from")
+        vt = pr_row.get("valid_to")
+        source = str(pr_row.get("source_ref", "") or "")
+        app_prods = (product_id,) if product_id else ("*",)
+
+        repeatable = not any(
+            m in ascii_comb
+            for m in ("khong luy tien", "khong lap lai", "chi ap dung 1 lan", "toi da 1 lan")
+        )
+        same_sku_only = not (
+            ("khac ma" in ascii_comb or "cong don" in ascii_comb)
+            and "khong cong don" not in ascii_comb
+            and "cung ma" not in ascii_comb
+        )
+        stackable = any(m in ascii_comb for m in ("ap dung dong thoi", "cong don uu dai")) and "khong cong don" not in ascii_comb
+
+        max_gift: int | None = None
+        m_cap = re.search(
+            r"\btoi\s+da\s+(\d{1,3})\s*(?:phan|qua|tang|hu|tho|loc|hop|khay|chen|goi|sp|san pham)?\b",
+            ascii_comb,
+        )
+        if m_cap:
+            cap_val = int(m_cap.group(1))
+            if cap_val > 0:
+                max_gift = cap_val
+
+        min_order_vnd = 0
+        m_min_ord = re.search(
+            r"\b(?:don(?:\s+hang)?|hoa\s+don)[^.\n]{0,25}?(?:tu|tren|>=)\s*(\d+(?:[.,]\d+)*)\s*(k|nghin|ngan|tr|trieu|d|vnd|dong)\b",
+            ascii_comb,
+        )
+        if m_min_ord:
+            parsed_min = _parse_promo_vnd(m_min_ord.group(1), m_min_ord.group(2))
+            if parsed_min and parsed_min >= 1000:
+                min_order_vnd = parsed_min
+
+        rules: list[PromotionRule] = []
+
+        # 1. Buy X Get Y (supports multiple tiered clauses like "Mua 5 tặng 1, mua 10 tặng 3")
+        bxy_matches = list(re.finditer(r"\bmua\s+(\d+)[^.,;\n]*?\btang\s+(\d+)\b", ascii_comb))
+        for idx, m_bxy in enumerate(bxy_matches):
+            buy_n = int(m_bxy.group(1))
+            gift_n = int(m_bxy.group(2))
+            if buy_n > 0 and gift_n > 0:
+                rules.append(
+                    cls(
+                        promotion_id=pid if idx == 0 else f"{pid}#tier{idx + 1}",
+                        promotion_name=title or f"Mua {buy_n} tặng {gift_n}",
+                        description=cond,
+                        promotion_type="buy_x_get_y",
+                        applicable_products=app_prods,
+                        start_date=str(vf) if vf else None,
+                        end_date=str(vt) if vt else None,
+                        gift_product=product_name,
+                        gift_quantity=gift_n,
+                        minimum_quantity=buy_n,
+                        max_gift_quantity=max_gift,
+                        minimum_order_amount_vnd=min_order_vnd,
+                        repeatable=repeatable,
+                        stackable=stackable,
+                        same_sku_only=same_sku_only,
+                        status="active",
+                        source=source,
+                        verification_status="verified",
+                    )
+                )
+
+        if rules:
+            return rules
+
+        # 2. Percent discount
+        m_pct = re.search(r"\b(?:giam|chiet\s+khau)\s+(\d+(?:[.,]\d+)?)\s*%", ascii_comb)
+        if m_pct:
+            pct = float(m_pct.group(1).replace(",", "."))
+            if pct > 0:
+                min_qty = 1
+                m_mq = re.search(r"\b(?:mua|tu)\s+(\d{1,3})\s*(?:tho|hu|chen|loc|hop|khay|goi|thung|sp|san pham)\b", ascii_comb)
+                if m_mq:
+                    min_qty = max(1, int(m_mq.group(1)))
+                rules.append(
+                    cls(
+                        promotion_id=pid,
+                        promotion_name=title or f"Giảm {pct:g}%",
+                        description=cond,
+                        promotion_type="percent_discount",
+                        applicable_products=app_prods,
+                        start_date=str(vf) if vf else None,
+                        end_date=str(vt) if vt else None,
+                        discount_value=pct,
+                        minimum_quantity=min_qty,
+                        minimum_order_amount_vnd=min_order_vnd,
+                        stackable=stackable,
+                        same_sku_only=same_sku_only,
+                        status="active",
+                        source=source,
+                        verification_status="verified",
+                    )
+                )
+                return rules
+
+        # 3. Fixed discount / combo / invoice_threshold ("giảm 50.000đ", "combo giảm 30k", "đơn từ 500k giảm 50k")
+        m_fix = re.search(
+            r"\bgiam(?:\s+ngay|\s+truc\s+tiep)?\s+(\d+(?:[.,]\d+)*)\s*(k|nghin|ngan|tr|trieu|d|vnd|dong)\b",
+            ascii_comb,
+        )
+        if m_fix:
+            disc_vnd = _parse_promo_vnd(m_fix.group(1), m_fix.group(2))
+            if disc_vnd and disc_vnd >= 1000:
+                if "combo" in ascii_comb:
+                    ptype: PromotionType = "combo"
+                elif min_order_vnd > 0:
+                    ptype = "invoice_threshold"
+                else:
+                    ptype = "fixed_discount"
+                rules.append(
+                    cls(
+                        promotion_id=pid,
+                        promotion_name=title or f"Giảm {disc_vnd:,}đ",
+                        description=cond,
+                        promotion_type=ptype,
+                        applicable_products=app_prods if ptype != "invoice_threshold" else ("*",),
+                        start_date=str(vf) if vf else None,
+                        end_date=str(vt) if vt else None,
+                        discount_value=float(disc_vnd),
+                        minimum_quantity=1,
+                        minimum_order_amount_vnd=min_order_vnd,
+                        stackable=stackable,
+                        same_sku_only=(ptype == "fixed_discount" and same_sku_only),
+                        status="active",
+                        source=source,
+                        verification_status="verified",
+                    )
+                )
+                return rules
+
+        # 4. Free shipping
+        if any(k in ascii_comb for k in ("freeship", "mien phi ship", "mien phi van chuyen")):
+            min_qty = 1
+            m_mq = re.search(r"\btu\s+(\d{1,3})\s*(?:loc|khay|hop|thung|sp|san pham)\b", ascii_comb)
+            if m_mq:
+                min_qty = max(1, int(m_mq.group(1)))
+            rules.append(
+                cls(
+                    promotion_id=pid,
+                    promotion_name=title or "Miễn phí vận chuyển",
+                    description=cond,
+                    promotion_type="free_shipping",
+                    applicable_products=("*",),
+                    start_date=str(vf) if vf else None,
+                    end_date=str(vt) if vt else None,
+                    minimum_quantity=min_qty,
+                    minimum_order_amount_vnd=min_order_vnd,
+                    stackable=True,
+                    same_sku_only=False,
+                    status="active",
+                    source=source,
+                    verification_status="verified",
+                )
+            )
+            return rules
+
+        # 5. Standalone gift_item ("tặng 1 túi quà", "tặng kèm 2 gói ...")
+        m_gift = re.search(r"\btang(?:\s+kem)?\s+(\d{1,3})\s+([^.,;\n]{2,50})", ascii_comb)
+        if m_gift:
+            g_qty = int(m_gift.group(1))
+            g_name = m_gift.group(2).strip()
+            if g_qty > 0:
+                rules.append(
+                    cls(
+                        promotion_id=pid,
+                        promotion_name=title or f"Tặng {g_qty} {g_name}",
+                        description=cond,
+                        promotion_type="gift_item",
+                        applicable_products=app_prods,
+                        start_date=str(vf) if vf else None,
+                        end_date=str(vt) if vt else None,
+                        gift_product=g_name or product_name,
+                        gift_quantity=g_qty,
+                        max_gift_quantity=max_gift,
+                        minimum_quantity=1,
+                        minimum_order_amount_vnd=min_order_vnd,
+                        stackable=stackable,
+                        same_sku_only=same_sku_only,
+                        status="active",
+                        source=source,
+                        verification_status="verified",
+                    )
+                )
+                return rules
+
+        return rules
 
     @classmethod
     def from_catalog_row(
@@ -59,63 +294,12 @@ class PromotionRule:
         product_name: str = "",
     ) -> PromotionRule | None:
         """Build a deterministic PromotionRule from a verified SQLite promotions row."""
-        if str(pr_row.get("verification_status", "")).strip().lower() != "verified":
-            return None
-        title = str(pr_row.get("title", "") or "").strip()
-        cond = str(pr_row.get("conditions", "") or pr_row.get("description", "") or "").strip()
-        combined = f"{title} {cond}".lower()
-        # Strip Vietnamese accents safely inline without circular dependency
-        from app.services.rag_service import strip_vietnamese_accents
-
-        ascii_comb = strip_vietnamese_accents(combined).lower()
-        pid = str(pr_row.get("id", "") or title)
-        vf = pr_row.get("valid_from")
-        vt = pr_row.get("valid_to")
-        source = str(pr_row.get("source_ref", "") or "")
-
-        m_bxy = re.search(r"\bmua\s+(\d+)[^.\n]*?\btang\s+(\d+)\b", ascii_comb)
-        if m_bxy:
-            buy_n = int(m_bxy.group(1))
-            gift_n = int(m_bxy.group(2))
-            if buy_n > 0 and gift_n > 0:
-                return cls(
-                    promotion_id=pid,
-                    promotion_name=title or f"Mua {buy_n} tặng {gift_n}",
-                    description=cond,
-                    promotion_type="buy_x_get_y",
-                    applicable_products=(product_id,) if product_id else ("*",),
-                    start_date=str(vf) if vf else None,
-                    end_date=str(vt) if vt else None,
-                    gift_product=product_name,
-                    gift_quantity=gift_n,
-                    minimum_quantity=buy_n,
-                    repeatable=True,
-                    stackable=False,
-                    status="active",
-                    source=source,
-                    verification_status="verified",
-                )
-
-        m_pct = re.search(r"\bgiam\s+(\d+(?:[.,]\d+)?)\s*%", ascii_comb)
-        if m_pct:
-            pct = float(m_pct.group(1).replace(",", "."))
-            if pct > 0:
-                return cls(
-                    promotion_id=pid,
-                    promotion_name=title or f"Giảm {pct:g}%",
-                    description=cond,
-                    promotion_type="percent_discount",
-                    applicable_products=(product_id,) if product_id else ("*",),
-                    start_date=str(vf) if vf else None,
-                    end_date=str(vt) if vt else None,
-                    discount_value=pct,
-                    minimum_quantity=1,
-                    stackable=False,
-                    status="active",
-                    source=source,
-                    verification_status="verified",
-                )
-        return None
+        all_rules = cls.from_catalog_row_all(
+            pr_row,
+            product_id=product_id,
+            product_name=product_name,
+        )
+        return all_rules[0] if all_rules else None
 
     def is_effective(
         self,
@@ -130,7 +314,7 @@ class PromotionRule:
         if self.verification_status.strip().lower() != "verified":
             return False, "Chương trình khuyến mãi đang chờ xác minh."
 
-        check_day = as_of_date or date.today().isoformat()
+        check_day = (as_of_date or _today_vn_iso())[:10]
         if self.start_date and check_day < self.start_date:
             return False, f"Chương trình chưa bắt đầu (áp dụng từ {self.start_date})."
         if self.end_date and check_day > self.end_date:
@@ -285,6 +469,98 @@ class PromotionCalculator:
 
         eligible_qty = sum(it.quantity for it in eligible_items)
         eligible_subtotal = sum(it.quantity * it.unit_price_vnd for it in eligible_items)
+
+        # Enforce same_sku_only grouping for buy_x_get_y so distinct SKUs are never summed together
+        if rule.promotion_type == "buy_x_get_y" and rule.same_sku_only:
+            sku_groups: dict[str, list[OrderLineItem]] = {}
+            for it in eligible_items:
+                key = (it.product_id or it.product_name).strip().lower()
+                sku_groups.setdefault(key, []).append(it)
+
+            if rule.minimum_order_amount_vnd > 0 and subtotal < rule.minimum_order_amount_vnd:
+                return False, f"Đơn hàng cần tối thiểu {rule.minimum_order_amount_vnd:,}đ để áp dụng ưu đãi.", PriceBreakdown(
+                    purchased_quantity=total_qty,
+                    gift_quantity=0,
+                    total_delivered_quantity=total_qty,
+                    billable_quantity=total_qty,
+                    unit_price_vnd=items[0].unit_price_vnd if len(items) == 1 else 0,
+                    subtotal_vnd=subtotal,
+                    discount_vnd=0,
+                    gift_value_vnd=0,
+                    shipping_fee_vnd=base_ship,
+                    total_payable_vnd=subtotal + base_ship,
+                )
+
+            total_gifts = 0
+            total_gift_val = 0
+            gift_names: list[str] = []
+            remaining_cap = rule.max_gift_quantity
+            any_qualified = False
+            any_exceeded_max = False
+            for grp in sku_groups.values():
+                grp_qty = sum(it.quantity for it in grp)
+                if grp_qty < rule.minimum_quantity:
+                    continue
+                if rule.maximum_quantity is not None and grp_qty > rule.maximum_quantity:
+                    any_exceeded_max = True
+                    continue
+                any_qualified = True
+                grp_gifts = cls.calculate_buy_x_get_y_gifts(
+                    grp_qty,
+                    buy_qty=max(1, rule.minimum_quantity),
+                    get_qty=max(0, rule.gift_quantity),
+                    repeatable=rule.repeatable,
+                    max_gift_quantity=remaining_cap,
+                )
+                if remaining_cap is not None:
+                    remaining_cap = max(0, remaining_cap - grp_gifts)
+                if grp_gifts > 0:
+                    total_gifts += grp_gifts
+                    total_gift_val += grp_gifts * grp[0].unit_price_vnd
+                    gname = (
+                        rule.gift_product
+                        if (rule.gift_product and len(sku_groups) == 1)
+                        else grp[0].product_name
+                    )
+                    if gname and gname not in gift_names:
+                        gift_names.append(gname)
+
+            if not any_qualified:
+                reason_msg = (
+                    f"Khuyến mãi chỉ áp dụng tối đa {rule.maximum_quantity} sản phẩm cùng mã."
+                    if any_exceeded_max
+                    else f"Cần mua tối thiểu {rule.minimum_quantity} sản phẩm cùng mã để áp dụng ưu đãi."
+                )
+                return False, reason_msg, PriceBreakdown(
+                    purchased_quantity=total_qty,
+                    gift_quantity=0,
+                    total_delivered_quantity=total_qty,
+                    billable_quantity=total_qty,
+                    unit_price_vnd=items[0].unit_price_vnd if len(items) == 1 else 0,
+                    subtotal_vnd=subtotal,
+                    discount_vnd=0,
+                    gift_value_vnd=0,
+                    shipping_fee_vnd=base_ship,
+                    total_payable_vnd=subtotal + base_ship,
+                )
+
+            unit_price = items[0].unit_price_vnd if len(items) == 1 else 0
+            return True, "", PriceBreakdown(
+                purchased_quantity=total_qty,
+                gift_quantity=total_gifts,
+                total_delivered_quantity=total_qty + total_gifts,
+                billable_quantity=total_qty,
+                unit_price_vnd=unit_price,
+                subtotal_vnd=subtotal,
+                discount_vnd=0,
+                gift_value_vnd=total_gift_val,
+                shipping_fee_vnd=base_ship,
+                total_payable_vnd=subtotal + base_ship,
+                applied_promotion_ids=(rule.promotion_id,),
+                applied_promotion_names=(rule.promotion_name,),
+                free_shipping_applied=False,
+                gift_product=", ".join(gift_names),
+            )
 
         if eligible_qty < rule.minimum_quantity:
             return False, f"Cần mua tối thiểu {rule.minimum_quantity} sản phẩm để áp dụng ưu đãi.", PriceBreakdown(
@@ -463,12 +739,26 @@ class PriceCalculator:
         else:
             chosen.extend(stackable)
 
+        # Apply discounts sequentially (avoiding double-counting stacked percent discounts against raw subtotal)
         total_gift = sum(b.gift_quantity for _, b in chosen)
         total_gift_val = sum(b.gift_value_vnd for _, b in chosen)
-        total_discount = min(subtotal, sum(b.discount_vnd for _, b in chosen))
+        running_discount = 0
+        for idx, (rule, bd) in enumerate(chosen):
+            remaining = max(0, subtotal - running_discount)
+            if remaining <= 0:
+                break
+            if idx > 0 and rule.promotion_type == "percent_discount":
+                pct = max(0.0, min(100.0, float(rule.discount_value)))
+                step_disc = min(remaining, int(round(remaining * (pct / 100.0))))
+            else:
+                step_disc = min(remaining, max(0, bd.discount_vnd))
+            running_discount += step_disc
+
+        total_discount = min(subtotal, running_discount)
         free_ship = any(b.free_shipping_applied for _, b in chosen)
         final_ship = 0 if free_ship else base_ship
         total_payable = max(0, subtotal - total_discount + final_ship)
+        gift_products = list(dict.fromkeys(b.gift_product for _, b in chosen if b.gift_product))
 
         return PriceBreakdown(
             purchased_quantity=total_qty,
@@ -484,7 +774,7 @@ class PriceCalculator:
             applied_promotion_ids=tuple(r.promotion_id for r, _ in chosen),
             applied_promotion_names=tuple(r.promotion_name for r, _ in chosen),
             free_shipping_applied=free_ship,
-            gift_product=next((b.gift_product for _, b in chosen if b.gift_product), ""),
+            gift_product=", ".join(gift_products),
         )
 
     @staticmethod
@@ -584,22 +874,41 @@ def is_target_total_quantity_query(query: str) -> bool:
     return has_target_total and asks_buy_qty
 
 
-_QTY_UNIT_PAT = r"(?:tho|hu|chen|loc|log|hop|goi|tui|chai|thung|sp|san pham|phan|combo|box|boxes|jar|jars|pack|packs|case|cases|bottle|bottles)"
+_VI_NUMBER_WORDS: dict[str, int] = {
+    "nua chuc": 5,
+    "mot": 1,
+    "hai": 2,
+    "doi": 2,
+    "cap": 2,
+    "ba": 3,
+    "bon": 4,
+    "tu": 4,
+    "nam": 5,
+    "sau": 6,
+    "bay": 7,
+    "tam": 8,
+    "chin": 9,
+    "muoi": 10,
+    "chuc": 10,
+}
 
+_UNIT_WORDS_PATTERN = r"(?:tho|hu|chen|loc|log|hop(?:\s+qua)?|khay|goi|tui|chai|thung|sp|san pham|phan|combo)"
 
-def has_negative_quantity_query(query: str) -> bool:
-    """Return True when the customer supplies a negative quantity tied to a unit or buy verb (e.g. 'mua -3 hũ')."""
-    from app.services.rag_service import strip_vietnamese_accents
-
-    ascii_lower = strip_vietnamese_accents(query or "").lower()
-    return bool(
-        re.search(rf"(?:^|[\s(])-\s*\d+(?:[.,]\d+)?\s*{_QTY_UNIT_PAT}\b", ascii_lower)
-        or re.search(r"\b(?:mua|dat|lay|order|buy)\s+-\s*\d+", ascii_lower)
-    )
+# Pack-size descriptors embedded inside product names/specs (e.g. "lốc 6 hũ", "hộp quà 6 hũ", "hộp 4 chén",
+# "hộp 12 gói", "khay 6 hũ", "thùng 60 hũ", "hộp 15 cây") that MUST NOT be misread as order quantity.
+_PACK_SIZE_DESCRIPTOR_RE = re.compile(
+    r"\b(loc|log|khay|hop(?:\s+qua)?|thung|combo|set)\s+\d{1,3}\s*(?:hu|chen|goi|cay|tui|lo|tho|loc|hop)\b"
+)
+_PACK_SIZE_WEIGHT_INNER_RE = re.compile(
+    r"\b(hop|tui|goi)\s+\d{1,4}\s*(?:g|gr|gram|ml)\s+\d{1,3}\s*(?:goi|tui|cay|hu|chen)\b"
+)
+_PACK_SIZE_BARE_TRAY_RE = re.compile(
+    r"\b(khay)\s+(?:4|6)\b(?=\s*(?:$|[,.\?!]|cua|dtnest|khanest|sua|yen|gia|bao|nhieu|dt-|kn-))"
+)
 
 
 def extract_requested_quantity(query: str) -> int | None:
-    """Extract requested item quantity (e.g. '7 thố', 'mua 7') ignoring weight/volume units."""
+    """Extract requested item quantity (e.g. '7 thố', 'mua 2 lốc 6 hũ' -> 2, 'lốc 6 hũ giá sao' -> None)."""
     from app.services.rag_service import strip_vietnamese_accents
 
     ascii_lower = strip_vietnamese_accents(query or "").lower()
@@ -608,37 +917,37 @@ def extract_requested_quantity(query: str) -> int | None:
     # Do not treat reversed promo verification phrasing (e.g. "tang 7 mua 1 dung ko") as a purchase quantity.
     if re.search(r"\btang\s+\d{1,3}\s+mua\s+\d{1,3}\b", ascii_lower):
         return None
-    # Reject negative quantities tied to a unit or buy verb (e.g. "mua -3 hũ").
-    if has_negative_quantity_query(query):
-        return None
-    # Reject fractional/decimal quantities tied to a unit or buy verb (e.g. "mua 1.5 hộp").
-    if re.search(rf"\b\d+[.,]\d+\s*{unit_pat}\b", ascii_lower) or re.search(
-        r"\b(?:mua|dat|lay|order|buy)\s+\d+[.,]\d+\b", ascii_lower
-    ):
-        return None
-    # Prefer explicit final additive total (e.g. "6 hũ cộng thêm 1 hũ nữa là 7 hũ thì được tặng mấy")
-    # while ignoring gift-inclusive totals such as "mua 7 tặng 1 là 8 hũ".
-    if any(k in ascii_lower for k in ("cong them", "them ", "tong cong", "tong la", "tong ", "+")):
-        m_total = re.search(
-            rf"\b(?:la|tong(?:\s+cong)?|thanh)\s+(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b",
-            ascii_lower,
-        )
-        if m_total and not re.search(r"\btang\s+\d", ascii_lower[: m_total.start()]):
-            total_qty = int(m_total.group(1))
-            return total_qty if total_qty > 0 else None
 
-    m_unit = re.search(
-        rf"(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b",
-        ascii_lower,
-    )
+    # Strip embedded pack-size counts (e.g. "lốc 6 hũ" -> "lốc", "hộp 4 chén" -> "hộp", "thùng 60 hũ" -> "thùng")
+    masked = _PACK_SIZE_WEIGHT_INNER_RE.sub(r"\1", ascii_lower)
+    masked = _PACK_SIZE_DESCRIPTOR_RE.sub(r"\1", masked)
+    masked = _PACK_SIZE_BARE_TRAY_RE.sub(r"\1", masked)
+
+    m_unit = re.search(rf"\b(\d{{1,4}})\s*{_UNIT_WORDS_PATTERN}\b", masked)
     if m_unit:
         qty = int(m_unit.group(1))
         return qty if qty > 0 else None
+
     m_buy = re.search(
-        r"\b(?:mua|dat|lay|order|buy)\s+(?<![\d.,\-+])(\d{1,4})(?![.,]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd)\b)",
-        ascii_lower,
+        r"\b(?:mua|dat|lay)\s+(\d{1,4})\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd|nghin|ngan|tr|trieu)\b)",
+        masked,
     )
     if m_buy:
         qty = int(m_buy.group(1))
         return qty if qty > 0 else None
+
+    # Vietnamese number words directly preceding a product unit (e.g. "mua hai lốc", "lấy nửa chục hũ", "một thùng")
+    # Exclude non-quantity idioms like "một số", "một ít", "ba bầu" (unit list already prevents those).
+    word_alt = "|".join(sorted(_VI_NUMBER_WORDS.keys(), key=len, reverse=True))
+    m_vi = re.search(
+        rf"(?<!\bthu\s)\b({word_alt})\s+{_UNIT_WORDS_PATTERN}\b",
+        masked,
+    )
+    if m_vi:
+        word = m_vi.group(1)
+        # Guard against "tứ vị" or "tư vấn" (only unit words follow, so safe, plus reject "tu" unless after buy verb)
+        if word == "tu" and not re.search(r"\b(?:mua|dat|lay|can)\s+tu\b", masked):
+            return None
+        return _VI_NUMBER_WORDS.get(word)
+
     return None
