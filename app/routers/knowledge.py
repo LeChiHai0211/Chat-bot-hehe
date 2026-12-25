@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.auth import TeamContext, require_team_auth
@@ -13,11 +15,26 @@ from app.schemas import (
 )
 from app.services.knowledge_service import KnowledgeService
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/knowledge", tags=["Kiến thức RAG"])
 
 
 def _get_knowledge_service(request: Request) -> KnowledgeService:
     return request.app.state.knowledge_service
+
+
+def _sync_catalog_for_team(request: Request, team_id: str, *, prune_orphans: bool = False) -> None:
+    """Sync structured catalog after Knowledge API mutations if not already synced by KnowledgeService."""
+    service = _get_knowledge_service(request)
+    if getattr(service, "knowledge_catalog", None) is not None:
+        return
+    catalog = getattr(request.app.state, "knowledge_catalog", None)
+    if catalog is None:
+        return
+    try:
+        catalog.import_from_knowledge_items(team_id, prune_orphans=prune_orphans)
+    except Exception:
+        logger.warning("Knowledge API catalog sync failed for team=%s", team_id, exc_info=True)
 
 
 @router.get(
@@ -60,7 +77,10 @@ def create_knowledge_item(
     team: TeamContext = Depends(require_team_auth),
 ) -> KnowledgeResponse:
     service = _get_knowledge_service(request)
-    return service.create_item(team.team_id, payload, sync_index=sync_index)
+    created = service.create_item(team.team_id, payload, sync_index=sync_index)
+    if payload.item_type != "prompt" and payload.is_active:
+        _sync_catalog_for_team(request, team.team_id, prune_orphans=False)
+    return created
 
 
 @router.post(
@@ -73,6 +93,12 @@ def reindex_knowledge(
     team: TeamContext = Depends(require_team_auth),
 ) -> dict[str, str | int]:
     chunks = request.app.state.rag_service.rebuild_team_index(team.team_id)
+    catalog = getattr(request.app.state, "knowledge_catalog", None)
+    if catalog is not None:
+        try:
+            catalog.import_from_knowledge_items(team.team_id, prune_orphans=True)
+        except Exception:
+            logger.warning("Reindex catalog sync failed for team=%s", team.team_id, exc_info=True)
     return {"team_id": team.team_id, "chunks": chunks}
 
 
@@ -117,6 +143,8 @@ def update_knowledge_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Knowledge item not found",
         )
+    if item.item_type != "prompt" or payload.item_type is not None:
+        _sync_catalog_for_team(request, team.team_id, prune_orphans=True)
     return item
 
 
@@ -139,4 +167,5 @@ def delete_knowledge_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Knowledge item not found",
         )
+    _sync_catalog_for_team(request, team.team_id, prune_orphans=True)
     return DeleteResponse(deleted=True, id=knowledge_id)

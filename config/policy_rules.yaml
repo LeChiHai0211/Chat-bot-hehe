@@ -27,6 +27,18 @@ freeship:
   wholesale_free_min_cases: 2
   wholesale_below_min_support_pct: 50
 
+known_sku_prefixes:
+  - "DT-"
+  - "KN-"
+
+standalone_skus:
+  - "TM4V"
+  - "HCYTT"
+  - "CYH4"
+  - "CYH2"
+  - "CYRN"
+  - "CYNV"
+
 refund_timelines:
   source_a: "3–5 ngày làm việc"
   source_b: "07 ngày làm việc"
@@ -127,12 +139,12 @@ teencode_map:
   "ib": "nhắn tin"
   "sd": "sử dụng"
   "dt": "đt"
-  "giao hai phong": "giao Hải Phòng"
 
 guardrail:
   conflicting_barcodes:
     - "8936150492261"
     - "8938548844386"
+    - "8938548844690"
   conflicting_legal_entities:
     - "cong ty co phan dt food"
     - "cong ty tnhh dt food"
@@ -145,6 +157,16 @@ guardrail:
     - "DT-STK70"
     - "DT-YTV70"
     - "DT-YDT70"
+    - "KN-YDP70"
+    - "KN-YDP70L6"
+    - "DT-YKD70"
+    - "DT-YDP70"
+    - "TM4V"
+    - "HCYTT"
+    - "CYH4"
+    - "CYH2"
+    - "CYRN"
+    - "CYNV"
   non_offer_promo_phrases:
     - "tin nhan khuyen mai"
     - "thong tin khuyen mai"

@@ -91,6 +91,7 @@ class OrderService:
         payment_method: str = "",
         draft_order_id: str | None = None,
         destinations_override: list[str] | None = None,
+        items: list[dict[str, Any]] | None = None,
     ) -> OrderCreateResult:
         """Validate and atomically commit orders + order_outbox + close matching order_draft."""
         phone_res = validate_phone_number(phone_number)
@@ -101,7 +102,10 @@ class OrderService:
         if not addr_res.is_valid:
             return OrderCreateResult(success=False, error=addr_res.error)
 
+        norm_items = [dict(it) for it in (items or []) if isinstance(it, dict)]
         clean_qty = int(quantity)
+        if clean_qty <= 0 and norm_items:
+            clean_qty = sum(int(it.get("quantity", 0) or 0) for it in norm_items)
         if clean_qty <= 0 or clean_qty > 1000:
             return OrderCreateResult(success=False, error="Số lượng đặt hàng không hợp lệ.")
 
@@ -110,6 +114,14 @@ class OrderService:
             return OrderCreateResult(success=False, error="Tên khách hàng không được để trống.")
         clean_addr = address.strip()
         clean_prod = product_name.strip()
+        if not clean_prod and norm_items:
+            clean_prod = " + ".join(
+                f"{int(it.get('quantity', 1) or 1)}x {str(it.get('product_name', '')).strip()}"
+                for it in norm_items
+                if str(it.get("product_name", "")).strip()
+            )
+        if not clean_prod:
+            return OrderCreateResult(success=False, error="Tên sản phẩm không được để trống.")
         clean_total = str(total_amount).strip()
         clean_pay = payment_method.strip() or "Chưa xác định"
         norm_phone = phone_res.normalized
@@ -191,6 +203,8 @@ class OrderService:
                     "payment_method": clean_pay,
                     "created_at": now,
                 }
+                if norm_items:
+                    payload["items"] = norm_items
                 payload_json = json.dumps(payload, ensure_ascii=False)
 
                 outbox_ids: list[int] = []

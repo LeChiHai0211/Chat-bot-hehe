@@ -41,13 +41,16 @@ def test_error_classification_rules() -> None:
     assert tpd.cooldown_seconds >= 300
 
     p413 = classify_llm_error(RuntimeError("Error code: 413 - Request too large"))
-    assert p413.category == "payload_too_large" and p413.reduce_context and not p413.should_fallback
+    assert p413.category == "payload_too_large" and p413.reduce_context and p413.should_fallback
 
     b400 = classify_llm_error(RuntimeError("Error code: 400 - invalid_request_error"))
     assert b400.category == "bad_request" and not b400.retryable and not b400.should_fallback
 
     a401 = classify_llm_error(RuntimeError("Error code: 401 - invalid_api_key"))
-    assert a401.category == "auth_error" and not a401.retryable and not a401.should_fallback
+    assert a401.category == "auth_error" and not a401.retryable and a401.should_fallback
+
+    tuf = classify_llm_error(RuntimeError("tool_use_failed: invalid JSON arguments"))
+    assert tuf.category == "tool_use_failed" and not tuf.retryable and tuf.should_fallback
 
     s503 = classify_llm_error(RuntimeError("HTTP 503 Service Unavailable"))
     assert s503.category == "server_error" and s503.retryable and s503.should_fallback
@@ -84,9 +87,9 @@ def test_capability_filtering_and_multi_provider_fallback() -> None:
     assert calls == ["groq:qwen/qwen3.8-27b", "openai_compatible:gpt-4o-mini"]
 
 
-def test_400_and_401_do_not_retry_or_fallback() -> None:
+def test_400_no_fallback_and_401_cross_provider_fallback() -> None:
     router = LLMRouter(
-        [_cand("groq", "m1"), _cand("openai_compatible", "m2")],
+        [_cand("groq", "m1"), _cand("groq", "m1b"), _cand("openai_compatible", "m2")],
         max_retries=2,
         sleep_fn=lambda _s: None,
     )
@@ -101,16 +104,19 @@ def test_400_and_401_do_not_retry_or_fallback() -> None:
         router.execute(_bad_req)
     assert attempts == 1
 
-    attempts = 0
+    # 401 auth_error skips remaining candidates on the same failed provider and falls back cross-provider
+    called: list[str] = []
 
-    def _auth_err(_cand: LLMCandidate, _reduce: bool) -> str:
-        nonlocal attempts
-        attempts += 1
-        raise RuntimeError("401 unauthorized")
+    def _auth_err(cand: LLMCandidate, _reduce: bool) -> str:
+        called.append(f"{cand.provider_name}:{cand.model_name}")
+        if cand.provider_name == "groq":
+            raise RuntimeError("401 unauthorized")
+        return "ok-cross-provider"
 
-    with pytest.raises(RuntimeError, match="401"):
-        router.execute(_auth_err)
-    assert attempts == 1
+    res = router.execute(_auth_err)
+    assert res.value == "ok-cross-provider"
+    assert res.fallback_used is True
+    assert called == ["groq:m1", "openai_compatible:m2"]
 
 
 def test_413_reduces_context_on_retry_and_circuit_breaker_opens() -> None:

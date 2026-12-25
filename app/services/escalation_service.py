@@ -310,15 +310,27 @@ def build_escalation_summary(
 
     if isinstance(draft_payload, dict) and draft_payload:
         draft_bits: list[str] = []
+        dp_items = draft_payload.get("items") if isinstance(draft_payload.get("items"), list) else []
         dp_name = str(draft_payload.get("product_name") or "").strip()
         dp_qty = draft_payload.get("quantity")
         dp_total = draft_payload.get("total_amount")
         dp_phone = str(draft_payload.get("phone") or draft_payload.get("phone_number") or "").strip()
         dp_addr = str(draft_payload.get("address") or "").strip()
-        if dp_name:
+        if len(dp_items) >= 2:
+            item_labels = [
+                f"{int(it.get('quantity', 1) or 1)}x {str(it.get('product_name') or '').strip()}"
+                for it in dp_items
+                if isinstance(it, dict) and str(it.get("product_name") or "").strip()
+            ]
+            if item_labels:
+                draft_bits.append(" + ".join(item_labels))
+        elif dp_name:
             draft_bits.append(f"{dp_name} x {dp_qty}" if dp_qty else dp_name)
         if dp_total:
-            draft_bits.append(f"Tổng: {dp_total}")
+            if isinstance(dp_total, (int, float)) and not isinstance(dp_total, bool):
+                draft_bits.append(f"Tổng: {int(dp_total):,}đ")
+            else:
+                draft_bits.append(f"Tổng: {dp_total}")
         if dp_phone:
             draft_bits.append(f"SĐT: {dp_phone}")
         if dp_addr:

@@ -44,7 +44,7 @@ def _build_120_scenarios() -> list[BusinessScenario]:
         ("SC-PROD-04", "Hỏi loại không đường", "Có loại không đường không?", "audience", "không đường / ăn kiêng"),
         ("SC-PROD-05", "Hỏi giá", "Yến tươi thố 800g giá bao nhiêu?", "intent", "price_inquiry"),
         ("SC-PROD-06", "Hỏi sản phẩm đang khuyến mãi", "Sản phẩm nào đang khuyến mãi?", "intent", "promotion_inquiry"),
-        ("SC-PROD-07", "Hỏi theo ngân sách", "Có sản phẩm nào phù hợp với ngân sách 100k?", "intent", "product_inquiry"),
+        ("SC-PROD-07", "Hỏi theo ngân sách", "Có sản phẩm nào phù hợp với ngân sách 100k?", "intent", "consultation_inquiry"),
         ("SC-PROD-08", "Nhớ đặc điểm không nhớ tên", "Loại chưng sẵn cho bé uống 70ml tên gì?", "audience", "trẻ em"),
         ("SC-PROD-09", "Hỏi tồn kho", "Yến tươi thố 800g còn hàng không?", "missing_inventory", True),
         ("SC-PROD-10", "So sánh 2 sản phẩm", "So sánh yến thố 800g và yến hũ 70ml", "package_or_volume", True),

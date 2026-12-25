@@ -185,7 +185,8 @@ def test_llm_router_fallback_metrics_and_cache_team_invalidation(tmp_path: Path)
             assert int(r["fallback_used"]) == 1
 
         # 3. M-2: KnowledgeService update/delete invalidates ONLY that team's semantic cache entries immediately
-        # (res1 already cached 1 entry for dtfood, plus 1 manual dtfood + 1 manual team_b = 3 entries)
+        # (PARTIAL_ANSWER is intentionally not cached; store 2 dtfood + 1 team_b entries -> 3 total)
+        sem_cache.store(team_id="dtfood", knowledge_version=1, index_version=0, question="Yến sào có nguồn gốc từ đâu?", answer="Yến sào DT Food từ Khánh Hòa ạ.")
         sem_cache.store(team_id="dtfood", knowledge_version=1, index_version=0, question="Yến có bổ không?", answer="Dạ rất bổ dưỡng ạ.")
         sem_cache.store(team_id="team_b", knowledge_version=1, index_version=0, question="Cà phê có thơm không?", answer="Dạ rất thơm ngon ạ.")
         assert sem_cache.stats()["entries"] == 3

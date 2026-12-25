@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 import re
 import uuid
@@ -18,11 +18,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BRAND_DISPLAY_NAME = "DT Food"
-BRAND_SAMPLE_GREETING = "DT Food xin chào! Quý khách cần tư vấn về sản phẩm nào ạ?"
+BRAND_SAMPLE_GREETING = "DT Food xin chào! Anh/chị cần tư vấn về sản phẩm nào ạ?"
+
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _today_vn_iso() -> str:
+    """Return consistent YYYY-MM-DD calendar date in Asia/Ho_Chi_Minh (UTC+7)."""
+    return datetime.now(_VN_TZ).strftime("%Y-%m-%d")
 
 
 def _parse_vnd(raw: str) -> int | None:
-    digits = re.sub(r"[^\d]", "", raw or "")
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    m_k = re.search(r"(\d+(?:[.,]\d+)?)\s*k\b", text)
+    if m_k:
+        num_s = m_k.group(1)
+        if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", num_s):
+            val = int(re.sub(r"[.,]", "", num_s)) * 1000
+        else:
+            val = int(round(float(num_s.replace(",", ".")) * 1000))
+        return val if val > 0 else None
+    digits = re.sub(r"[^\d]", "", text)
     if not digits:
         return None
     try:
@@ -33,19 +51,30 @@ def _parse_vnd(raw: str) -> int | None:
 
 
 def _detect_package_form(name: str, spec: str) -> str:
-    combined = strip_vietnamese_accents(f"{name} {spec}").lower()
-    if "tho 800" in combined or re.search(r"\btho\b", combined):
-        return "thố"
-    if re.search(r"\bhu\b", combined):
-        return "hũ"
-    if re.search(r"\bchen\b", combined):
-        return "chén"
+    """Detect retail package form prioritizing outer pack formats (lốc/hộp/khay) over inner units (hũ/chén/gói)."""
+    name_ascii = strip_vietnamese_accents(name or "").lower()
+    spec_ascii = strip_vietnamese_accents(spec or "").lower()
+    # Strip case-count denominator like "/thung" so "90 hu/thung" does not misclassify as "thung"
+    spec_retail = re.sub(r"/\s*thung\b", "", spec_ascii)
+    combined = f"{name_ascii} {spec_retail}"
+
     if re.search(r"\b(loc|log)\b", combined):
         return "lốc"
     if "hop qua" in combined or re.search(r"\bhop\b", combined):
         return "hộp"
+    if re.search(r"\bkhay\b", combined):
+        return "khay"
+    is_raw_nest = any(k in combined for k in ("yen tho", "yen to tho", "to yen tho", "nguyen lieu tho"))
+    if not is_raw_nest and ("tho 800" in combined or re.search(r"\btho\b", combined)):
+        return "thố"
+    if re.search(r"\bchen\b", combined):
+        return "chén"
+    if re.search(r"\bhu\b", combined):
+        return "hũ"
     if re.search(r"\b(tui|goi)\b", combined):
         return "túi/gói"
+    if re.search(r"\bthung\b", name_ascii):
+        return "thùng"
     return ""
 
 
@@ -57,18 +86,112 @@ def _detect_product_line(name: str) -> str:
         return "DTNest"
     if "chè yến" in lower or "che yen" in strip_vietnamese_accents(lower):
         return "Chè Yến"
-    if "okinawa" in lower or "rong nho" in lower or "thạch" in lower:
-        return "Okinawa / Thạch"
     if "baby joy" in lower:
         return "Baby Joy"
+    if "okinawa" in lower or "rong nho" in lower or "thạch" in lower or "thach" in strip_vietnamese_accents(lower):
+        return "Okinawa / Thạch"
     return "Khác"
 
 
 def _detect_product_kind(name: str, description: str = "") -> str:
     combined = strip_vietnamese_accents(f"{name} {description}").lower()
-    if any(k in combined for k in ("yen tho", "yen to tho", "yen to kho", "nguyen lieu tho", "rong nho tach nuoc")):
+    # Finished retail Okinawa dehydrated sea grapes ("rong nho tach nuoc") are finished products, NOT raw_material.
+    if any(k in combined for k in ("yen tho", "yen to tho", "yen to kho", "to yen tho", "to yen kho", "nguyen lieu tho")):
         return "raw_material"
     return "finished_product"
+
+
+def _extract_structured_attributes(
+    *,
+    name: str,
+    spec: str = "",
+    description: str = "",
+    sku: str | None = None,
+    existing_attrs: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Derive normalized attributes (volume_ml, weight_g, sugar_free, min_age_months, gift_worthy, target_audience, pack_count)."""
+    attrs = {k: str(v).strip() for k, v in (existing_attrs or {}).items() if k and v and str(v).strip()}
+    name_spec_ascii = strip_vietnamese_accents(f"{name} {spec}").lower()
+    full_ascii = strip_vietnamese_accents(f"{name} {spec} {description}").lower()
+    sku_u = (sku or "").strip().upper()
+
+    if "package_form" not in attrs:
+        pkg = _detect_package_form(name, spec)
+        if pkg:
+            attrs["package_form"] = pkg
+
+    # Volume (ml): extract from name/spec first, fallback to description if no explicit weight_g in name/spec
+    if "volume_ml" not in attrs:
+        vol_m = re.search(r"\b(\d+)\s*ml\b", name_spec_ascii)
+        if vol_m:
+            attrs["volume_ml"] = f"{vol_m.group(1)}ml"
+
+    # Weight (g/kg): extract strictly from name/spec so ingredient weights like "6g sợi yến" in a 70ml jar
+    # never collide with volume_ml and trigger false unit-mixup guardrail checks.
+    if "weight_g" not in attrs:
+        wt_m = re.search(r"\b(\d+)\s*(g|gr|gram|kg)\b", name_spec_ascii)
+        if wt_m:
+            num = int(wt_m.group(1))
+            unit = wt_m.group(2)
+            wt_val = num * 1000 if unit == "kg" else num
+            # Exclude tiny ingredient gram figures if volume_ml is already present (e.g. "70ml ... 6g")
+            if "volume_ml" not in attrs or wt_val >= 100:
+                attrs["weight_g"] = f"{wt_val}g"
+
+    # Sugar-free flag
+    if "sugar_free" not in attrs:
+        is_sf = any(k in full_ascii for k in ("khong duong", "isomalt")) or "YKD" in sku_u
+        attrs["sugar_free"] = "true" if is_sf else "false"
+
+    # Minimum recommended age in months
+    if "min_age_months" not in attrs:
+        if any(k in full_ascii for k in ("3-12 tuoi", "tu 3 tuoi", "canxi", "konjac", "thach")) or sku_u.startswith(("KN-YKC", "TM4V", "TTRN")):
+            attrs["min_age_months"] = "36"
+        elif any(k in full_ascii for k in ("tre em", "sua yen", "baby joy", "yen chung", "che yen", "yen tuoi")) or sku_u.startswith(("KN-", "DT-", "CY", "HCY", "BJ")):
+            attrs["min_age_months"] = "12"
+
+    # Gift-worthy flag
+    if "gift_worthy" not in attrs:
+        is_gift = (
+            any(k in name_spec_ascii for k in ("hop qua", "hop 2", "hop 4", "hop premium", "hop che yen", "tho 800"))
+            or sku_u.endswith("HQ")
+            or sku_u in {"HCYTT", "CYH4", "CYH2", "DT-YT800"}
+        )
+        attrs["gift_worthy"] = "true" if is_gift else "false"
+
+    # Pack count (number of retail units inside the SKU, e.g. 6 for Lốc 6 hũ / Hộp quà 6 hũ, 4 for Hộp 4 chén)
+    if "pack_count" not in attrs:
+        spec_no_case = re.sub(r"\d+\s*[^\s/]+/\s*thung\b", "", name_spec_ascii)
+        m_pack = re.search(r"\b(?:loc|log|khay|hop(?:\s+qua)?)\s*(\d{1,2})\b", spec_no_case)
+        if not m_pack:
+            m_pack = re.search(r"\b(\d{1,2})\s*(?:hu|chen|goi|cay)\b", spec_no_case)
+        attrs["pack_count"] = m_pack.group(1) if m_pack else "1"
+
+    # Multi-value target_audience tags
+    aud_tags: list[str] = []
+    if attrs.get("target_audience"):
+        for part in re.split(r"[,;/]", attrs["target_audience"]):
+            clean_p = part.strip()
+            if clean_p and clean_p not in aud_tags:
+                aud_tags.append(clean_p)
+    if attrs.get("sugar_free") == "true":
+        for t in ("không đường / ăn kiêng", "tiểu đường"):
+            if t not in aud_tags:
+                aud_tags.append(t)
+    if any(k in full_ascii for k in ("tre em", "sua yen", "baby joy", "kids")) or sku_u.startswith(("KN-YK", "DT-YK", "DT-STK", "BJ")):
+        if "trẻ em" not in aud_tags:
+            aud_tags.append("trẻ em")
+    if attrs.get("gift_worthy") == "true":
+        if "quà biếu" not in aud_tags:
+            aud_tags.append("quà biếu")
+    if any(k in full_ascii for k in ("duong phen", "khong duong", "nhan sam", "dong trung", "tu vi", "ngu vi", "yen tuoi")) and "trẻ em" not in aud_tags:
+        for t in ("bồi bổ / mới ốm dậy", "người lớn tuổi"):
+            if t not in aud_tags:
+                aud_tags.append(t)
+    if aud_tags:
+        attrs["target_audience"] = ", ".join(aud_tags)
+
+    return attrs
 
 
 def _classify_faq_group(category: str, title: str, content: str) -> str:
@@ -243,17 +366,32 @@ class KnowledgeCatalogService:
                         ),
                     )
 
-                if attributes:
-                    for ak, av in attributes.items():
-                        if ak and av and str(av).strip():
-                            conn.execute(
-                                """
-                                INSERT OR IGNORE INTO product_attributes (
-                                    team_id, product_id, attr_key, attr_value, source_ref, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?)
-                                """,
-                                (team_id, product_id, ak.strip(), str(av).strip(), source_ref, now),
-                            )
+                enriched_attrs = _extract_structured_attributes(
+                    name=clean_name,
+                    spec=spec_unit.strip(),
+                    description=description.strip(),
+                    sku=clean_sku,
+                    existing_attrs=attributes,
+                )
+                for ak, av in enriched_attrs.items():
+                    if ak and av and str(av).strip():
+                        clean_ak = ak.strip()
+                        clean_av = str(av).strip()
+                        conn.execute(
+                            """
+                            DELETE FROM product_attributes
+                            WHERE team_id = ? AND product_id = ? AND attr_key = ?
+                            """,
+                            (team_id, product_id, clean_ak),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO product_attributes (
+                                team_id, product_id, attr_key, attr_value, source_ref, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (team_id, product_id, clean_ak, clean_av, source_ref, now),
+                        )
 
                 alias_pool = list(aliases or [])
                 alias_pool.append(clean_name)
@@ -471,26 +609,36 @@ class KnowledgeCatalogService:
                     f"SELECT p.* FROM product_catalog p WHERE {where_sql} ORDER BY p.name ASC",
                     params,
                 ).fetchall()
+                if not rows:
+                    return []
+
+                # Bulk-load attributes and aliases in 2 queries (eliminating 2*N N+1 queries)
+                attrs_by_pid: dict[str, dict[str, str]] = {}
+                for ar in conn.execute(
+                    "SELECT product_id, attr_key, attr_value FROM product_attributes WHERE team_id = ?",
+                    (team_id,),
+                ).fetchall():
+                    attrs_by_pid.setdefault(str(ar["product_id"]), {})[str(ar["attr_key"])] = str(ar["attr_value"])
+
+                aliases_by_pid: dict[str, list[str]] = {}
+                for al in conn.execute(
+                    "SELECT product_id, alias_ascii FROM product_aliases WHERE team_id = ?",
+                    (team_id,),
+                ).fetchall():
+                    aliases_by_pid.setdefault(str(al["product_id"]), []).append(str(al["alias_ascii"]))
+
                 results: list[dict[str, Any]] = []
                 q_ascii = strip_vietnamese_accents(query).lower().strip()
                 q_tokens = [t for t in re.findall(r"[^\W_]+", q_ascii) if len(t) >= 2]
 
                 for r in rows:
                     prod = dict(r)
-                    pid = prod["id"]
-                    attr_rows = conn.execute(
-                        "SELECT attr_key, attr_value FROM product_attributes WHERE team_id = ? AND product_id = ?",
-                        (team_id, pid),
-                    ).fetchall()
-                    attrs = {str(ar["attr_key"]): str(ar["attr_value"]) for ar in attr_rows}
+                    pid = str(prod["id"])
+                    attrs = attrs_by_pid.get(pid, {})
                     if package_form and attrs.get("package_form", "") != package_form:
                         continue
 
-                    alias_rows = conn.execute(
-                        "SELECT alias_ascii FROM product_aliases WHERE team_id = ? AND product_id = ?",
-                        (team_id, pid),
-                    ).fetchall()
-                    aliases = [str(al["alias_ascii"]) for al in alias_rows]
+                    aliases = aliases_by_pid.get(pid, [])
 
                     if q_tokens:
                         haystack = strip_vietnamese_accents(
@@ -532,7 +680,7 @@ class KnowledgeCatalogService:
                         (team_id, product_id),
                     ).fetchall()
                 ]
-                ref_day = (as_of_date or date.today().isoformat())[:10]
+                ref_day = (as_of_date or _today_vn_iso())[:10]
                 raw_prices = [
                     dict(r)
                     for r in conn.execute(
@@ -546,6 +694,19 @@ class KnowledgeCatalogService:
                         (team_id, product_id, ref_day, ref_day),
                     ).fetchall()
                 ]
+                if not raw_prices:
+                    raw_prices = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT * FROM price_rules
+                            WHERE team_id = ? AND product_id = ? AND is_active = 1
+                              AND verification_status = 'verified'
+                              AND price_type IN ('retail_vat', 'retail_ex_vat', 'case_vat')
+                            """,
+                            (team_id, product_id),
+                        ).fetchall()
+                    ]
                 for pr_row in raw_prices:
                     pr_row["spec_unit"] = normalize_retail_spec_unit(
                         prod.get("sku"),
@@ -570,7 +731,7 @@ class KnowledgeCatalogService:
         as_of_date: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return strictly valid promotions for ``as_of_date`` (YYYY-MM-DD); exclude expired ones."""
-        check_day = as_of_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        check_day = (as_of_date or _today_vn_iso())[:10]
         clauses = ["team_id = ?", "is_active = 1", "verification_status = 'verified'"]
         params: list[Any] = [team_id]
         if product_id is not None:
@@ -617,7 +778,409 @@ class KnowledgeCatalogService:
             finally:
                 self.db._close_conn(conn)
 
-    def import_from_knowledge_items(self, team_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _extract_sku_from_paren(paren_text: str) -> tuple[str | None, str]:
+        """Extract an explicit SKU token from a DOCX variant parenthetical, returning (sku, remaining_spec)."""
+        parts = [p.strip() for p in paren_text.split(",") if p.strip()]
+        found_sku: str | None = None
+        remaining: list[str] = []
+        sku_re = re.compile(
+            r"^(?:(?:KN|DT|BDT)-[A-Z0-9]+|HCYTT|CYH[24]|CYRN|CYNV|TM4V|TTRN\d*|BJ[A-Z0-9]+)$"
+        )
+        for p in parts:
+            cand = re.sub(r"\s+", "", p).upper()
+            if found_sku is None and sku_re.fullmatch(cand):
+                found_sku = cand
+            else:
+                remaining.append(p)
+        return found_sku, ", ".join(remaining)
+
+    @staticmethod
+    def _parse_docx_price_pair(price_str: str) -> tuple[int | None, int | None]:
+        """Parse 'ex_vat / inc_vat' or single retail price from DOCX price bullet."""
+        if "/" in price_str:
+            left, right = price_str.split("/", 1)
+            ex_vat = _parse_vnd(left)
+            inc_vat = _parse_vnd(right)
+            if ex_vat and inc_vat:
+                return ex_vat, inc_vat
+            return None, inc_vat or ex_vat
+        return None, _parse_vnd(price_str)
+
+    def _parse_docx_product_row(
+        self,
+        *,
+        team_id: str,
+        line_s: str,
+        source: str,
+        sku_to_id: dict[str, str],
+        doc_barcodes_by_sku: dict[str, tuple[str, str]],
+        seen_product_ids: set[str],
+        stats: dict[str, Any],
+    ) -> bool:
+        """Parse real DOCX table rows: 'Tên sản phẩm & Mã SKU: ... | Quy cách & Giá niêm yết: ... | Thành phần chính chi tiết: ...'."""
+        if not line_s.startswith("Tên sản phẩm & Mã SKU:"):
+            return False
+
+        col_map: dict[str, str] = {}
+        for seg in line_s.split("|"):
+            if ":" in seg:
+                k, v = seg.split(":", 1)
+                col_map[k.strip()] = v.strip()
+
+        col_name_sku = col_map.get("Tên sản phẩm & Mã SKU", "")
+        col_spec_price = col_map.get("Quy cách & Giá niêm yết", "")
+        col_ingredients = col_map.get("Thành phần chính chi tiết", "")
+        if not col_name_sku:
+            return False
+
+        # Clean any glued/corrupted dashes and extract base name, base SKU(s), and barcode
+        col_norm = re.sub(r"(?<!\s)(SKU:|Barcode:)", r" \1", col_name_sku)
+        col_norm = re.sub(r"(?<=[A-Za-z0-9])\ufffd(?=[A-Za-z0-9])", "-", col_norm)
+        bc_m = re.search(r"Barcode:\s*(\d{8,14})", col_norm, flags=re.IGNORECASE)
+        base_barcode = bc_m.group(1).strip() if bc_m else ""
+        sku_m = re.search(r"SKU:\s*([^|]+?)(?:\s+Barcode:|$)", col_norm, flags=re.IGNORECASE)
+        raw_sku_block = sku_m.group(1).strip() if sku_m else ""
+        # Strip trailing "(Bổ sung)" annotations from SKU block
+        raw_sku_block = re.sub(r"\([^)]*\)", "", raw_sku_block).strip()
+        base_skus = [
+            re.sub(r"\s+", "", s).upper()
+            for s in re.split(r"[,/]", raw_sku_block)
+            if s.strip() and s.strip() not in {"—", "-"}
+        ]
+        base_name = re.split(r"\bSKU:", col_norm, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        if not base_name:
+            return False
+
+        line_name = _detect_product_line(base_name)
+        kind = _detect_product_kind(base_name, col_ingredients)
+
+        # Split bullets in Quy cách & Giá niêm yết (• ...)
+        raw_bullets = [b.strip() for b in re.split(r"\s*•\s*", col_spec_price) if b.strip()]
+        if not raw_bullets:
+            return False
+
+        baby_joy_flavors = {
+            "BJVD": "vị Dâu",
+            "BJVDL": "vị Dưa lưới",
+            "BJVX": "vị Xoài",
+            "BJVV": "vị Vải",
+            "BJVVQ": "vị Việt quất",
+        }
+
+        processed_any = False
+        for b_idx, bullet in enumerate(raw_bullets):
+            if ":" not in bullet:
+                continue
+            left_part, price_part = bullet.split(":", 1)
+            left_part = left_part.strip()
+            price_part = price_part.strip()
+
+            paren_m = re.search(r"\(([^)]+)\)", left_part)
+            variant_label = re.sub(r"\s*\([^)]+\)\s*", " ", left_part).strip()
+            bullet_sku: str | None = None
+            case_spec = ""
+            if paren_m:
+                bullet_sku, case_spec = self._extract_sku_from_paren(paren_m.group(1))
+
+            ex_vat, inc_vat = self._parse_docx_price_pair(price_part)
+
+            # Expand multi-SKU single-bullet rows (e.g. Baby Joy 5 flavors) into each canonical SKU
+            if bullet_sku is None and len(base_skus) > 1 and len(raw_bullets) == 1:
+                targets = [
+                    (
+                        s,
+                        f"{base_name} - {baby_joy_flavors[s]}" if s in baby_joy_flavors else f"{base_name} ({s})",
+                        "",
+                    )
+                    for s in base_skus
+                ]
+            else:
+                resolved_sku = bullet_sku or (base_skus[0] if (b_idx == 0 and len(base_skus) == 1) else None)
+                resolved_bc = base_barcode if (resolved_sku and len(base_skus) == 1 and resolved_sku == base_skus[0]) else ""
+                # Build descriptive variant name
+                v_label_ascii = strip_vietnamese_accents(variant_label).lower()
+                base_ascii = strip_vietnamese_accents(base_name).lower()
+                if variant_label and v_label_ascii not in {"hu le", "chen le", "tho 800g"} and v_label_ascii not in base_ascii:
+                    if len(base_skus) > 1:
+                        # Multi-SKU group header like "Hộp Chè Yến Cao Cấp (Premium / CYH4 / CYH2)"
+                        clean_prefix = re.sub(r"\s*\([^)]*\)\s*", "", base_name).strip()
+                        prod_name = f"{clean_prefix} - {variant_label}"
+                    else:
+                        prod_name = f"{base_name} - {variant_label}"
+                else:
+                    prod_name = base_name
+                targets = [(resolved_sku, prod_name, resolved_bc)]
+
+            for t_sku, t_name, t_bc in targets:
+                spec_display = case_spec or variant_label
+                pkg_form = _detect_package_form(f"{t_name} {variant_label}", spec_display)
+                attrs: dict[str, str] = {}
+                if col_ingredients:
+                    attrs["ingredients"] = col_ingredients
+                if spec_display:
+                    attrs["spec"] = spec_display
+                if pkg_form:
+                    attrs["package_form"] = pkg_form
+                if t_bc:
+                    attrs["barcode"] = t_bc
+                    if t_sku:
+                        doc_barcodes_by_sku[t_sku] = (t_bc, f"{source}#DOCX")
+
+                aliases = [t_name]
+                if base_name != t_name:
+                    aliases.append(f"{base_name} {variant_label}".strip())
+                if pkg_form:
+                    aliases.append(pkg_form)
+
+                pid = self.upsert_product(
+                    team_id=team_id,
+                    name=t_name,
+                    sku=t_sku,
+                    barcode=t_bc,
+                    category=line_name,
+                    product_kind=kind,
+                    product_line=line_name,
+                    spec_unit=spec_display or pkg_form,
+                    description=col_ingredients[:600],
+                    source_ref=source,
+                    attributes=attrs,
+                    aliases=aliases,
+                    bump_version=False,
+                )
+                seen_product_ids.add(pid)
+                if t_sku:
+                    sku_to_id[t_sku] = pid
+                stats["products_processed"] += 1
+                processed_any = True
+
+                retail_spec = normalize_retail_spec_unit(
+                    t_sku, t_name, "retail_vat", variant_label or pkg_form or "đơn vị"
+                )
+                if inc_vat:
+                    self.upsert_price_rule(
+                        team_id=team_id,
+                        product_id=pid,
+                        price_type="retail_vat",
+                        spec_unit=retail_spec,
+                        amount_vnd=inc_vat,
+                        vat_included=True,
+                        valid_from=None,
+                        valid_to=None,
+                        source_ref=source,
+                    )
+                    stats["prices_processed"] += 1
+                if ex_vat:
+                    self.upsert_price_rule(
+                        team_id=team_id,
+                        product_id=pid,
+                        price_type="retail_ex_vat",
+                        spec_unit=retail_spec,
+                        amount_vnd=ex_vat,
+                        vat_included=False,
+                        valid_from=None,
+                        valid_to=None,
+                        source_ref=source,
+                    )
+                    stats["prices_processed"] += 1
+
+        return processed_any
+
+    def _parse_semi_structured_api_doc(
+        self,
+        *,
+        team_id: str,
+        item: dict[str, Any],
+        source: str,
+        seen_product_ids: set[str],
+        stats: dict[str, Any],
+    ) -> bool:
+        """Parse semi-structured Markdown/bullet/key-value product items added via Knowledge API."""
+        title = str(item.get("title", "")).strip()
+        content = str(item.get("content", "")).strip()
+        if not content:
+            return False
+
+        # Avoid mis-parsing pure policy/FAQ docs that happen to mention a threshold like "500.000đ"
+        content_ascii = strip_vietnamese_accents(content).lower()
+        has_explicit_prod_markers = bool(
+            re.search(r"(?:^|\n)\s*[-*•]?\s*(?:tên sản phẩm|sản phẩm|sku|mã hàng|mã sp)\s*:", content, flags=re.IGNORECASE)
+        )
+        sku_inline_m = re.search(
+            r"\b(?:sku|mã(?:\s+hàng|\s+sp|\s+sản\s+phẩm)?)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9_\-]{2,24})\b",
+            content,
+            flags=re.IGNORECASE,
+        )
+        price_inline_m = re.search(
+            r"\bgiá(?:\s+bán(?:\s+lẻ)?|\s+niêm\s+yết)?\s*[:\-]?\s*([\d.,]+\s*(?:đ|vnđ|vnd|đồng|k)?)\b",
+            content,
+            flags=re.IGNORECASE,
+        )
+        if not has_explicit_prod_markers and not (sku_inline_m and price_inline_m):
+            return False
+
+        # Split into product blocks if multiple entries separated by blank lines or markdown headings
+        blocks = [b.strip() for b in re.split(r"\n\s*\n+", content) if b.strip()]
+        if not blocks:
+            blocks = [content]
+
+        processed_any = False
+        for blk in blocks:
+            kv: dict[str, str] = {}
+            for raw_line in blk.splitlines():
+                clean_line = re.sub(r"^\s*(?:[-*•]+|#+\s*)", "", raw_line).strip()
+                if ":" in clean_line:
+                    k, v = clean_line.split(":", 1)
+                    k_norm = strip_vietnamese_accents(k).lower().strip()
+                    kv[k_norm] = v.strip()
+
+            prod_name = kv.get("ten san pham") or kv.get("san pham") or ""
+            sku = kv.get("sku") or kv.get("ma hang") or kv.get("ma sp") or kv.get("ma san pham") or None
+            price_raw = (
+                kv.get("gia ban le (da bao gom vat)")
+                or kv.get("gia ban le")
+                or kv.get("gia niem yet")
+                or kv.get("gia ban")
+                or kv.get("gia")
+                or ""
+            )
+            spec = kv.get("quy cach dong goi") or kv.get("quy cach") or ""
+            desc = kv.get("mo ta") or kv.get("thanh phan") or kv.get("thanh phan chinh") or blk[:500]
+            prod_line = kv.get("dong san pham") or ""
+            barcode = kv.get("barcode") or kv.get("ma vach") or ""
+
+            if not sku:
+                m_s = re.search(
+                    r"\b(?:sku|mã(?:\s+hàng|\s+sp|\s+sản\s+phẩm)?)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9_\-]{2,24})\b",
+                    blk,
+                    flags=re.IGNORECASE,
+                )
+                if m_s:
+                    sku = m_s.group(1).strip()
+
+            if not price_raw:
+                m_p = re.search(
+                    r"\bgiá(?:\s+bán(?:\s+lẻ)?|\s+niêm\s+yết)?\s*[:\-]?\s*([\d.,]+\s*(?:đ|vnđ|vnd|đồng|k)?)\b",
+                    blk,
+                    flags=re.IGNORECASE,
+                )
+                if m_p:
+                    price_raw = m_p.group(1).strip()
+
+            price_vnd = _parse_vnd(price_raw)
+            if not prod_name:
+                if sku and price_vnd and title:
+                    prod_name = title
+                else:
+                    continue
+
+            if sku in {"—", "-", ""}:
+                sku = None
+            if not sku and not price_vnd:
+                continue
+            # Guard against false positives on policy docs mentioning "500.000đ" without product context
+            if not sku and any(k in content_ascii for k in ("freeship", "doi tra", "chinh sach", "bao hanh", "tai khoan")):
+                continue
+
+            pkg_form = _detect_package_form(prod_name, spec)
+            detected_line = prod_line or _detect_product_line(prod_name)
+            attrs: dict[str, str] = {}
+            if spec:
+                attrs["spec"] = spec
+            if pkg_form:
+                attrs["package_form"] = pkg_form
+            if kv.get("doi tuong phu hop") or kv.get("doi tuong"):
+                attrs["target_audience"] = kv.get("doi tuong phu hop") or kv.get("doi tuong") or ""
+
+            pid = self.upsert_product(
+                team_id=team_id,
+                name=prod_name,
+                sku=sku,
+                barcode=barcode,
+                category=detected_line,
+                product_kind=_detect_product_kind(prod_name, desc),
+                product_line=detected_line,
+                spec_unit=spec or pkg_form,
+                description=desc[:600],
+                source_ref=source,
+                attributes=attrs,
+                aliases=[prod_name, pkg_form] if pkg_form else [prod_name],
+                bump_version=False,
+            )
+            seen_product_ids.add(pid)
+            stats["products_processed"] += 1
+            processed_any = True
+
+            if price_vnd and price_vnd >= 1000:
+                self.upsert_price_rule(
+                    team_id=team_id,
+                    product_id=pid,
+                    price_type="retail_vat",
+                    spec_unit=normalize_retail_spec_unit(
+                        sku, prod_name, "retail_vat", pkg_form or "đơn vị"
+                    ),
+                    amount_vnd=price_vnd,
+                    vat_included=True,
+                    valid_from=None,
+                    valid_to=None,
+                    source_ref=source,
+                )
+                stats["prices_processed"] += 1
+
+        return processed_any
+
+    def _prune_orphaned_entries(
+        self,
+        team_id: str,
+        *,
+        seen_product_ids: set[str],
+        seen_promo_keys: set[tuple[str, str]],
+    ) -> int:
+        """Delete catalog products & promotions sourced from removed/updated knowledge_items."""
+        pruned = 0
+        auto_prefixes = ("seed:", "import:", "kb:", "api:")
+        with self.db._lock:
+            conn = self.db._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, source_ref FROM product_catalog WHERE team_id = ?",
+                    (team_id,),
+                ).fetchall()
+                for r in rows:
+                    pid = str(r["id"])
+                    src = str(r["source_ref"] or "").strip()
+                    is_managed = src == "api" or src.startswith(auto_prefixes)
+                    if is_managed and pid not in seen_product_ids:
+                        conn.execute(
+                            "DELETE FROM product_catalog WHERE id = ? AND team_id = ?",
+                            (pid, team_id),
+                        )
+                        pruned += 1
+
+                promo_rows = conn.execute(
+                    "SELECT id, title, source_ref FROM promotions WHERE team_id = ?",
+                    (team_id,),
+                ).fetchall()
+                for pr in promo_rows:
+                    src = str(pr["source_ref"] or "").strip()
+                    is_managed = src == "api" or src.startswith(auto_prefixes)
+                    if is_managed and (str(pr["title"]), src) not in seen_promo_keys:
+                        conn.execute(
+                            "DELETE FROM promotions WHERE id = ? AND team_id = ?",
+                            (pr["id"], team_id),
+                        )
+                        pruned += 1
+                conn.commit()
+            finally:
+                self.db._close_conn(conn)
+        return pruned
+
+    def import_from_knowledge_items(
+        self,
+        team_id: str,
+        *,
+        prune_orphans: bool = False,
+    ) -> dict[str, Any]:
         """Idempotently normalize existing knowledge_items into structured Stage 1 tables."""
         items = self.db.get_active_indexable_items(team_id)
         stats: dict[str, Any] = {
@@ -626,6 +1189,7 @@ class KnowledgeCatalogService:
             "prices_processed": 0,
             "promotions_processed": 0,
             "conflicts_detected": 0,
+            "pruned_orphans": 0,
             "faq_groups": {
                 "company_info": 0,
                 "products": 0,
@@ -639,10 +1203,17 @@ class KnowledgeCatalogService:
 
         sku_to_id: dict[str, str] = {}
         doc_barcodes_by_sku: dict[str, tuple[str, str]] = {}
+        seen_product_ids: set[str] = set()
+        seen_promo_keys: set[tuple[str, str]] = set()
 
         for item in items:
             item_type = str(item.get("item_type", ""))
-            source = str(item.get("source", ""))
+            raw_source = str(item.get("source", "")).strip()
+            source = (
+                raw_source
+                if (raw_source and raw_source not in {"api", "manual"})
+                else f"kb:{item['id']}"
+            )
             title = str(item.get("title", ""))
             content = str(item.get("content", ""))
 
@@ -658,11 +1229,11 @@ class KnowledgeCatalogService:
             if item_type != "document":
                 continue
 
-            # Detect legal-name discrepancy inside consolidated document
+            # Detect legal-name discrepancy inside consolidated document (entity_type='company' matches decision_engine)
             if "Công ty Cổ phần DT FOOD" in content and "Công ty TNHH DT Food" in content:
                 self.record_conflict(
                     team_id=team_id,
-                    entity_type="company_info",
+                    entity_type="company",
                     entity_ref="legal_entity_name",
                     conflict_reason="Tài liệu ghi nhận hai tên pháp nhân khác nhau",
                     source_a=f"{source}#MUC_I",
@@ -671,7 +1242,7 @@ class KnowledgeCatalogService:
                     value_b="Công ty TNHH DT Food",
                 )
 
-            # Parse multi-line product document (new CTKM T12/2026 format)
+            # Format 1: Parse multi-line product document (CTKM T12/2026 format)
             if "Tên sản phẩm:" in content and "Mã hàng (SKU):" in content:
                 fields_ml: dict[str, str] = {}
                 for raw_line in content.splitlines():
@@ -709,19 +1280,22 @@ class KnowledgeCatalogService:
                         name=prod_name,
                         sku=sku,
                         barcode=barcode,
-                        category=_detect_product_line(prod_name),
+                        category=product_line,
                         product_kind=_detect_product_kind(prod_name, spec),
-                        product_line=_detect_product_line(prod_name),
+                        product_line=product_line,
                         spec_unit=spec or pkg_form,
+                        description=fields_ml.get("Thành phần chính", "")[:600],
                         source_ref=source,
                         attributes=attrs,
                         aliases=[prod_name, pkg_form] if pkg_form else [prod_name],
                         bump_version=False,
                     )
+                    seen_product_ids.add(pid)
                     if sku:
                         sku_to_id[sku] = pid
                     stats["products_processed"] += 1
 
+                    # Base prices remain valid indefinitely (valid_from=None, valid_to=None); dates stay on promotions.
                     retail_str = (
                         fields_ml.get("Giá bán lẻ (đã bao gồm VAT)")
                         or fields_ml.get("Giá bán lẻ (VNĐ)")
@@ -738,8 +1312,8 @@ class KnowledgeCatalogService:
                             ),
                             amount_vnd=retail_vnd,
                             vat_included=True,
-                            valid_from="2026-12-01",
-                            valid_to="2026-12-31",
+                            valid_from=None,
+                            valid_to=None,
                             source_ref=source,
                         )
                         stats["prices_processed"] += 1
@@ -758,8 +1332,8 @@ class KnowledgeCatalogService:
                             spec_unit=spec,
                             amount_vnd=case_vnd,
                             vat_included=True,
-                            valid_from="2026-12-01",
-                            valid_to="2026-12-31",
+                            valid_from=None,
+                            valid_to=None,
                             source_ref=source,
                         )
                         stats["prices_processed"] += 1
@@ -774,9 +1348,10 @@ class KnowledgeCatalogService:
                         and "mã bổ sung" not in promo_text.lower()
                         and "chưa có trong bảng" not in promo_text.lower()
                     ):
+                        promo_title = f"CTKM T12/2026 - {sku or prod_name}"
                         self.upsert_promotion(
                             team_id=team_id,
-                            title=f"CTKM T12/2026 - {sku or prod_name}",
+                            title=promo_title,
                             description=promo_text,
                             product_id=pid,
                             conditions=promo_text,
@@ -784,13 +1359,28 @@ class KnowledgeCatalogService:
                             valid_to="2026-12-31",
                             source_ref=source,
                         )
+                        seen_promo_keys.add((promo_title, source))
                         stats["promotions_processed"] += 1
                     continue
 
-            # Extract MỤC II product lines
+            # Formats 2, 3, and 4: Line-based product tables (DOCX table, MỤC II, MỤC III)
+            item_matched_structured = False
             for line in content.splitlines():
                 line_s = line.strip()
                 if not line_s:
+                    continue
+
+                if line_s.startswith("Tên sản phẩm & Mã SKU:"):
+                    if self._parse_docx_product_row(
+                        team_id=team_id,
+                        line_s=line_s,
+                        source=source,
+                        sku_to_id=sku_to_id,
+                        doc_barcodes_by_sku=doc_barcodes_by_sku,
+                        seen_product_ids=seen_product_ids,
+                        stats=stats,
+                    ):
+                        item_matched_structured = True
                     continue
 
                 if line_s.startswith("Sản phẩm & Mã SKU:"):
@@ -841,9 +1431,11 @@ class KnowledgeCatalogService:
                         aliases=[prod_name, pkg_form] if pkg_form else [prod_name],
                         bump_version=False,
                     )
+                    seen_product_ids.add(pid)
                     if sku:
                         sku_to_id[sku] = pid
                     stats["products_processed"] += 1
+                    item_matched_structured = True
 
                 elif line_s.startswith("STT:") and "Mã hàng:" in line_s:
                     fields: dict[str, str] = {}
@@ -892,11 +1484,13 @@ class KnowledgeCatalogService:
                         aliases=[prod_name, pkg_form] if pkg_form else [prod_name],
                         bump_version=False,
                     )
+                    seen_product_ids.add(pid)
                     if sku:
                         sku_to_id[sku] = pid
                     stats["products_processed"] += 1
+                    item_matched_structured = True
 
-                    # Prices (T12/2026: 2026-12-01 .. 2026-12-31)
+                    # Base prices remain valid indefinitely; promotion windows stay strictly on promotions.
                     retail_vnd = _parse_vnd(fields.get("Giá bán lẻ (VNĐ)", ""))
                     if retail_vnd:
                         self.upsert_price_rule(
@@ -908,8 +1502,8 @@ class KnowledgeCatalogService:
                             ),
                             amount_vnd=retail_vnd,
                             vat_included=True,
-                            valid_from="2026-12-01",
-                            valid_to="2026-12-31",
+                            valid_from=None,
+                            valid_to=None,
                             source_ref=f"{source}#MUC_III",
                         )
                         stats["prices_processed"] += 1
@@ -923,8 +1517,8 @@ class KnowledgeCatalogService:
                             spec_unit=spec,
                             amount_vnd=case_vnd,
                             vat_included=True,
-                            valid_from="2026-12-01",
-                            valid_to="2026-12-31",
+                            valid_from=None,
+                            valid_to=None,
                             source_ref=f"{source}#MUC_III",
                         )
                         stats["prices_processed"] += 1
@@ -934,17 +1528,30 @@ class KnowledgeCatalogService:
                         "",
                     )
                     if promo_text and promo_text not in {"—", "-", "Không", "Không áp dụng"} and "mã bổ sung" not in promo_text.lower():
+                        promo_title = f"CTKM T12/2026 - {sku or prod_name}"
+                        promo_src = f"{source}#MUC_III"
                         self.upsert_promotion(
                             team_id=team_id,
-                            title=f"CTKM T12/2026 - {sku or prod_name}",
+                            title=promo_title,
                             description=promo_text,
                             product_id=pid,
                             conditions=promo_text,
                             valid_from="2026-12-01",
                             valid_to="2026-12-31",
-                            source_ref=f"{source}#MUC_III",
+                            source_ref=promo_src,
                         )
+                        seen_promo_keys.add((promo_title, promo_src))
                         stats["promotions_processed"] += 1
+
+            # Format 5: Semi-structured Knowledge API text (Markdown/bullet/key-value/inline SKU+price)
+            if not item_matched_structured:
+                self._parse_semi_structured_api_doc(
+                    team_id=team_id,
+                    item=item,
+                    source=source,
+                    seen_product_ids=seen_product_ids,
+                    stats=stats,
+                )
 
             if "DT-YS70" in content and any(
                 p in content
@@ -965,5 +1572,14 @@ class KnowledgeCatalogService:
                     value_b="Chưa nằm trong bảng CTKM T12/2026",
                 )
 
+        if prune_orphans:
+            stats["pruned_orphans"] = self._prune_orphaned_entries(
+                team_id,
+                seen_product_ids=seen_product_ids,
+                seen_promo_keys=seen_promo_keys,
+            )
+
         stats["conflicts_detected"] = len(self.list_conflicts(team_id, status="pending_verification"))
+        if stats["pruned_orphans"] > 0 or stats["products_processed"] > 0:
+            self._invalidate_caches(team_id)
         return stats

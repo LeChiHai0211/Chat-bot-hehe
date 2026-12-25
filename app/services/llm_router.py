@@ -46,7 +46,7 @@ def classify_llm_error(exc: BaseException) -> LLMErrorInfo:
         return LLMErrorInfo(
             category="tool_use_failed",
             retryable=False,
-            should_fallback=False,
+            should_fallback=True,
             cooldown_seconds=0.0,
         )
 
@@ -54,7 +54,7 @@ def classify_llm_error(exc: BaseException) -> LLMErrorInfo:
         return LLMErrorInfo(
             category="auth_error",
             retryable=False,
-            should_fallback=False,
+            should_fallback=True,
             cooldown_seconds=300.0,
         )
 
@@ -62,7 +62,7 @@ def classify_llm_error(exc: BaseException) -> LLMErrorInfo:
         return LLMErrorInfo(
             category="payload_too_large",
             retryable=True,
-            should_fallback=False,
+            should_fallback=True,
             cooldown_seconds=0.0,
             reduce_context=True,
         )
@@ -294,8 +294,11 @@ class LLMRouter:
         total_attempts = 0
         last_exc: BaseException | None = None
         last_error_type: str | None = None
+        auth_failed_providers: set[str] = set()
 
         for cand_idx, cand in enumerate(candidates):
+            if cand.provider_name in auth_failed_providers:
+                continue
             reduce_context = False
             for attempt in range(self._max_retries + 1):
                 if deadline is not None and self._now() >= deadline:
@@ -333,7 +336,7 @@ class LLMRouter:
                     if err_info.reduce_context:
                         reduce_context = True
 
-                    # Non-retryable errors that also cannot be fixed by switching provider (400, 401/403, tool_use_failed)
+                    # Non-retryable errors that cannot be fixed by switching provider (e.g. 400 bad_request)
                     if not err_info.retryable and not err_info.should_fallback:
                         self._record_failure(cand, err_info)
                         raise
@@ -352,10 +355,16 @@ class LLMRouter:
                         continue
 
                     self._record_failure(cand, err_info)
+                    if err_info.category == "auth_error":
+                        auth_failed_providers.add(cand.provider_name)
+                    has_remaining_candidate = any(
+                        c.provider_name not in auth_failed_providers
+                        for c in candidates[cand_idx + 1 :]
+                    )
                     if (
                         err_info.should_fallback
                         and self._fallback_enabled
-                        and cand_idx + 1 < len(candidates)
+                        and has_remaining_candidate
                         and (deadline is None or self._now() < deadline)
                     ):
                         logger.warning(

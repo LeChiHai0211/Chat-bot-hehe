@@ -70,13 +70,24 @@ class ToolRegistry:
             fn = getattr(tool_obj, "func", None)
             if callable(fn):
                 sig = inspect.signature(fn)
-                missing = [
-                    p.name
-                    for p in sig.parameters.values()
-                    if p.default is inspect.Parameter.empty and p.name not in args
-                ]
-                if missing:
-                    return False, f"Thiếu tham số bắt buộc cho tool '{cleaned_name}': {missing}"
+                try:
+                    bound = sig.bind(**args)
+                except TypeError as exc:
+                    return False, f"Tham số cho tool '{cleaned_name}' không hợp lệ: {exc}"
+                for p_name, p_val in bound.arguments.items():
+                    param = sig.parameters.get(p_name)
+                    if param is None or param.annotation is inspect.Parameter.empty or p_val is None:
+                        continue
+                    ann = param.annotation
+                    ann_name = ann.__name__ if isinstance(ann, type) else str(ann).strip()
+                    if ann_name == "int" and (isinstance(p_val, bool) or not isinstance(p_val, int)):
+                        return False, f"Tham số '{p_name}' của tool '{cleaned_name}' phải là số nguyên."
+                    if ann_name == "float" and (isinstance(p_val, bool) or not isinstance(p_val, (int, float))):
+                        return False, f"Tham số '{p_name}' của tool '{cleaned_name}' phải là số."
+                    if ann_name == "bool" and not isinstance(p_val, bool):
+                        return False, f"Tham số '{p_name}' của tool '{cleaned_name}' phải là boolean."
+                    if ann_name == "str" and not isinstance(p_val, str):
+                        return False, f"Tham số '{p_name}' của tool '{cleaned_name}' phải là chuỗi."
         return True, ""
 
     def execute(self, tool_name: str, args: dict[str, Any] | None) -> ToolDispatchResult:
@@ -99,7 +110,7 @@ class ToolRegistry:
                 output=f"LỖI HỆ THỐNG: {exc}",
                 error_code="tool_execution_error",
             )
-        if out.strip().startswith("LỖI"):
+        if out.strip().casefold().startswith("lỗi"):
             return ToolDispatchResult(
                 ok=False,
                 tool_name=tool_obj.name,

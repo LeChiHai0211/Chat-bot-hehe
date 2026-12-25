@@ -25,8 +25,19 @@ class PolicyRules:
     warranty: dict[str, int] = field(default_factory=dict)
     promotion_window: dict[str, Any] = field(default_factory=dict)
     sku_aliases: dict[str, str] = field(default_factory=dict)
+    known_sku_prefixes: tuple[str, ...] = ("DT-", "KN-")
+    standalone_skus: tuple[str, ...] = ("TM4V", "HCYTT", "CYH4", "CYH2", "CYRN", "CYNV")
+    recovery_audience: dict[str, tuple[str, ...]] = field(default_factory=dict)
     teencode_map: dict[str, str] = field(default_factory=dict)
     guardrail: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def brand_name(self) -> str:
+        return self.brand_display_name
+
+    @property
+    def freeship_threshold_vnd(self) -> int:
+        return self.retail_freeship_min_vnd
 
     @property
     def sales_hotline(self) -> str:
@@ -35,6 +46,79 @@ class PolicyRules:
     @property
     def inspection_privacy_hotline(self) -> str:
         return str(self.hotlines.get("inspection_privacy", "0258.222.6999"))
+
+    @property
+    def cskh_order_hotlines(self) -> tuple[str, ...]:
+        raw = self.hotlines.get("cskh_order") or ()
+        if isinstance(raw, (list, tuple)):
+            return tuple(str(x) for x in raw if str(x).strip())
+        return (str(raw),) if str(raw).strip() else ()
+
+    @property
+    def all_hotline_digits(self) -> set[str]:
+        digits: set[str] = set()
+        for val in (self.sales_hotline, self.inspection_privacy_hotline, *self.cskh_order_hotlines):
+            d = re.sub(r"\D", "", str(val))
+            if d:
+                digits.add(d)
+        return digits
+
+    @property
+    def conflicting_barcodes(self) -> tuple[str, ...]:
+        return self.guardrail.get("conflicting_barcodes") or (
+            "8936150492261",
+            "8938548844386",
+            "8938548844690",
+        )
+
+    @property
+    def conflicting_legal_entities(self) -> tuple[str, ...]:
+        return self.guardrail.get("conflicting_legal_entities") or (
+            "cong ty co phan dt food",
+            "cong ty tnhh dt food",
+        )
+
+    @property
+    def recovery_keywords(self) -> tuple[str, ...]:
+        return self.recovery_audience.get("keywords") or ()
+
+    @property
+    def recovery_recommended_skus(self) -> tuple[str, ...]:
+        return self.recovery_audience.get("recommended_skus") or ()
+
+    @property
+    def all_known_skus(self) -> tuple[str, ...]:
+        ordered: list[str] = []
+        for s in (
+            *(self.guardrail.get("known_skus") or ()),
+            *self.standalone_skus,
+            *self.recovery_recommended_skus,
+            *(self.sku_aliases.values()),
+        ):
+            su = str(s).strip().upper()
+            if su and su not in ordered:
+                ordered.append(su)
+        return tuple(ordered)
+
+    def build_known_sku_regex(self) -> re.Pattern[str]:
+        prefixes = [
+            f"{re.escape(p.strip().upper())}[A-Z0-9]+"
+            for p in self.known_sku_prefixes
+            if p and p.strip()
+        ]
+        if not prefixes:
+            prefixes = [r"DT-[A-Z0-9]+", r"KN-[A-Z0-9]+"]
+        standalone_set = sorted(
+            {
+                re.escape(s.strip().upper())
+                for s in (*self.standalone_skus, *self.all_known_skus)
+                if s and s.strip() and "-" not in s
+            },
+            key=len,
+            reverse=True,
+        )
+        parts = prefixes + standalone_set
+        return re.compile(rf"\b(?:{'|'.join(parts)})\b", flags=re.IGNORECASE)
 
     @property
     def support_email(self) -> str:
@@ -94,6 +178,25 @@ def load_policy_rules(path: str | Path | None = None) -> PolicyRules:
         if isinstance(v, list)
     }
     banks = tuple(dict(b) for b in (raw.get("bank_accounts") or []) if isinstance(b, dict))
+    recovery_raw = raw.get("recovery_audience") or {}
+    recovery_audience = {
+        "keywords": tuple(str(x) for x in (recovery_raw.get("keywords") or []) if str(x).strip()),
+        "recommended_skus": tuple(
+            str(x).strip().upper() for x in (recovery_raw.get("recommended_skus") or []) if str(x).strip()
+        ),
+    }
+    raw_prefixes = raw.get("known_sku_prefixes")
+    known_sku_prefixes = (
+        tuple(str(x).strip().upper() for x in raw_prefixes if str(x).strip())
+        if isinstance(raw_prefixes, list) and raw_prefixes
+        else ("DT-", "KN-")
+    )
+    raw_standalone = raw.get("standalone_skus")
+    standalone_skus = (
+        tuple(str(x).strip().upper() for x in raw_standalone if str(x).strip())
+        if isinstance(raw_standalone, list) and raw_standalone
+        else ("TM4V", "HCYTT", "CYH4", "CYH2", "CYRN", "CYNV")
+    )
     return PolicyRules(
         brand_display_name=str(raw.get("brand_display_name", "DT Food")),
         hotlines=dict(raw.get("hotlines") or {}),
@@ -104,9 +207,16 @@ def load_policy_rules(path: str | Path | None = None) -> PolicyRules:
         warranty={str(k): int(v) for k, v in (raw.get("warranty") or {}).items()},
         promotion_window=dict(raw.get("promotion_window") or {}),
         sku_aliases={str(k).lower(): str(v) for k, v in (raw.get("sku_aliases") or {}).items()},
+        known_sku_prefixes=known_sku_prefixes,
+        standalone_skus=standalone_skus,
+        recovery_audience=recovery_audience,
         teencode_map={str(k).lower(): str(v) for k, v in (raw.get("teencode_map") or {}).items()},
         guardrail=guardrail,
     )
+
+
+# Alias for callers expecting PolicyConfig naming
+PolicyConfig = PolicyRules
 
 
 def clear_policy_rules_cache() -> None:
@@ -211,13 +321,22 @@ def normalize_query_abbreviations(text: str, rules: PolicyRules | None = None) -
     for short in sorted(pol.teencode_map, key=len, reverse=True):
         if short in _SAFE_ABBREV_SKIP_KEYS:
             continue
-        # Only rewrite single-letter "k" when clearly standalone Vietnamese negation (not inside accented words like "Kết" or SKUs)
+        full = pol.teencode_map[short]
+        # Only rewrite single-letter "k" when clearly standalone Vietnamese negation:
+        # NEVER rewrite currency suffixes ("500 k", "1.5k"), vitamin names ("Vitamin K"),
+        # or letters inside SKUs/hyphenated codes.
         if short == "k":
+            def _replace_standalone_k(m: re.Match[str]) -> str:
+                before = out[max(0, m.start() - 16) : m.start()]
+                if re.search(r"(?:\d\s*$|vitamin\s+$|loai\s+$|nhom\s+$|hang\s+$|size\s+$)", before, flags=re.IGNORECASE):
+                    return m.group(0)
+                return full
+
             pattern = re.compile(r"(?<![\w\-])k(?![\w\-])", flags=re.IGNORECASE)
+            new_out, n = pattern.subn(_replace_standalone_k, out)
         else:
             pattern = re.compile(rf"(?<!\w){re.escape(short)}(?!\w)", flags=re.IGNORECASE)
-        full = pol.teencode_map[short]
-        new_out, n = pattern.subn(full, out)
+            new_out, n = pattern.subn(full, out)
         if n and new_out != out:
             out = new_out
             changed = True

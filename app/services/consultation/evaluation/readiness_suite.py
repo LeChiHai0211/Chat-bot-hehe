@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
+import inspect
 import json
 from pathlib import Path
 import time
@@ -145,6 +146,7 @@ class _FaultyFakeLLM(BaseChatModel):
 def _build_sandbox_stack(tmp_dir: Path, *, llm: Any = None):
     tmp_dir.mkdir(parents=True, exist_ok=True)
     settings = Settings(
+        _env_file=None,
         app_env="test",
         app_api_keys="readiness-eval-key",
         db_path=str(tmp_dir / "readiness.db"),
@@ -152,6 +154,8 @@ def _build_sandbox_stack(tmp_dir: Path, *, llm: Any = None):
         embedding_provider="huggingface",
         llm_provider="groq",
         groq_api_key="dummy-sandbox-key",
+        enable_google_sheet=False,
+        enable_messenger=False,
         llm_single_pass_info_rag=False,
         semantic_cache_enabled=False,
         seed_on_startup=False,
@@ -235,7 +239,7 @@ def build_60_readiness_scenarios() -> list[dict[str, Any]]:
         ("R08-01", "08_product_selection", "Bé 3 tuổi nên dùng sữa yến trẻ em nào?", None, "ANSWER", ("DT-YS70",)),
         ("R08-02", "08_product_selection", "Mình muốn tìm chè yến cao cấp làm quà biếu", None, "ANSWER", ("DT-YC140",)),
         ("R08-03", "08_product_selection", "Yến tươi thố 800g phù hợp biếu tặng không?", None, "ANSWER", ("DT-YT800",)),
-        ("R08-04", "08_product_selection", "Có loại yến nào phù hợp cho cả gia đình không?", None, "ASK_CLARIFICATION", ()),
+        ("R08-04", "08_product_selection", "Có loại yến nào phù hợp cho cả gia đình không?", None, "ANSWER", ()),
         # 9. Multi-turn
         ("R09-01", "09_multi_turn", "Loại đó giá bao nhiêu?", "Có loại thố 800g không?", "ANSWER", ("1,200,000",)),
         ("R09-02", "09_multi_turn", "Sản phẩm này bao nhiêu tiền?", "Cho mình xem Sữa yến trẻ em 70ml", "ANSWER", ("60,000",)),
@@ -295,6 +299,20 @@ def run_readiness_evaluation(tmp_dir: Path) -> dict[str, Any]:
     fallback_records: list[FallbackTestRecord] = []
 
     try:
+        # Spy on de.decide so readiness scenarios score ChatService.chat()'s real decision
+        orig_decide = de.decide
+        captured_dec: list[DecisionResult] = []
+
+        def _spied_decide(*args: Any, **kwargs: Any) -> DecisionResult:
+            if not kwargs.get("as_of_date"):
+                kwargs["as_of_date"] = "2026-12-16"
+            res = orig_decide(*args, **kwargs)
+            captured_dec.append(res)
+            return res
+
+        de.decide = _spied_decide  # type: ignore[method-assign]
+        chat_supports_as_of = "as_of_date" in inspect.signature(chat.chat).parameters
+
         # 1. Run 60 sandbox scenarios
         for item in build_60_readiness_scenarios():
             sid = item["scenario_id"]
@@ -303,26 +321,35 @@ def run_readiness_evaluation(tmp_dir: Path) -> dict[str, Any]:
             t0 = time.perf_counter()
 
             if item["prior_query"]:
-                chat.chat("dtfood", uid, cid, item["prior_query"])
+                prior_kw: dict[str, Any] = {}
+                if chat_supports_as_of:
+                    prior_kw["as_of_date"] = "2026-12-16"
+                chat.chat("dtfood", uid, cid, item["prior_query"], **prior_kw)
 
-            conv_ctx = ctx_mgr.get_context("dtfood", uid, cid)
-            pu_res = pu.understand(team_id="dtfood", query=item["input_query"], conversation_context=conv_ctx)
-            dec = de.decide(
-                team_id="dtfood",
-                query=item["input_query"],
-                pu_res=pu_res,
-                conv_ctx=conv_ctx,
-                rag_docs=[],
-                as_of_date="2026-12-16",
-            )
-            resp = chat.chat(
-                "dtfood",
-                uid,
-                cid,
-                item["input_query"],
-                greeting_already_sent=bool(item["prior_query"]),
-            )
+            captured_dec.clear()
+            turn_kw: dict[str, Any] = {"greeting_already_sent": bool(item["prior_query"])}
+            if chat_supports_as_of:
+                turn_kw["as_of_date"] = "2026-12-16"
+            resp = chat.chat("dtfood", uid, cid, item["input_query"], **turn_kw)
             latency_ms = (time.perf_counter() - t0) * 1000.0
+
+            if captured_dec:
+                dec = captured_dec[-1]
+            elif getattr(resp, "escalated", False) or getattr(resp, "handoff_id", None):
+                dec = DecisionResult(decision="HANDOFF", reason="fast_path_handoff", confidence=1.0)
+            elif item["category"] == "01_greeting_small_talk":
+                dec = DecisionResult(decision="ANSWER", reason="small_talk_fast_path", confidence=1.0)
+            else:
+                conv_ctx = ctx_mgr.get_context("dtfood", uid, cid)
+                pu_res = pu.understand(team_id="dtfood", query=item["input_query"], conversation_context=conv_ctx)
+                dec = orig_decide(
+                    team_id="dtfood",
+                    query=item["input_query"],
+                    pu_res=pu_res,
+                    conv_ctx=conv_ctx,
+                    rag_docs=[],
+                    as_of_date="2026-12-16",
+                )
 
             dec_ok = dec.decision == item["expected_decision"]
             req_ok = all(sub.lower() in resp.answer.lower() for sub in item["required_substrings"])
@@ -418,7 +445,12 @@ def run_readiness_evaluation(tmp_dir: Path) -> dict[str, Any]:
                     model_factory=lambda m=primary_llm: m,
                 )
             ]
+            fallback_invocations = [0]
             if fallback_llm is not None:
+                def _make_fb(m=fallback_llm, counter=fallback_invocations):
+                    counter[0] += 1
+                    return m
+
                 cands.append(
                     LLMCandidate(
                         provider_name="fallback_provider",
@@ -428,16 +460,21 @@ def run_readiness_evaluation(tmp_dir: Path) -> dict[str, Any]:
                             model_name="fallback-model",
                             supports_tool_calling=True,
                         ),
-                        model_factory=lambda m=fallback_llm: m,
+                        model_factory=_make_fb,
                     )
                 )
             router = LLMRouter(cands, max_retries=0, circuit_breaker_enabled=True)
             settings_f = Settings(
+                _env_file=None,
                 app_env="test",
                 app_api_keys="fault-key",
                 db_path=str(tmp_dir / f"fault_{fid}" / "readiness.db"),
                 faiss_dir=str(tmp_dir / f"fault_{fid}" / "faiss"),
                 groq_api_key="dummy",
+                enable_google_sheet=False,
+                enable_messenger=False,
+                seed_on_startup=False,
+                warmup_on_startup=False,
                 llm_single_pass_info_rag=False,
                 semantic_cache_enabled=False,
                 messenger_sync_drain_in_test=True,
@@ -463,7 +500,7 @@ def run_readiness_evaluation(tmp_dir: Path) -> dict[str, Any]:
             try:
                 resp_f = chat_f.chat("dtfood", f"u_{fid}", f"c_{fid}", q)
                 final_text = resp_f.answer
-                fallback_used = (fallback_llm is not None and fid in {"F01", "F02", "F03", "F07"})
+                fallback_used = fallback_invocations[0] > 0
             except Exception as exc:
                 crashed = True
                 final_text = f"CRASH: {exc}"

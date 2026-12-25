@@ -269,6 +269,7 @@ class RAGService:
         self._team_ascii_vocabulary: dict[str, set[str]] = {}
         self._team_chunks: dict[str, list[Document]] = {}
         self._team_bm25: dict[str, _BM25Corpus] = {}
+        self._team_bm25_version: dict[str, int] = {}
         self._rag_cache: OrderedDict[tuple[Any, ...], tuple[float, list[Document]]] = OrderedDict()
         self._rag_cache_lock = threading.Lock()
         self._splitter = RecursiveCharacterTextSplitter(
@@ -372,6 +373,7 @@ class RAGService:
             keys_to_drop = [k for k in self._rag_cache if k[0] == team_id]
             for k in keys_to_drop:
                 self._rag_cache.pop(k, None)
+        self._team_bm25_version.pop(team_id, None)
 
     def _prune_old_versions(self, team_dir: Path, keep_versions: set[int]) -> None:
         if not team_dir.exists():
@@ -666,13 +668,36 @@ class RAGService:
             return self._populate_vocabularies(team_id, items)
         return vocabulary, ascii_vocabulary
 
+    def _refresh_bm25_if_stale_unlocked(self, team_id: str, knowledge_version: int) -> None:
+        """Ensure in-memory BM25 corpus and vocabularies stay synced with SQLite knowledge_version."""
+        if (
+            self._team_bm25_version.get(team_id) == knowledge_version
+            and team_id in self._team_bm25
+            and team_id in self._team_vocabulary
+            and team_id in self._team_ascii_vocabulary
+        ):
+            return
+        items = self.db.get_active_indexable_items(team_id)
+        if not items:
+            self._team_vocabulary[team_id] = set()
+            self._team_ascii_vocabulary[team_id] = set()
+            self._team_chunks[team_id] = []
+            self._team_bm25[team_id] = self._build_bm25_corpus([])
+            self._team_bm25_version[team_id] = knowledge_version
+            return
+        self._populate_vocabularies(team_id, items)
+        chunks = self._build_chunks_for_items(items, team_id)
+        self._team_chunks[team_id] = chunks
+        self._team_bm25[team_id] = self._build_bm25_corpus(chunks)
+        self._team_bm25_version[team_id] = knowledge_version
+
     def _get_team_chunks(self, team_id: str) -> list[Document]:
         chunks = self._team_chunks.get(team_id)
         if chunks is None:
-            items = self.db.get_active_indexable_items(team_id)
-            chunks = self._build_chunks_for_items(items, team_id)
-            self._team_chunks[team_id] = chunks
-            self._team_bm25[team_id] = self._build_bm25_corpus(chunks)
+            team_state = self.db.get_team_state(team_id)
+            kv = int(team_state["knowledge_version"])
+            self._refresh_bm25_if_stale_unlocked(team_id, kv)
+            chunks = self._team_chunks.get(team_id, [])
         return chunks
 
     def _get_bm25_corpus(self, team_id: str) -> _BM25Corpus:
@@ -855,6 +880,7 @@ class RAGService:
             self._team_ascii_vocabulary.pop(team_id, None)
             self._team_chunks.pop(team_id, None)
             self._team_bm25.pop(team_id, None)
+            self._team_bm25_version.pop(team_id, None)
             self._mark_index_empty(team_id, team_dir, knowledge_version)
             return 0
 
@@ -862,6 +888,7 @@ class RAGService:
         chunks = self._build_chunks_for_items(items, team_id)
         self._team_chunks[team_id] = chunks
         self._team_bm25[team_id] = self._build_bm25_corpus(chunks)
+        self._team_bm25_version[team_id] = knowledge_version
 
         if not chunks:
             self._mark_index_empty(team_id, team_dir, knowledge_version)
@@ -1023,6 +1050,9 @@ class RAGService:
         with lock:
             team_state = self.db.get_team_state(team_id)
             knowledge_version = int(team_state["knowledge_version"])
+            # Always keep BM25 + vocabularies fresh even in BM25-only mode (embedding_provider="none").
+            self._refresh_bm25_if_stale_unlocked(team_id, knowledge_version)
+
             vectorstore = self._indexes.get(team_id)
             loaded_meta = self._loaded_index_meta.get(team_id, {})
             embeddings = self._get_embeddings()
@@ -1110,125 +1140,129 @@ class RAGService:
                 corrected_query, corrections = self._correct_query(team_id, query)
 
             candidate_k = max(k * 3, 12)
-            rrf_k = 60
-            fused_scores: dict[tuple[str, str], float] = defaultdict(float)
-            fused_docs: dict[tuple[str, str], Document] = {}
-            corrected_keys: set[tuple[str, str]] = set()
-
-            def _accumulate(docs: list[Document], weight: float, from_corrected: bool) -> None:
-                for rank, doc in enumerate(docs, start=1):
-                    meta = doc.metadata or {}
-                    key = (str(meta.get("id", "")), doc.page_content)
-                    fused_scores[key] += weight / (rrf_k + rank)
-                    if key not in fused_docs:
-                        fused_docs[key] = doc
-                    if from_corrected:
-                        corrected_keys.add(key)
-
-            vector_failed = False
-
-            def _vector_candidates(search_text: str) -> list[Document]:
-                nonlocal vector_failed
-                if vectorstore is None or embeddings is None or vector_failed:
-                    return []
-                try:
-                    query_vector = embeddings.embed_query(search_text)
-                    scored_docs = vectorstore.similarity_search_with_score(
-                        query_vector,
-                        k=candidate_k,
-                    )
-                except Exception as exc:
-                    vector_failed = True
-                    logger.warning(
-                        "Query embedding failed for team '%s' (%s); falling back to BM25-only.",
-                        team_id,
-                        exc,
-                    )
-                    return []
-                if not scored_docs:
-                    return []
-                max_sim = max(float(score) for _, score in scored_docs)
-                if max_sim <= 0.0:
-                    return []
-                cutoff = max(max_sim * 0.65, 0.05)
-                return [
-                    doc
-                    for doc, score in scored_docs
-                    if float(score) > 0.0 and float(score) >= cutoff
-                ]
-
             bm25_docs = self._bm25_search(
                 team_id,
                 self._expand_vi_synonyms(corrected_query),
                 candidate_k,
             )
-
             vocabulary, ascii_vocabulary = self._get_team_vocabularies(team_id)
-            q_tokens = self._ordered_tokens(corrected_query)
-            is_unaccented_vietnamese = (
-                strip_vietnamese_accents(corrected_query) == corrected_query
-                and any(
-                    tok not in vocabulary and tok in ascii_vocabulary
-                    for tok in q_tokens
+            vocab_snapshot = set(vocabulary)
+            ascii_vocab_snapshot = set(ascii_vocabulary)
+
+        # Perform remote embedding queries & RRF fusion OUTSIDE the per-team lock so concurrent
+        # requests for the same team are not serialized across network I/O.
+        rrf_k = 60
+        fused_scores: dict[tuple[str, str], float] = defaultdict(float)
+        fused_docs: dict[tuple[str, str], Document] = {}
+        corrected_keys: set[tuple[str, str]] = set()
+
+        def _accumulate(docs: list[Document], weight: float, from_corrected: bool) -> None:
+            for rank, doc in enumerate(docs, start=1):
+                meta = doc.metadata or {}
+                key = (str(meta.get("id", "")), doc.page_content)
+                fused_scores[key] += weight / (rrf_k + rank)
+                if key not in fused_docs:
+                    fused_docs[key] = doc
+                if from_corrected:
+                    corrected_keys.add(key)
+
+        vector_failed = False
+
+        def _vector_candidates(search_text: str) -> list[Document]:
+            nonlocal vector_failed
+            if vectorstore is None or embeddings is None or vector_failed:
+                return []
+            try:
+                query_vector = embeddings.embed_query(search_text)
+                scored_docs = vectorstore.similarity_search_with_score(
+                    query_vector,
+                    k=candidate_k,
                 )
+            except Exception as exc:
+                vector_failed = True
+                logger.warning(
+                    "Query embedding failed for team '%s' (%s); falling back to BM25-only.",
+                    team_id,
+                    exc,
+                )
+                return []
+            if not scored_docs:
+                return []
+            max_sim = max(float(score) for _, score in scored_docs)
+            if max_sim <= 0.0:
+                return []
+            cutoff = max(max_sim * 0.65, 0.05)
+            return [
+                doc
+                for doc, score in scored_docs
+                if float(score) > 0.0 and float(score) >= cutoff
+            ]
+
+        q_tokens = self._ordered_tokens(corrected_query)
+        is_unaccented_vietnamese = (
+            strip_vietnamese_accents(corrected_query) == corrected_query
+            and any(
+                tok not in vocab_snapshot and tok in ascii_vocab_snapshot
+                for tok in q_tokens
             )
-            bm25_weight = 1.5 if (is_unaccented_vietnamese and bm25_docs) else 1.0
-            vector_weight = 0.4 if (is_unaccented_vietnamese and bm25_docs) else 1.0
+        )
+        bm25_weight = 1.5 if (is_unaccented_vietnamese and bm25_docs) else 1.0
+        vector_weight = 0.4 if (is_unaccented_vietnamese and bm25_docs) else 1.0
 
-            _accumulate(bm25_docs, weight=bm25_weight, from_corrected=bool(corrections))
+        _accumulate(bm25_docs, weight=bm25_weight, from_corrected=bool(corrections))
 
-            if vectorstore is not None and embeddings is not None:
-                vec_corrected_docs = _vector_candidates(corrected_query)
+        if vectorstore is not None and embeddings is not None:
+            vec_corrected_docs = _vector_candidates(corrected_query)
+            _accumulate(
+                vec_corrected_docs,
+                weight=vector_weight,
+                from_corrected=bool(corrections),
+            )
+
+            if corrected_query.strip().lower() != query.strip().lower():
+                vec_raw_docs = _vector_candidates(query)
                 _accumulate(
-                    vec_corrected_docs,
-                    weight=vector_weight,
-                    from_corrected=bool(corrections),
+                    vec_raw_docs,
+                    weight=0.5 * vector_weight,
+                    from_corrected=False,
                 )
 
-                if corrected_query.strip().lower() != query.strip().lower():
-                    vec_raw_docs = _vector_candidates(query)
-                    _accumulate(
-                        vec_raw_docs,
-                        weight=0.5 * vector_weight,
-                        from_corrected=False,
-                    )
+        sorted_keys = sorted(
+            fused_scores.keys(),
+            key=lambda key: fused_scores[key],
+            reverse=True,
+        )
+        ranked_keys: list[tuple[str, str]] = []
+        overflow_keys: list[tuple[str, str]] = []
+        doc_counts: dict[str, int] = defaultdict(int)
+        for key in sorted_keys:
+            if len(ranked_keys) >= k:
+                break
+            doc_id = key[0] or f"__chunk__:{key[1]}"
+            if doc_counts[doc_id] < effective_cap:
+                ranked_keys.append(key)
+                doc_counts[doc_id] += 1
+            else:
+                overflow_keys.append(key)
+        if len(ranked_keys) < k and overflow_keys:
+            ranked_keys.extend(overflow_keys[: k - len(ranked_keys)])
 
-            sorted_keys = sorted(
-                fused_scores.keys(),
-                key=lambda key: fused_scores[key],
-                reverse=True,
-            )
-            ranked_keys: list[tuple[str, str]] = []
-            overflow_keys: list[tuple[str, str]] = []
-            doc_counts: dict[str, int] = defaultdict(int)
-            for key in sorted_keys:
-                if len(ranked_keys) >= k:
-                    break
-                doc_id = key[0] or f"__chunk__:{key[1]}"
-                if doc_counts[doc_id] < effective_cap:
-                    ranked_keys.append(key)
-                    doc_counts[doc_id] += 1
-                else:
-                    overflow_keys.append(key)
-            if len(ranked_keys) < k and overflow_keys:
-                ranked_keys.extend(overflow_keys[: k - len(ranked_keys)])
+        results: list[Document] = []
+        for key in ranked_keys:
+            doc = fused_docs[key]
+            metadata = dict(doc.metadata or {})
+            if corrections and key in corrected_keys:
+                metadata["query_corrections"] = corrections
+            results.append(Document(page_content=doc.page_content, metadata=metadata))
 
-            results: list[Document] = []
-            for key in ranked_keys:
-                doc = fused_docs[key]
-                metadata = dict(doc.metadata or {})
-                if corrections and key in corrected_keys:
-                    metadata["query_corrections"] = corrections
-                results.append(Document(page_content=doc.page_content, metadata=metadata))
+        if self._rag_cache_enabled and self._rag_cache_ttl > 0:
+            with self._rag_cache_lock:
+                self._rag_cache[cache_key] = (
+                    time.monotonic() + self._rag_cache_ttl,
+                    [Document(page_content=d.page_content, metadata=dict(d.metadata or {})) for d in results],
+                )
+                self._rag_cache.move_to_end(cache_key)
+                while len(self._rag_cache) > self._rag_cache_maxsize:
+                    self._rag_cache.popitem(last=False)
 
-            if self._rag_cache_enabled and self._rag_cache_ttl > 0:
-                with self._rag_cache_lock:
-                    self._rag_cache[cache_key] = (
-                        time.monotonic() + self._rag_cache_ttl,
-                        [Document(page_content=d.page_content, metadata=dict(d.metadata or {})) for d in results],
-                    )
-                    self._rag_cache.move_to_end(cache_key)
-                    while len(self._rag_cache) > self._rag_cache_maxsize:
-                        self._rag_cache.popitem(last=False)
-
-            return results
+        return results

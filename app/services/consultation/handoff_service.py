@@ -14,8 +14,25 @@ from app.db import Database, utc_now_iso
 VALID_HANDOFF_STATUSES = {"pending_agent", "accepted", "closed"}
 
 
+_FORMATTED_VN_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?84|0)(?:[\s.\-]?\d){8,10}(?!\d)"
+)
+
+
 def _mask_pii(text: str) -> str:
-    return re.sub(r"(?<!\d)0\d{8,10}(?!\d)", "[SĐT]", text or "").strip()
+    def _replace_phone(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = re.sub(r"\D", "", raw)
+        # Skip dates like 01-12-2026 (8 digits) or barcodes
+        if raw.startswith("+84") or raw.startswith("84"):
+            if 10 <= len(digits) <= 12:
+                return "[SĐT]"
+            return raw
+        if digits.startswith("0") and 9 <= len(digits) <= 11:
+            return "[SĐT]"
+        return raw
+
+    return _FORMATTED_VN_PHONE_RE.sub(_replace_phone, text or "").strip()
 
 
 def _safe_json_load(raw: Any) -> list[Any]:
@@ -495,6 +512,9 @@ class HandoffService:
         handoff_id: str,
         *,
         new_status: str,
+        actor_id: str = "system",
+        actor_role: str = "staff",
+        reason: str = "",
     ) -> dict[str, Any] | None:
         if new_status not in VALID_HANDOFF_STATUSES:
             raise ValueError(f"Invalid handoff status: {new_status!r}")
@@ -502,25 +522,74 @@ class HandoffService:
         if not clean_id:
             return None
         now = utc_now_iso()
+        clean_actor = (actor_id or "").strip() or actor_role
+        clean_reason = _mask_pii(reason)
         with self.db._lock:
             conn = self.db._connect()
             try:
-                cur = conn.execute(
-                    """
-                    UPDATE handoff_requests
-                    SET status = ?, updated_at = ?
-                    WHERE team_id = ? AND id = ?
-                    """,
-                    (new_status, now, team_id, clean_id),
-                )
-                conn.commit()
-                if cur.rowcount != 1:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
+                    (team_id, clean_id),
+                ).fetchone()
+                if existing is None:
+                    conn.commit()
                     return None
+                prev_status = str(existing["status"])
+                if new_status == "accepted":
+                    conn.execute(
+                        """
+                        UPDATE handoff_requests
+                        SET status = 'accepted',
+                            accepted_by = COALESCE(accepted_by, ?),
+                            accepted_at = COALESCE(accepted_at, ?),
+                            updated_at = ?
+                        WHERE team_id = ? AND id = ?
+                        """,
+                        (clean_actor, now, now, team_id, clean_id),
+                    )
+                elif new_status == "closed":
+                    conn.execute(
+                        """
+                        UPDATE handoff_requests
+                        SET status = 'closed',
+                            closed_by = COALESCE(closed_by, ?),
+                            closed_at = COALESCE(closed_at, ?),
+                            close_reason = COALESCE(close_reason, ?),
+                            updated_at = ?
+                        WHERE team_id = ? AND id = ?
+                        """,
+                        (clean_actor, now, clean_reason or "Đã đóng yêu cầu hỗ trợ", now, team_id, clean_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE handoff_requests
+                        SET status = ?, updated_at = ?
+                        WHERE team_id = ? AND id = ?
+                        """,
+                        (new_status, now, team_id, clean_id),
+                    )
+                if prev_status != new_status:
+                    self._insert_event(
+                        conn,
+                        team_id=team_id,
+                        handoff_id=clean_id,
+                        event_type=new_status if new_status in {"accepted", "closed"} else "status_updated",
+                        actor_role=actor_role,
+                        actor_id=clean_actor,
+                        detail=clean_reason or f"Chuyển trạng thái {prev_status} -> {new_status}",
+                        now=now,
+                    )
                 row = conn.execute(
                     "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
                     (team_id, clean_id),
                 ).fetchone()
+                conn.commit()
                 return self._row_to_dict(row) if row is not None else None
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 self.db._close_conn(conn)
 

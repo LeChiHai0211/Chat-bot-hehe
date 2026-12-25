@@ -162,10 +162,17 @@ def test_team_isolation_and_cache_invalidation_on_catalog_change(tmp_path: Path)
 def test_import_idempotency_conflict_detection_and_legacy_preservation(tmp_path: Path) -> None:
     copy_db = tmp_path / "chatbot_copy.db"
     real_db = Path("storage/chatbot.db")
+    use_real_db = False
+    orig_items = 0
     if real_db.exists():
+        with sqlite3.connect(real_db) as rc:
+            try:
+                orig_items = int(rc.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0])
+                use_real_db = orig_items > 0
+            except sqlite3.Error:
+                use_real_db = False
+    if use_real_db:
         shutil.copy2(real_db, copy_db)
-        with sqlite3.connect(copy_db) as rc:
-            orig_items = rc.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]
     else:
         db_seed = Database(str(copy_db))
         db_seed.create_knowledge_item(
