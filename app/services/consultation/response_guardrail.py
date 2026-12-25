@@ -859,8 +859,56 @@ class ResponseGuardrail:
         )
 
     @classmethod
-    def _build_safe_fallback(cls, decision: "DecisionResult") -> str:
+    def _sanitize_fallback_facts(cls, verified_facts: list[str]) -> list[str]:
+        """Strip internal spreadsheet headers and sensitive bank account lines before surfacing facts."""
+        internal_prefixes = (
+            "sheet:", "stt:", "cau hoi khach hang:", "chu de:",
+            "danh dau cau bay:", "loai cau bay:", "ghi chu xu ly:",
+            "ma noi bo",
+        )
+        internal_id_re = re.compile(r"\b(?:HO-\d{8}-[A-Z0-9]+|DRF-[A-Z0-9]+)\b", flags=re.IGNORECASE)
+        sanitized: list[str] = []
+        for raw_fact in verified_facts or []:
+            fact = str(raw_fact or "").strip()
+            if not fact:
+                continue
+            # Extract clean answer body from raw FAQ sheet rows when present
+            if "Câu trả lời:" in fact and ("Sheet:" in fact or "Đánh dấu câu bẫy:" in fact):
+                fact = fact.split("Câu trả lời:", 1)[1].strip()
+            clean_lines: list[str] = []
+            for line in fact.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                low_ascii = strip_vietnamese_accents(stripped).lower()
+                if any(low_ascii.startswith(p) for p in internal_prefixes):
+                    continue
+                if (
+                    cls._check_sensitive_bank_info(stripped) is not None
+                    or "tai khoan ngan hang" in low_ascii
+                    or bool(re.search(r"\bstk\b", low_ascii))
+                    or "56766666678" in stripped
+                    or "114808088888" in stripped
+                ):
+                    continue
+                stripped = internal_id_re.sub("", stripped).strip(" :-;,.")
+                if not stripped:
+                    continue
+                clean_lines.append(stripped)
+            if clean_lines:
+                sanitized.append(" ".join(clean_lines))
+        return sanitized
+
+    @classmethod
+    def _build_safe_fallback(cls, decision: "DecisionResult", *, query: str = "") -> str:
         pol = load_policy_rules()
+        bank_guard_msg = (
+            f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
+            f"trợ lý AI của {pol.brand_display_name} không tự động gửi số tài khoản ngân hàng ạ. "
+            f"Em đã chuyển cho nhân viên {pol.brand_display_name} trực tiếp cung cấp thông tin "
+            f"chuyển khoản cho anh/chị; anh/chị cũng có thể liên hệ nhanh PKD {pol.sales_hotline} nhé ạ!"
+        )
+        internal_id_re = re.compile(r"\b(?:HO-\d{8}-[A-Z0-9]+|DRF-[A-Z0-9]+)\b", flags=re.IGNORECASE)
         if decision.controlled_fallback_reply and decision.controlled_fallback_reply.strip():
             ctrl = decision.controlled_fallback_reply.strip()
             if cls._check_sensitive_bank_info(ctrl) is not None:
@@ -879,18 +927,21 @@ class ResponseGuardrail:
                 return cls.build_intent_aware_fallback(intents=("payment_legal_b2b",), decision=None, query=query, policy_rules=pol)
 
         if decision.verified_facts:
-            prod_fact_count = sum(
-                1 for f in decision.verified_facts if f.strip().startswith("Sản phẩm:")
-            )
-            if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
-                selected = list(decision.verified_facts[:12])
-            else:
-                selected = list(decision.verified_facts[:3])
-                for f in decision.verified_facts[3:]:
-                    if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
-                        selected.append(f)
-            safe_facts = "; ".join(selected)
-            return f"Dạ {pol.brand_display_name} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
+            safe_list = cls._sanitize_fallback_facts(list(decision.verified_facts))
+            if safe_list:
+                # Summarize strictly verified facts without fabricated additions or sensitive leaks.
+                prod_fact_count = sum(1 for f in safe_list if f.strip().startswith("Sản phẩm:"))
+                if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
+                    selected = list(safe_list[:12])
+                else:
+                    selected = list(safe_list[:3])
+                    for f in safe_list[3:]:
+                        if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
+                            selected.append(f)
+                safe_facts = "; ".join(selected)
+                out = f"Dạ {pol.brand_display_name} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
+                out = internal_id_re.sub("", out).strip()
+                return bank_guard_msg if cls._check_sensitive_bank_info(out) is not None else out
         return (
             f"Dạ hiện {pol.brand_display_name} chưa đủ dữ liệu xác minh chính xác cho nội dung này. "
             f"Anh/chị vui lòng chờ nhân viên {pol.brand_display_name} kiểm tra và phản hồi giúp anh/chị nhé ạ."

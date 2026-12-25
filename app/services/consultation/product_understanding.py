@@ -308,20 +308,36 @@ class ProductEntityExtractor:
         # Prioritize outer pack forms (lốc/hộp/khay) BEFORE inner units (hũ/chén/gói)
         # and NEVER assign package_form="thố" when raw_material ("yến thô") is detected.
         package_form: str | None = None
-        if re.search(r"\b(loc|log)\b", ascii_lower):
-            package_form = "lốc"
-        elif "hop qua" in ascii_lower or re.search(r"\bhop\b", ascii_lower):
-            package_form = "hộp"
-        elif re.search(r"\bkhay\b", ascii_lower):
-            package_form = "khay"
-        elif kind_hint != "raw_material" and not has_accented_tho_raw and re.search(r"\btho\b", ascii_lower):
-            package_form = "thố"
-        elif re.search(r"\bchen\b", ascii_lower):
-            package_form = "chén"
-        elif re.search(r"\bhu\b", ascii_lower):
-            package_form = "hũ"
-        elif re.search(r"\b(tui|goi)\b", ascii_lower):
-            package_form = "túi/gói"
+        if has_vi_accents:
+            if re.search(r"\b(?:lốc|log)\b", cleaned_raw_for_pkg):
+                package_form = "lốc"
+            elif "hộp quà" in cleaned_raw_for_pkg or re.search(r"\bhộp\b", cleaned_raw_for_pkg):
+                package_form = "hộp"
+            elif re.search(r"\bkhay\b", cleaned_raw_for_pkg):
+                package_form = "khay"
+            elif kind_hint != "raw_material" and not has_accented_tho_raw and re.search(r"\bthố\b", cleaned_raw_for_pkg):
+                package_form = "thố"
+            elif re.search(r"\bchén\b", cleaned_raw_for_pkg):
+                package_form = "chén"
+            elif re.search(r"\bhũ\b", cleaned_raw_for_pkg):
+                package_form = "hũ"
+            elif re.search(r"\b(?:túi|gói)\b", cleaned_raw_for_pkg):
+                package_form = "túi/gói"
+        else:
+            if re.search(r"\b(loc|log)\b", cleaned_ascii_for_pkg):
+                package_form = "lốc"
+            elif "hop qua" in cleaned_ascii_for_pkg or re.search(r"\bhop\b", cleaned_ascii_for_pkg):
+                package_form = "hộp"
+            elif re.search(r"\bkhay\b", cleaned_ascii_for_pkg):
+                package_form = "khay"
+            elif kind_hint != "raw_material" and not has_accented_tho_raw and re.search(r"\btho\b", cleaned_ascii_for_pkg):
+                package_form = "thố"
+            elif re.search(r"\bchen\b", cleaned_ascii_for_pkg):
+                package_form = "chén"
+            elif re.search(r"\bhu\b", cleaned_ascii_for_pkg):
+                package_form = "hũ"
+            elif re.search(r"\b(tui|goi)\b", cleaned_ascii_for_pkg):
+                package_form = "túi/gói"
 
         # Strict separation of volume (ml) and weight (g/gr/kg)
         vol_m = re.search(r"\b(\d+)\s*ml\b", ascii_lower)
@@ -360,8 +376,21 @@ class ProductEntityExtractor:
             recipient = "trẻ dưới 12 tháng"
 
         # Diabetes / sugar-free / low-sugar dietary constraints
-        has_diabetes = any(k in ascii_lower for k in ("tieu duong", "duong huyet", "dai thao duong"))
-        has_no_sugar = any(k in ascii_lower for k in ("khong duong", "an kieng", "giam can", "giu dang"))
+        has_diabetes = any(
+            k in ascii_lower
+            for k in ("tieu duong", "tieu dg", "duong huyet", "dai thao duong", "diabetic", "diabetes")
+        )
+        has_no_sugar = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "khong duong", "k dug", "an kieng", "giam can", "giu dang",
+                    "tap gym", "giam mo", "eat clean", "keto", "low carb",
+                    "sugar free", "sugar-free", "no sugar", "weight loss", "diet",
+                )
+            )
+            or bool(re.search(r"\bgym\b", ascii_lower))
+        )
         has_low_sugar = "it duong" in ascii_lower
         if has_diabetes or has_no_sugar or has_low_sugar:
             audience_tags_list.append("không đường / ăn kiêng")
@@ -402,6 +431,9 @@ class ProductEntityExtractor:
             ):
                 health_constraints_list.append("recovery")
                 recipient = recipient or "người mới ốm dậy"
+
+        if not audience_tags_list and re.search(r"\b(?:ca gia dinh|gia dinh|ca nha|moi lua tuoi)\b", ascii_lower):
+            audience_tags_list.append("cả gia đình")
 
         if occasion is None and any(k in ascii_lower for k in ("uong hang ngay", "dung hang ngay", "gia dinh", "boi bo")):
             occasion = "daily"
@@ -894,6 +926,19 @@ class AttributeMatcher:
                     filtered = kids_matches
                 elif hard_safety_applied:
                     unmatched_attrs.append("soft_relaxed:trẻ em")
+            elif tag == "cả gia đình":
+                family_matches = [
+                    c for c in filtered
+                    if "yen" in strip_vietnamese_accents(f"{c.name} {c.category}").lower()
+                    and c.product_kind == "finished_product"
+                ]
+                if family_matches:
+                    for c in family_matches:
+                        c.score += 0.20
+                        c.matched_reasons.append(f"audience:{tag}")
+                    filtered = family_matches
+                elif hard_safety_applied:
+                    unmatched_attrs.append("soft_relaxed:cả gia đình")
 
         # Upgrade hint ("cao cấp hơn")
         if entities.upgrade_hint == "cao_cap" and filtered:
