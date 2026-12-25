@@ -247,8 +247,12 @@ class OrderDraftService:
                 prev_addr = str(prev_payload.get("address", "") or "").strip()
                 road_hint = str(patch["address_components"].get("road_hint", "") or "").strip()
                 if prev_addr and road_hint:
-                    road_label = f"Đường {road_hint}" if not road_hint.lower().startswith(("đường", "duong")) else road_hint
-                    if road_hint.lower() not in prev_addr.lower():
+                    road_low = road_hint.lower()
+                    has_addr_prefix = road_low.startswith(
+                        ("đường", "duong", "hẻm", "hem", "ngõ", "ngo", "ngách", "ngach", "số ", "so ", "thôn ", "thon ", "ấp ", "ap ", "khu ")
+                    )
+                    road_label = road_hint if has_addr_prefix else f"Đường {road_hint}"
+                    if road_low not in prev_addr.lower():
                         safe_patch["address"] = f"{road_label}, {prev_addr}"
                 else:
                     built = self.format_address_from_components(merged_comp)
@@ -412,6 +416,40 @@ class OrderDraftService:
         if ascii_lower in {"cai do", "nhu tren", "dung thong tin vua roi", "thoi lay nhu cu", "nhu cu"}:
             resolved["matched"] = True
             resolved["action"] = "reuse_previous_info"
+            return resolved
+
+        # Short payment-method replies when awaiting payment or open draft
+        if pending_field in {"payment_method", ""}:
+            if ascii_lower in {"cod", "ship cod", "thanh toan khi nhan hang"}:
+                resolved["matched"] = True
+                resolved["action"] = "update_payment_method"
+                resolved["patch"] = {"payment_method": "COD", "pending_field": ""}
+                return resolved
+            if ascii_lower in {"ck", "chuyen khoan"}:
+                resolved["matched"] = True
+                resolved["action"] = "update_payment_method"
+                resolved["patch"] = {"payment_method": "Chuyển khoản", "pending_field": ""}
+                return resolved
+            if ascii_lower == "tien mat":
+                resolved["matched"] = True
+                resolved["action"] = "update_payment_method"
+                resolved["patch"] = {"payment_method": "Tiền mặt trực tiếp", "pending_field": ""}
+                return resolved
+
+        # Short Vietnamese street-name reply (e.g. "đường Lê Lợi", "hẻm 15 đường Lê Lợi")
+        if (
+            len(ascii_lower) <= 50
+            and not any(k in ascii_lower for k in ("phuong ", "quan ", "huyen ", "tinh ", "tp ", "thanh pho"))
+            and re.match(r"^(?:hem\s+\S+\s+)?duong\s+[a-z0-9\s]{2,35}$", ascii_lower)
+        ):
+            clean_street = re.sub(r"^(?:đường|duong)\s+", "", raw.strip(" .,!?"), flags=re.IGNORECASE).strip()
+            comp = dict(payload.get("address_components") or {})
+            comp["road_hint"] = clean_street
+            if "khong co so nha" in ascii_lower or "ko co so nha" in ascii_lower:
+                comp["no_house_number"] = True
+            resolved["matched"] = True
+            resolved["action"] = "update_address_hint"
+            resolved["patch"] = {"address_components": comp, "pending_field": ""}
             return resolved
 
         # Road/location hint like "DT8 nha", "DT8 nha khong co so nha", "QL1A"

@@ -188,7 +188,7 @@ def _handle_staff_messenger_command(
                 "Cú pháp: /don | /duyet <MãĐơn> | /huy_don <MãĐơn> [lý do]",
             )
             return True
-        order_id = parts[1].strip()
+        order_id = parts[1].strip().upper()
         if cmd == "/duyet":
             order, err = order_service.approve_order(team_id, order_id, approved_by=staff_tag)
             if err == "not_found":
@@ -286,7 +286,7 @@ def _handle_staff_messenger_command(
         )
         return True
 
-    ho_id = parts[1].strip()
+    ho_id = parts[1].strip().upper()
 
     if cmd == "/nhan":
         ho, err = handoff_service.accept_handoff(team_id, ho_id, staff_id=staff_tag)

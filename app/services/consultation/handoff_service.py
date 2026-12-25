@@ -435,12 +435,15 @@ class HandoffService:
                 self.db._close_conn(conn)
 
     def get_handoff(self, team_id: str, handoff_id: str) -> dict[str, Any] | None:
+        clean_id = (handoff_id or "").strip().upper()
+        if not clean_id:
+            return None
         with self.db._lock:
             conn = self.db._connect()
             try:
                 row = conn.execute(
                     "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
-                    (team_id, handoff_id),
+                    (team_id, clean_id),
                 ).fetchone()
                 return self._row_to_dict(row) if row is not None else None
             finally:
@@ -495,6 +498,9 @@ class HandoffService:
     ) -> dict[str, Any] | None:
         if new_status not in VALID_HANDOFF_STATUSES:
             raise ValueError(f"Invalid handoff status: {new_status!r}")
+        clean_id = (handoff_id or "").strip().upper()
+        if not clean_id:
+            return None
         now = utc_now_iso()
         with self.db._lock:
             conn = self.db._connect()
@@ -505,14 +511,14 @@ class HandoffService:
                     SET status = ?, updated_at = ?
                     WHERE team_id = ? AND id = ?
                     """,
-                    (new_status, now, team_id, handoff_id),
+                    (new_status, now, team_id, clean_id),
                 )
                 conn.commit()
                 if cur.rowcount != 1:
                     return None
                 row = conn.execute(
                     "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
-                    (team_id, handoff_id),
+                    (team_id, clean_id),
                 ).fetchone()
                 return self._row_to_dict(row) if row is not None else None
             finally:
@@ -569,6 +575,9 @@ class HandoffService:
                 self.db._close_conn(conn)
 
     def list_events(self, team_id: str, handoff_id: str) -> list[dict[str, Any]]:
+        clean_id = (handoff_id or "").strip().upper()
+        if not clean_id:
+            return []
         with self.db._lock:
             conn = self.db._connect()
             try:
@@ -579,7 +588,7 @@ class HandoffService:
                     WHERE team_id = ? AND handoff_id = ?
                     ORDER BY id ASC
                     """,
-                    (team_id, handoff_id),
+                    (team_id, clean_id),
                 ).fetchall()
                 return [dict(r) for r in rows]
             finally:
@@ -596,6 +605,9 @@ class HandoffService:
 
         Returns ``(handoff_dict, error_code)`` where error_code is None, 'not_found', or 'conflict'.
         """
+        handoff_id = (handoff_id or "").strip().upper()
+        if not handoff_id:
+            return None, "not_found"
         clean_staff = (staff_id or "").strip() or "staff"
         now = utc_now_iso()
         with self.db._lock:
@@ -664,6 +676,9 @@ class HandoffService:
         actor_role: str = "staff",
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Atomically close a pending_agent or accepted handoff without mutating already-closed records."""
+        handoff_id = (handoff_id or "").strip().upper()
+        if not handoff_id:
+            return None, "not_found"
         clean_actor = (closed_by or "").strip() or actor_role
         clean_reason = _mask_pii(reason) or "Đã đóng yêu cầu hỗ trợ"
         now = utc_now_iso()
@@ -733,6 +748,7 @@ class HandoffService:
         content: str,
     ) -> dict[str, Any]:
         """Persist a staff reply with role='staff' in chat_messages and log handoff_events."""
+        handoff_id = (handoff_id or "").strip().upper()
         clean_staff = (staff_id or "").strip() or "staff"
         clean_content = (content or "").strip()
         if not clean_content:

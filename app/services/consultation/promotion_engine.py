@@ -598,8 +598,23 @@ def has_negative_quantity_query(query: str) -> bool:
     )
 
 
+_VN_NUMBER_WORDS: dict[str, int] = {
+    "mot": 1,
+    "hai": 2,
+    "ba": 3,
+    "bon": 4,
+    "tu": 4,
+    "nam": 5,
+    "sau": 6,
+    "bay": 7,
+    "tam": 8,
+    "chin": 9,
+    "muoi": 10,
+}
+
+
 def extract_requested_quantity(query: str) -> int | None:
-    """Extract requested item quantity (e.g. '7 thố', 'mua 7') ignoring weight/volume units."""
+    """Extract requested item quantity (e.g. '7 thố', 'mua 7', 'hai hũ') ignoring weight/volume units."""
     from app.services.rag_service import strip_vietnamese_accents
 
     ascii_lower = strip_vietnamese_accents(query or "").lower()
@@ -610,6 +625,13 @@ def extract_requested_quantity(query: str) -> int | None:
         return None
     # Reject negative quantities tied to a unit or buy verb (e.g. "mua -3 hũ").
     if has_negative_quantity_query(query):
+        return None
+    # Reject fractional slash/half quantities (e.g. "mua 1/2 hộp", "mua nửa thùng").
+    if (
+        re.search(rf"\b\d+\s*/\s*\d+\s*{unit_pat}\b", ascii_lower)
+        or re.search(r"\b(?:mua|dat|lay|order|buy)\s+\d+\s*/\s*\d+\b", ascii_lower)
+        or re.search(rf"\bnua\s+{unit_pat}\b", ascii_lower)
+    ):
         return None
     # Reject fractional/decimal quantities tied to a unit or buy verb (e.g. "mua 1.5 hộp").
     if re.search(rf"\b\d+[.,]\d+\s*{unit_pat}\b", ascii_lower) or re.search(
@@ -628,17 +650,24 @@ def extract_requested_quantity(query: str) -> int | None:
             return total_qty if total_qty > 0 else None
 
     m_unit = re.search(
-        rf"(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b",
+        rf"(?<![\d.,\-+/])(\d{{1,4}})(?![.,/]\d)\s*{unit_pat}\b",
         ascii_lower,
     )
     if m_unit:
         qty = int(m_unit.group(1))
         return qty if qty > 0 else None
     m_buy = re.search(
-        r"\b(?:mua|dat|lay|order|buy)\s+(?<![\d.,\-+])(\d{1,4})(?![.,]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd)\b)",
+        r"\b(?:mua|dat|lay|order|buy)\s+(?<![\d.,\-+/])(\d{1,4})(?![.,/]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd)\b)",
         ascii_lower,
     )
     if m_buy:
         qty = int(m_buy.group(1))
         return qty if qty > 0 else None
+    # Vietnamese word numbers strictly adjacent to a packaging unit (avoids 'tư vấn', 'tứ vị', 'năm 2026').
+    m_word = re.search(
+        rf"\b(mot|hai|ba|bon|tu|nam|sau|bay|tam|chin|muoi)\s+{unit_pat}\b",
+        ascii_lower,
+    )
+    if m_word:
+        return _VN_NUMBER_WORDS.get(m_word.group(1))
     return None
