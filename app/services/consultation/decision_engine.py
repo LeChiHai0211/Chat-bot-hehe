@@ -327,7 +327,14 @@ class ResponseDecisionEngine:
             )
         )
         wants_price = (
-            any(cls._wb(k, ascii_lower) for k in ("bao nhieu", "nhieu tien", "menu", "bao gia", "gia le", "gia thung", "don gia", "bang gia"))
+            any(
+                cls._wb(k, ascii_lower)
+                for k in (
+                    "bao nhieu", "nhieu tien", "menu", "bao gia", "gia le", "gia thung",
+                    "don gia", "bang gia", "bnhieu", "price", "how much", "cost",
+                )
+            )
+            or bool(re.search(r"\b(?:bn|bnh)\b", ascii_lower))
             or (
                 cls._wb("gia", ascii_lower)
                 and not cls._wb("nguoi gia", ascii_lower)
@@ -354,7 +361,12 @@ class ResponseDecisionEngine:
         return {
             "is_small_talk": is_small_talk,
             "wants_human": any(m in ascii_lower for m in cls._HANDOFF_HUMAN_MARKERS),
-            "is_complaint": has_complaint_marker and not is_hypothetical_policy and not is_customer_caused_damage,
+            "is_complaint": (
+                has_complaint_marker
+                and not is_hypothetical_policy
+                and not is_customer_caused_damage
+                and not is_authenticity_inquiry
+            ),
             "wants_price": wants_price,
             "wants_wholesale": wants_wholesale,
             "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
@@ -597,18 +609,16 @@ class ResponseDecisionEngine:
         if needs["is_small_talk"] and (pu_res is None or pu_res.matched_product is None):
             st_kind = self.classify_natural_small_talk(query)
             reply_txt = (
-                f"Dạ cảm ơn quý khách đã ghé {BRAND_DISPLAY_NAME} ạ! Khi nào cần tư vấn thêm sản phẩm, quý khách cứ nhắn em nhé!"
+                f"Dạ cảm ơn anh/chị đã ghé {pol.brand_display_name} ạ! Khi nào cần tư vấn thêm sản phẩm, anh/chị cứ nhắn em nhé!"
                 if st_kind == "thanks_farewell"
-                else f"{BRAND_DISPLAY_NAME} xin chào quý khách ạ! Quý khách cần {BRAND_DISPLAY_NAME} hỗ trợ gì ạ?"
+                else f"{pol.brand_display_name} xin chào anh/chị ạ! Anh/chị cần {pol.brand_display_name} hỗ trợ tư vấn gì ạ?"
             )
             return DecisionResult(
                 decision="ANSWER",
                 reason="small_talk_greeting_or_farewell",
                 confidence=0.95,
                 verified_facts=[f"Thương hiệu giao tiếp: {pol.brand_display_name}"],
-                controlled_fallback_reply=(
-                    f"{pol.brand_display_name} xin chào anh/chị ạ! Anh/chị cần {pol.brand_display_name} hỗ trợ tư vấn gì ạ?"
-                ),
+                controlled_fallback_reply=reply_txt,
             )
 
         # 1. HANDOFF: explicit human request or complaint/dispute

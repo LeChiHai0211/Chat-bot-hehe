@@ -892,7 +892,20 @@ _VI_NUMBER_WORDS: dict[str, int] = {
     "chuc": 10,
 }
 
-_UNIT_WORDS_PATTERN = r"(?:tho|hu|chen|loc|log|hop(?:\s+qua)?|khay|goi|tui|chai|thung|sp|san pham|phan|combo)"
+_QTY_UNIT_PAT = r"(?:tho|hu|chen|loc|log|hop(?:\s+qua)?|khay|goi|tui|chai|thung|sp|san pham|phan|combo|box|boxes|jar|jars|pack|packs|case|cases|bottle|bottles)"
+_UNIT_WORDS_PATTERN = _QTY_UNIT_PAT
+
+
+def has_negative_quantity_query(query: str) -> bool:
+    """Return True when the customer supplies a negative quantity tied to a unit or buy verb (e.g. 'mua -3 hũ')."""
+    from app.services.rag_service import strip_vietnamese_accents
+
+    ascii_lower = strip_vietnamese_accents(query or "").lower()
+    return bool(
+        re.search(rf"(?:^|[\s(])-\s*\d+(?:[.,]\d+)?\s*{_QTY_UNIT_PAT}\b", ascii_lower)
+        or re.search(r"\b(?:mua|dat|lay|order|buy)\s+-\s*\d+", ascii_lower)
+    )
+
 
 # Pack-size descriptors embedded inside product names/specs (e.g. "lốc 6 hũ", "hộp quà 6 hũ", "hộp 4 chén",
 # "hộp 12 gói", "khay 6 hũ", "thùng 60 hũ", "hộp 15 cây") that MUST NOT be misread as order quantity.
@@ -917,19 +930,38 @@ def extract_requested_quantity(query: str) -> int | None:
     # Do not treat reversed promo verification phrasing (e.g. "tang 7 mua 1 dung ko") as a purchase quantity.
     if re.search(r"\btang\s+\d{1,3}\s+mua\s+\d{1,3}\b", ascii_lower):
         return None
+    # Reject negative quantities tied to a unit or buy verb (e.g. "mua -3 hũ").
+    if has_negative_quantity_query(query):
+        return None
 
     # Strip embedded pack-size counts (e.g. "lốc 6 hũ" -> "lốc", "hộp 4 chén" -> "hộp", "thùng 60 hũ" -> "thùng")
     masked = _PACK_SIZE_WEIGHT_INNER_RE.sub(r"\1", ascii_lower)
     masked = _PACK_SIZE_DESCRIPTOR_RE.sub(r"\1", masked)
     masked = _PACK_SIZE_BARE_TRAY_RE.sub(r"\1", masked)
 
-    m_unit = re.search(rf"\b(\d{{1,4}})\s*{_UNIT_WORDS_PATTERN}\b", masked)
+    # Reject fractional/decimal quantities tied to a unit or buy verb (e.g. "mua 1.5 hộp").
+    if re.search(rf"\b\d+[.,]\d+\s*{unit_pat}\b", masked) or re.search(
+        r"\b(?:mua|dat|lay|order|buy)\s+\d+[.,]\d+\b", masked
+    ):
+        return None
+    # Prefer explicit final additive total (e.g. "6 hũ cộng thêm 1 hũ nữa là 7 hũ thì được tặng mấy")
+    # while ignoring gift-inclusive totals such as "mua 7 tặng 1 là 8 hũ".
+    if any(k in masked for k in ("cong them", "them ", "tong cong", "tong la", "tong ", "+")):
+        m_total = re.search(
+            rf"\b(?:la|tong(?:\s+cong)?|thanh)\s+(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b",
+            masked,
+        )
+        if m_total and not re.search(r"\btang\s+\d", masked[: m_total.start()]):
+            total_qty = int(m_total.group(1))
+            return total_qty if total_qty > 0 else None
+
+    m_unit = re.search(rf"(?<![\d.,\-+])(\d{{1,4}})(?![.,]\d)\s*{unit_pat}\b", masked)
     if m_unit:
         qty = int(m_unit.group(1))
         return qty if qty > 0 else None
 
     m_buy = re.search(
-        r"\b(?:mua|dat|lay)\s+(\d{1,4})\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd|nghin|ngan|tr|trieu)\b)",
+        r"\b(?:mua|dat|lay|order|buy)\s+(?<![\d.,\-+])(\d{1,4})(?![.,]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd|nghin|ngan|tr|trieu)\b)",
         masked,
     )
     if m_buy:
@@ -940,7 +972,7 @@ def extract_requested_quantity(query: str) -> int | None:
     # Exclude non-quantity idioms like "một số", "một ít", "ba bầu" (unit list already prevents those).
     word_alt = "|".join(sorted(_VI_NUMBER_WORDS.keys(), key=len, reverse=True))
     m_vi = re.search(
-        rf"(?<!\bthu\s)\b({word_alt})\s+{_UNIT_WORDS_PATTERN}\b",
+        rf"(?<!\bthu\s)\b({word_alt})\s+{unit_pat}\b",
         masked,
     )
     if m_vi:
