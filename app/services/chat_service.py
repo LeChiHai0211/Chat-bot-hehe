@@ -1125,10 +1125,21 @@ class ChatService:
                             patch["unit_price"] = int(pr.get("amount_vnd", 0) or 0)
                             break
 
-        # 2. Extract phone number
+        # 2. Extract phone number (supports plain, dotted/spaced, and +84 formats; skips DT Food hotlines)
         ascii_q = strip_vietnamese_accents(clean_question)
         ascii_lower = ascii_q.lower()
-        phone_m = re.search(r"(?<!\d)(0\d{8,10})(?!\d)", ascii_q)
+        _hotline_digits = {"0833416868", "02582226999", "0833831183", "02586535455"}
+        phone_m = None
+        for _cand_m in re.finditer(r"(?<!\d)((?:\+?84|0)(?:[\s.\-]?\d){8,10})(?!\d)", ascii_q):
+            _cand_raw = _cand_m.group(1)
+            _cand_norm = re.sub(r"\D", "", _cand_raw)
+            if _cand_norm.startswith("84") and len(_cand_norm) >= 11:
+                _cand_norm = "0" + _cand_norm[2:]
+            if _cand_norm in _hotline_digits:
+                continue
+            if 9 <= len(_cand_norm) <= 11:
+                phone_m = _cand_m
+                break
         if phone_m:
             raw_phone = phone_m.group(1)
             p_res = validate_phone_number(raw_phone)
@@ -1148,12 +1159,19 @@ class ChatService:
                         "Vui lòng nhắc khách kiểm tra và gửi lại SĐT đủ 10 chữ số bắt đầu bằng số 0."
                     )
 
-        # 3. Extract payment method
-        if "chuyen khoan" in ascii_lower or re.search(r"\bck\b", ascii_lower):
+        # 3. Extract payment method (guard against negated phrasing like "không chuyển khoản, ship COD")
+        neg_bank = bool(re.search(r"\b(?:khong|ko|k|chua)\s+(?:phai\s+|muon\s+)?(?:chuyen\s*khoan|ck)\b", ascii_lower))
+        neg_cash = bool(re.search(r"\b(?:khong|ko|k|chua)\s+(?:phai\s+|muon\s+)?tien\s*mat\b", ascii_lower))
+        neg_cod = bool(re.search(r"\b(?:khong|ko|k|chua)\s+(?:phai\s+|muon\s+)?cod\b", ascii_lower))
+
+        if (
+            ("chuyen khoan" in ascii_lower or re.search(r"\bck\b", ascii_lower))
+            and not neg_bank
+        ):
             patch["payment_method"] = "Chuyển khoản"
-        elif "tien mat" in ascii_lower:
+        elif "tien mat" in ascii_lower and not neg_cash:
             patch["payment_method"] = "Tiền mặt trực tiếp"
-        elif re.search(r"\bcod\b", ascii_lower) or "khi nhan hang" in ascii_lower:
+        elif (re.search(r"\bcod\b", ascii_lower) or "khi nhan hang" in ascii_lower) and not neg_cod:
             patch["payment_method"] = "COD"
 
         # 4. Extract customer name and optional pre-phone address when paired with phone/sdt
@@ -2337,6 +2355,7 @@ class ChatService:
                         "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp hotline của DT Food ạ."
                     )
                 if not ho_is_dup:
+                    _direct_draft = self.order_draft_service.get_draft(team_id, clean_user_id, clean_conv_id)
                     self.escalation_service.record_escalation(
                         team_id=team_id,
                         user_id=clean_user_id,
@@ -2345,6 +2364,7 @@ class ChatService:
                         customer_message=clean_question,
                         recent_rows=recent_rows,
                         handoff_id=handoff_id,
+                        draft_payload=(_direct_draft or {}).get("payload"),
                     )
                 saved_user_ho = self.db.append_message(
                     team_id=team_id,
@@ -3033,7 +3053,14 @@ class ChatService:
                                     else ""
                                 )
                                 can_inherit_qty = (
-                                    prior_state in {"ambiguous", "missing_context"}
+                                    (
+                                        prior_state == "ambiguous"
+                                        and (
+                                            (bool(cur_matched_id) and cur_matched_id in (conv_ctx.get("mentioned_products") or []))
+                                            or bool(pu_res is not None and pu_res.entities.referential_markers)
+                                        )
+                                    )
+                                    or prior_state == "missing_context"
                                     or (bool(prior_sel_id) and prior_sel_id == cur_matched_id)
                                 )
                                 if can_inherit_qty:
@@ -3059,6 +3086,13 @@ class ChatService:
                                 and pu_res.matched_product.matched_reasons
                                 and all(r.startswith("desc_tokens:") for r in pu_res.matched_product.matched_reasons)
                             )
+                            should_clear_selected = (
+                                pu_res.status == "ambiguous"
+                                or (
+                                    pu_res.status == "not_found_in_verified_catalog"
+                                    and new_intent in {"policy_inquiry", "handoff_intent"}
+                                )
+                            )
                             new_selected: str | None = (
                                 pu_res.matched_product.product_id
                                 if (
@@ -3066,7 +3100,7 @@ class ChatService:
                                     and pu_res.matched_product is not None
                                     and not is_desc_only_match
                                 )
-                                else None
+                                else ("" if should_clear_selected else None)
                             )
                             new_mentioned = (
                                 []
@@ -3265,6 +3299,8 @@ class ChatService:
                             customer_message=clean_question,
                             recent_rows=recent_rows,
                             handoff_id=handoff_id,
+                            related_products=related_prods,
+                            draft_payload=(active_draft or {}).get("payload"),
                         )
 
                     saved_user_ho = self.db.append_message(
@@ -3677,20 +3713,70 @@ class ChatService:
                     answer = _strip_repeated_ai_intro(answer, clean_question)
 
             escalation_reason: EscalationReason | None = None
+            llm_handoff_id: str | None = str(active_ho["id"]) if active_ho else None
+            llm_handoff_status: str | None = str(active_ho["status"]) if active_ho else None
             if answer:
                 answer, escalation_reason = parse_escalation_marker(answer)
 
             if escalation_reason is not None:
                 answer = ensure_escalation_notice(answer, escalation_reason)
-                self.escalation_service.record_escalation(
-                    team_id=team_id,
-                    user_id=clean_user_id,
-                    conversation_id=clean_conv_id,
-                    reason=escalation_reason,
-                    customer_message=clean_question,
-                    recent_rows=recent_rows,
-                    handoff_id=(str(active_ho["id"]) if active_ho else None),
-                )
+                llm_related_prods: list[dict[str, Any]] = []
+                if decision_res is not None and decision_res.matched_product is not None:
+                    mp_e = decision_res.matched_product
+                    llm_related_prods.append({"name": mp_e.name, "sku": mp_e.sku, "spec_unit": mp_e.spec_unit})
+                elif pu_res is not None and pu_res.candidates:
+                    for c_e in pu_res.candidates[:3]:
+                        llm_related_prods.append({"name": c_e.name, "sku": c_e.sku, "spec_unit": c_e.spec_unit})
+
+                llm_ho_dup = False
+                if llm_handoff_id is None:
+                    try:
+                        ho_llm = self.handoff_service.create_handoff(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            customer_need=clean_question,
+                            reason=(
+                                "Khách hàng khiếu nại / sự cố đơn hàng"
+                                if escalation_reason == REASON_COMPLAINT
+                                else (
+                                    "Khách hàng yêu cầu gặp nhân viên hỗ trợ"
+                                    if escalation_reason == REASON_HUMAN_REQUEST
+                                    else "Chatbot chưa đủ dữ liệu xác minh — chuyển nhân viên kiểm tra"
+                                )
+                            ),
+                            related_products=llm_related_prods,
+                            confirmed_info=(decision_res.verified_facts[:4] if decision_res else []),
+                            open_questions=(decision_res.missing_information[:4] if decision_res else []),
+                            idempotency_key=event_id,
+                            event_ids=event_ids,
+                            reuse_open_pending=True,
+                            max_per_hour=self.settings.handoff_max_per_hour,
+                            duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
+                        )
+                        llm_handoff_id = str(ho_llm["id"])
+                        llm_handoff_status = str(ho_llm.get("status") or "pending_agent")
+                        llm_ho_dup = bool(ho_llm.get("duplicate"))
+                    except Exception:
+                        logger.exception(
+                            "Failed creating handoff_requests for LLM escalation team=%s user=%s conv=%s",
+                            team_id,
+                            clean_user_id,
+                            clean_conv_id,
+                        )
+
+                if not llm_ho_dup:
+                    self.escalation_service.record_escalation(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        reason=escalation_reason,
+                        customer_message=clean_question,
+                        recent_rows=recent_rows,
+                        handoff_id=llm_handoff_id,
+                        related_products=llm_related_prods,
+                        draft_payload=(active_draft or {}).get("payload"),
+                    )
 
             if answer and self._is_truncated_reply(answer, llm_diag.get("finish_reason")):
                 logger.warning(
@@ -3904,5 +3990,7 @@ class ChatService:
                 sources=sources,
                 escalated=escalation_reason is not None,
                 escalation_reason=escalation_reason,
+                handoff_id=(llm_handoff_id if escalation_reason is not None else None),
+                handoff_status=(llm_handoff_status if escalation_reason is not None else None),
                 created_at=saved_assistant["created_at"],
             )

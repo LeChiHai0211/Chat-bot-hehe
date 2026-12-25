@@ -150,6 +150,7 @@ class HandoffService:
         reuse_open_pending: bool = False,
         max_per_hour: int = 0,
         duplicate_cooldown_seconds: int = 0,
+        pending_reuse_ttl_hours: float = 12.0,
     ) -> dict[str, Any]:
         """Create a deduplicated pending_agent handoff request with per-mid batch idempotency."""
         clean_need = _mask_pii(customer_need) or "Cần nhân viên hỗ trợ"
@@ -221,72 +222,103 @@ class HandoffService:
                     ).fetchone()
                     if open_pending is not None:
                         existing_id = str(open_pending["id"])
-                        spam_throttled = False
-                        if duplicate_cooldown_seconds and duplicate_cooldown_seconds > 0:
-                            cooldown_cutoff = (
-                                datetime.now(timezone.utc) - timedelta(seconds=int(duplicate_cooldown_seconds))
+                        stale_pending = False
+                        if pending_reuse_ttl_hours and pending_reuse_ttl_hours > 0:
+                            ttl_cutoff = (
+                                datetime.now(timezone.utc) - timedelta(hours=float(pending_reuse_ttl_hours))
                             ).isoformat()
-                            recent_notes = conn.execute(
-                                """
-                                SELECT COUNT(*) FROM handoff_events
-                                WHERE team_id = ? AND handoff_id = ?
-                                  AND event_type = 'note_added' AND created_at >= ?
-                                """,
-                                (team_id, existing_id, cooldown_cutoff),
-                            ).fetchone()
-                            if recent_notes is not None and int(recent_notes[0] or 0) >= 1:
-                                spam_throttled = True
+                            last_ts = str(open_pending["updated_at"] or open_pending["created_at"] or "")
+                            if last_ts and last_ts < ttl_cutoff:
+                                stale_pending = True
 
-                        if not spam_throttled:
-                            merged_opens = _safe_json_load(open_pending["open_questions_json"])
-                            if clean_need and clean_need not in merged_opens:
-                                merged_opens.append(clean_need)
-                            for q_item in opens:
-                                if q_item not in merged_opens:
-                                    merged_opens.append(q_item)
+                        if stale_pending:
                             conn.execute(
                                 """
                                 UPDATE handoff_requests
-                                SET open_questions_json = ?, updated_at = ?
+                                SET status = 'closed', closed_by = 'system', closed_at = ?,
+                                    close_reason = 'Tự động đóng phiếu chờ quá hạn trước khi mở yêu cầu mới',
+                                    updated_at = ?
                                 WHERE team_id = ? AND id = ?
                                 """,
-                                (json.dumps(merged_opens[-10:], ensure_ascii=False), now, team_id, existing_id),
+                                (now, now, team_id, existing_id),
                             )
-
-                        for eid in unseen_event_ids:
-                            mid_key = f"ho_mid:{team_id.strip()}:{eid}"
-                            conn.execute(
-                                """
-                                INSERT OR IGNORE INTO tool_executions (
-                                    idempotency_key, team_id, conversation_id, tool_name,
-                                    status, result_json, error_text, created_at, updated_at
-                                ) VALUES (?, ?, ?, 'handoff_mid', 'completed', ?, NULL, ?, ?)
-                                """,
-                                (mid_key, team_id, conversation_id, existing_id, now, now),
-                            )
-
-                        if not spam_throttled:
                             self._insert_event(
                                 conn,
                                 team_id=team_id,
                                 handoff_id=existing_id,
-                                event_type="note_added",
-                                actor_role="user",
-                                actor_id=user_id,
-                                detail=clean_need,
+                                event_type="closed",
+                                actor_role="system",
+                                actor_id="system",
+                                detail="Tự động đóng phiếu chờ quá hạn (>12h) để mở yêu cầu mới",
                                 now=now,
                             )
+                        else:
+                            spam_throttled = False
+                            if duplicate_cooldown_seconds and duplicate_cooldown_seconds > 0:
+                                cooldown_cutoff = (
+                                    datetime.now(timezone.utc) - timedelta(seconds=int(duplicate_cooldown_seconds))
+                                ).isoformat()
+                                recent_notes = conn.execute(
+                                    """
+                                    SELECT COUNT(*) FROM handoff_events
+                                    WHERE team_id = ? AND handoff_id = ?
+                                      AND event_type = 'note_added' AND created_at >= ?
+                                    """,
+                                    (team_id, existing_id, cooldown_cutoff),
+                                ).fetchone()
+                                if recent_notes is not None and int(recent_notes[0] or 0) >= 1:
+                                    spam_throttled = True
 
-                        updated_row = conn.execute(
-                            "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
-                            (team_id, existing_id),
-                        ).fetchone()
-                        conn.commit()
-                        out = self._row_to_dict(updated_row)
-                        out["duplicate"] = True
-                        out["rate_limited"] = False
-                        out["spam_throttled"] = spam_throttled
-                        return out
+                            if not spam_throttled:
+                                merged_opens = _safe_json_load(open_pending["open_questions_json"])
+                                if clean_need and clean_need not in merged_opens:
+                                    merged_opens.append(clean_need)
+                                for q_item in opens:
+                                    if q_item not in merged_opens:
+                                        merged_opens.append(q_item)
+                                conn.execute(
+                                    """
+                                    UPDATE handoff_requests
+                                    SET open_questions_json = ?, updated_at = ?
+                                    WHERE team_id = ? AND id = ?
+                                    """,
+                                    (json.dumps(merged_opens[-10:], ensure_ascii=False), now, team_id, existing_id),
+                                )
+
+                            for eid in unseen_event_ids:
+                                mid_key = f"ho_mid:{team_id.strip()}:{eid}"
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO tool_executions (
+                                        idempotency_key, team_id, conversation_id, tool_name,
+                                        status, result_json, error_text, created_at, updated_at
+                                    ) VALUES (?, ?, ?, 'handoff_mid', 'completed', ?, NULL, ?, ?)
+                                    """,
+                                    (mid_key, team_id, conversation_id, existing_id, now, now),
+                                )
+
+                            if not spam_throttled:
+                                self._insert_event(
+                                    conn,
+                                    team_id=team_id,
+                                    handoff_id=existing_id,
+                                    event_type="note_added",
+                                    actor_role="user",
+                                    actor_id=user_id,
+                                    detail=clean_need,
+                                    now=now,
+                                )
+
+                            updated_row = conn.execute(
+                                "SELECT * FROM handoff_requests WHERE team_id = ? AND id = ?",
+                                (team_id, existing_id),
+                            ).fetchone()
+                            conn.commit()
+                            out = self._row_to_dict(updated_row)
+                            out["duplicate"] = True
+                            out["rate_limited"] = False
+                            out["spam_throttled"] = spam_throttled
+                            return out
 
                 idem_source = "|".join(unseen_event_ids) if unseen_event_ids else idempotency_key
                 idem = self._build_idempotency_key(team_id, idem_source)
