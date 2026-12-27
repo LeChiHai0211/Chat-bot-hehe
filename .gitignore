@@ -26,3 +26,7 @@ tests/integration/test_phase1_api_security.py
 tmp_prompt_eval/
 tests/unit/test_live_audit_backend_fixes.py
 
+# Local bullet-list formatting test files
+tests/unit/test_bullet_list_formatting.py
+tests/unit/test_prompt_and_chat_list_formatting.py
+

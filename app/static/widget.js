@@ -641,11 +641,26 @@
       // Bullet list (- , * , • )
       if (/^\s*[-*•]\s+/.test(line)) {
         var ul = document.createElement("ul");
-        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-          var ulItem = document.createElement("li");
-          appendInlineNodes(ulItem, lines[i].replace(/^\s*[-*•]\s+/, ""), true);
-          ul.appendChild(ulItem);
-          i += 1;
+        while (i < lines.length) {
+          if (/^\s*[-*•]\s+/.test(lines[i])) {
+            var ulItem = document.createElement("li");
+            appendInlineNodes(ulItem, lines[i].replace(/^\s*[-*•]\s+/, ""), true);
+            ul.appendChild(ulItem);
+            i += 1;
+            continue;
+          }
+          // Keep consecutive bullet items separated by blank lines in the same <ul>
+          if (!lines[i].trim()) {
+            var nextUlIdx = i + 1;
+            while (nextUlIdx < lines.length && !lines[nextUlIdx].trim()) {
+              nextUlIdx += 1;
+            }
+            if (nextUlIdx < lines.length && /^\s*[-*•]\s+/.test(lines[nextUlIdx])) {
+              i = nextUlIdx;
+              continue;
+            }
+          }
+          break;
         }
         fragment.appendChild(ul);
         continue;
@@ -654,11 +669,25 @@
       // Numbered list (1. , 2. )
       if (/^\s*\d+[.)]\s+/.test(line)) {
         var ol = document.createElement("ol");
-        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-          var olItem = document.createElement("li");
-          appendInlineNodes(olItem, lines[i].replace(/^\s*\d+[.)]\s+/, ""), true);
-          ol.appendChild(olItem);
-          i += 1;
+        while (i < lines.length) {
+          if (/^\s*\d+[.)]\s+/.test(lines[i])) {
+            var olItem = document.createElement("li");
+            appendInlineNodes(olItem, lines[i].replace(/^\s*\d+[.)]\s+/, ""), true);
+            ol.appendChild(olItem);
+            i += 1;
+            continue;
+          }
+          if (!lines[i].trim()) {
+            var nextOlIdx = i + 1;
+            while (nextOlIdx < lines.length && !lines[nextOlIdx].trim()) {
+              nextOlIdx += 1;
+            }
+            if (nextOlIdx < lines.length && /^\s*\d+[.)]\s+/.test(lines[nextOlIdx])) {
+              i = nextOlIdx;
+              continue;
+            }
+          }
+          break;
         }
         fragment.appendChild(ol);
         continue;
@@ -989,9 +1018,12 @@
       "}",
       ".dt-bubble p { margin: 0 0 6px 0; }",
       ".dt-bubble p:last-child { margin-bottom: 0; }",
-      ".dt-bubble ul, .dt-bubble ol { margin: 4px 0 6px 0; padding-left: 18px; }",
+      ".dt-bubble ul, .dt-bubble ol { margin: 4px 0 6px 0; padding-left: 18px; list-style-position: outside; }",
+      ".dt-bubble ul { list-style-type: disc; }",
+      ".dt-bubble ol { list-style-type: decimal; }",
       ".dt-bubble ul:last-child, .dt-bubble ol:last-child { margin-bottom: 0; }",
-      ".dt-bubble li { margin: 2px 0; }",
+      ".dt-bubble li { margin: 3px 0; line-height: 1.5; }",
+      ".dt-bubble li + li { margin-top: 4px; }",
       ".dt-bubble code {",
       "  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;",
       "  font-size: 12px;",

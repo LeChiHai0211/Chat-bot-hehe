@@ -842,11 +842,13 @@ class ResponseDecisionEngine:
 
         # 1.0d. Branch B: Internal brand-line comparison KhaNest vs DTNest (C10)
         if _has_both_internal_lines:
-            line_cmp_reply = (
-                f"Dạ hai dòng chính của {pol.brand_display_name} khác nhau ở hàm lượng yến: "
-                "KhaNest (3,6g yến tươi + 250mg rong nho/hũ, từ 37.000đ) hợp dùng hằng ngày; "
-                "DTNest (6g yến tươi/hũ, 45.000đ–52.000đ, có loại không đường & hộp quà 6 hũ) đậm yến hơn, hợp bồi bổ/biếu tặng. "
-                "Anh/chị mua dùng hay biếu để em gợi ý mã cụ thể ạ?"
+            line_cmp_reply = "\n".join(
+                [
+                    f"Dạ hai dòng chính của {pol.brand_display_name} khác nhau ở hàm lượng yến:",
+                    "- KhaNest (3,6g yến tươi + 250mg rong nho/hũ, từ 37.000đ): hợp dùng hằng ngày.",
+                    "- DTNest (6g yến tươi/hũ, 45.000đ–52.000đ, có loại không đường & hộp quà 6 hũ): đậm yến hơn, hợp bồi bổ/biếu tặng.",
+                    "Anh/chị mua dùng hay biếu để em gợi ý mã cụ thể ạ?",
+                ]
             )
             return DecisionResult(
                 decision="ANSWER",
@@ -998,11 +1000,13 @@ class ResponseDecisionEngine:
                             p_bits.append(f"lẻ {int(pr_row['amount_vnd']):,}đ")
                         elif pr_row.get("price_type") == "case_vat":
                             p_bits.append(f"thùng {int(pr_row['amount_vnd']):,}đ")
-                    bc_parts.append(f"{psku} — {pname} ({', '.join(p_bits)})")
-                bc_fallback = (
-                    f"Dạ mã barcode {bc_code} hiện đang bị trùng giữa {len(bc_hits)} sản phẩm trong bảng giá của {BRAND_DISPLAY_NAME} "
-                    f"(đang chờ xác minh đồng bộ): {'; '.join(bc_parts)}. "
-                    f"Anh/chị vui lòng xác nhận giúp em đúng mã SKU muốn mua hoặc liên hệ PKD {pol.sales_hotline} để được kiểm tra chính xác ạ."
+                    bc_parts.append(f"{psku} — {pname}" + (f" ({', '.join(p_bits)})" if p_bits else ""))
+                bc_fallback = "\n".join(
+                    [
+                        f"Dạ mã barcode {bc_code} hiện đang bị trùng giữa {len(bc_hits)} sản phẩm trong bảng giá của {BRAND_DISPLAY_NAME} (đang chờ xác minh đồng bộ):",
+                        *[f"- {part}" for part in bc_parts],
+                        f"Anh/chị vui lòng xác nhận giúp em đúng mã SKU muốn mua hoặc liên hệ PKD {pol.sales_hotline} để được kiểm tra chính xác ạ.",
+                    ]
                 )
                 return DecisionResult(
                     decision="ANSWER",
@@ -1316,11 +1320,20 @@ class ResponseDecisionEngine:
                             if not proactive_promos:
                                 proactive_promos.append(pr)
                 if summary_parts:
-                    q = (
-                        f"Dạ {pol.brand_display_name} gợi ý nhanh {len(summary_parts)} lựa chọn phù hợp: "
-                        + "; ".join(summary_parts)
-                        + ". Anh/chị đang quan tâm dòng nào hoặc muốn em lọc thêm theo ngân sách/đối tượng dùng ạ?"
-                    )
+                    if len(summary_parts) >= 2:
+                        q = "\n".join(
+                            [
+                                f"Dạ {pol.brand_display_name} gợi ý nhanh {len(summary_parts)} lựa chọn phù hợp:",
+                                *[f"- {part}" for part in summary_parts],
+                                "Anh/chị đang quan tâm dòng nào hoặc muốn em lọc thêm theo ngân sách/đối tượng dùng ạ?",
+                            ]
+                        )
+                    else:
+                        q = (
+                            f"Dạ {pol.brand_display_name} gợi ý nhanh lựa chọn phù hợp: "
+                            f"{summary_parts[0]}. "
+                            "Anh/chị đang quan tâm dòng nào hoặc muốn em lọc thêm theo ngân sách/đối tượng dùng ạ?"
+                        )
             if pu_res.status == "ambiguous" and (needs["wants_policy"] or needs["wants_usage_or_storage"]) and docs:
                 for d in docs[:2]:
                     snippet = str(getattr(d, "page_content", "") or "").strip()[:1200]
@@ -1338,7 +1351,7 @@ class ResponseDecisionEngine:
                     "Bảo quản: 6 tháng nơi khô ráo thoáng mát, hoặc 12 tháng trong ngăn mát tủ lạnh 0–4°C (không để nhiệt độ phòng 1 năm)."
                 )
                 clarif_facts.append(rn_usage)
-                q = f"{rn_usage} {q}"
+                q = f"{rn_usage}\n\n{q}" if "\n" in q else f"{rn_usage} {q}"
             return DecisionResult(
                 decision="ASK_CLARIFICATION",
                 reason=f"product_understanding:{pu_res.status}",

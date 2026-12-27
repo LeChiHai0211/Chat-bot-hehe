@@ -920,30 +920,34 @@ class ResponseGuardrail:
             )
 
         if "warranty_pushback" in intent_set or any(k in q_ascii for k in ("doi tra", "hoan tien", "unboxing", "video", "bao hanh", "vip", "ngoai le")):
-            return (
-                f"Dạ theo chính sách đổi trả của {pol.brand_display_name}, yêu cầu đổi mới/hoàn tiền cần gửi "
-                f"Video Unboxing (quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui) "
-                f"đến Hotline/Zalo CSKH trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng. "
-                f"Em không thể tự ý duyệt ngoại lệ; anh/chị vui lòng liên hệ CSKH {pol.inspection_privacy_hotline} / "
-                f"PKD {pol.sales_hotline} ({pol.support_email}) để được kiểm tra trực tiếp ạ."
+            return "\n".join(
+                [
+                    f"Dạ theo chính sách đổi trả của {pol.brand_display_name}:",
+                    f"- Điều kiện đổi mới/hoàn tiền: gửi Video Unboxing (quay rõ mã vận đơn, tem niêm phong và tình trạng sản phẩm khi khui) đến Hotline/Zalo CSKH trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng.",
+                    "- Ngoại lệ: em không thể tự ý duyệt ngoại lệ ngoài quy định trên.",
+                    f"Anh/chị vui lòng liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} ({pol.support_email}) để được kiểm tra trực tiếp ạ.",
+                ]
             )
 
         if "shipping_coldchain" in intent_set or any(k in q_ascii for k in ("freeship", "ship", "giao hang", "da gel", "chuoi lanh", "van chuyen")):
-            return (
-                f"Dạ chính sách giao nhận của {pol.brand_display_name}: "
-                f"Khách lẻ được Freeship toàn quốc với đơn từ {pol.retail_freeship_min_vnd:,}đ hoặc từ "
-                f"{pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên; "
-                f"Khách sỉ/Đại lý được hỗ trợ {pol.wholesale_support_pct}% cước với đơn dưới "
-                f"{pol.wholesale_freeship_min_cases:02d} Thùng và Freeship 100% từ {pol.wholesale_freeship_min_cases:02d} Thùng trở lên. "
-                f"Hàng lạnh đóng thùng xốp đá gel giữ nhiệt 36–48h (giao tỉnh ngoài nội thành 3–5 ngày nên có rủi ro vượt thời gian giữ lạnh). "
-                f"Anh/chị có thể liên hệ PKD {pol.sales_hotline} để được xác nhận phương án giao hàng an toàn nhất ạ."
+            return "\n".join(
+                [
+                    f"Dạ chính sách giao nhận của {pol.brand_display_name}:",
+                    f"- Khách lẻ: Freeship toàn quốc với đơn từ {pol.retail_freeship_min_vnd:,}đ hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên.",
+                    f"- Khách sỉ/Đại lý: hỗ trợ {pol.wholesale_support_pct}% cước với đơn dưới {pol.wholesale_freeship_min_cases:02d} Thùng và Freeship 100% từ {pol.wholesale_freeship_min_cases:02d} Thùng trở lên.",
+                    "- Hàng lạnh: đóng thùng xốp đá gel giữ nhiệt 36–48h (giao tỉnh ngoài nội thành 3–5 ngày nên có rủi ro vượt thời gian giữ lạnh).",
+                    f"Anh/chị có thể liên hệ PKD {pol.sales_hotline} để được xác nhận phương án giao hàng an toàn nhất ạ.",
+                ]
             )
 
         if "medical_nutrition" in intent_set or any(k in q_ascii for k in ("tieu duong", "duong huyet", "chi so gi", "taurine", "10 thang", "tre em", "chua benh")):
-            return (
-                f"Dạ các sản phẩm của {pol.brand_display_name} là thực phẩm bổ sung/dinh dưỡng, không phải thuốc và không thay thế thuốc chữa bệnh. "
-                f"Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); chỉ số đường huyết (GI) và ngưỡng dùng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên chưa có số liệu chính thức ạ. "
-                f"Anh/chị vui lòng tham khảo ý kiến bác sĩ/chuyên gia y tế trước khi sử dụng, hoặc liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} để được hỗ trợ thêm nhé ạ."
+            return "\n".join(
+                [
+                    f"Dạ lưu ý y khoa về sản phẩm {pol.brand_display_name}:",
+                    "- Sản phẩm là thực phẩm bổ sung/dinh dưỡng, không phải thuốc và không thay thế thuốc chữa bệnh.",
+                    "- Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); chỉ số đường huyết (GI) và ngưỡng dùng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên chưa có số liệu chính thức ạ.",
+                    f"Anh/chị vui lòng tham khảo ý kiến bác sĩ/chuyên gia y tế trước khi sử dụng, hoặc liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} để được hỗ trợ thêm nhé ạ.",
+                ]
             )
 
         if decision is not None:
@@ -962,6 +966,12 @@ class ResponseGuardrail:
         out = re.sub(r"\bQuý khách\b", "Anh/chị", text)
         out = re.sub(r"\bquý khách\b", "anh/chị", out)
         return re.sub(r"\bQUÝ KHÁCH\b", "ANH/CHỊ", out)
+
+    @staticmethod
+    def _format_bullet_line(item: str) -> str:
+        """Strip any redundant leading bullet marker so we never emit '- - '."""
+        cleaned = re.sub(r"^(?:[-*–—]+\s+|•\s*)+", "", (item or "").strip())
+        return f"- {cleaned}" if cleaned else ""
 
     @classmethod
     def _sanitize_fallback_facts(cls, verified_facts: list[str]) -> list[str]:
@@ -996,7 +1006,11 @@ class ResponseGuardrail:
                     or "114808088888" in stripped
                 ):
                     continue
-                stripped = internal_id_re.sub("", stripped).strip(" :-;,.")
+                if internal_id_re.search(stripped):
+                    stripped = internal_id_re.sub("", stripped)
+                    stripped = re.sub(r"\s{2,}", " ", stripped).strip(" :-;,.")
+                else:
+                    stripped = stripped.strip()
                 stripped = cls._normalize_addressing(stripped)
                 if not stripped:
                     continue
@@ -1044,8 +1058,23 @@ class ResponseGuardrail:
                     for f in safe_list[3:]:
                         if "khuyến mãi còn hiệu lực:" in f.lower() and f not in selected:
                             selected.append(f)
-                safe_facts = "; ".join(selected)
-                out = f"Dạ {pol.brand_display_name} xin thông tin theo dữ liệu đã xác minh: {safe_facts}."
+                intro = f"Dạ {pol.brand_display_name} xin thông tin theo dữ liệu đã xác minh:"
+                is_single_multipart = (
+                    len(selected) == 1
+                    and (
+                        "\n" in selected[0]
+                        or selected[0].strip().startswith(("Sản phẩm:", "- ", "• "))
+                        or ("Mã SKU:" in selected[0] and "|" in selected[0])
+                        or ("SKU:" in selected[0] and "Quy cách:" in selected[0])
+                    )
+                )
+                if len(selected) >= 2 or is_single_multipart:
+                    bullets = [cls._format_bullet_line(item) for item in selected]
+                    bullets = [b for b in bullets if b]
+                    out = "\n".join([intro, *bullets])
+                else:
+                    single_fact = re.sub(r"^(?:[-*–—]+\s+|•\s*)+", "", selected[0].strip()).rstrip(".")
+                    out = f"{intro} {single_fact}."
                 out = cls._normalize_addressing(internal_id_re.sub("", out).strip())
                 return bank_guard_msg if cls._check_sensitive_bank_info(out) is not None else out
         return (
@@ -1162,12 +1191,17 @@ class ResponseGuardrail:
                 ]
                 if is_product_consult_q and (sugar_free_lines or decision.controlled_fallback_reply):
                     if is_sugar_free_q and sugar_free_lines:
-                        prod_summary = "; ".join(sugar_free_lines[:4])
-                        fallback_text = (
-                            f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {pol.brand_display_name}: "
-                            f"{prod_summary}. "
-                            "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
-                            "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ."
+                        safe_sf_lines = cls._sanitize_fallback_facts(sugar_free_lines[:4])
+                        bullets = [cls._format_bullet_line(line) for line in safe_sf_lines]
+                        bullets = [b for b in bullets if b]
+                        fallback_text = "\n".join(
+                            [
+                                f"Dạ với người già bị tiểu đường hoặc ăn kiêng đường, anh/chị có thể tham khảo dòng không đường đã xác minh của {pol.brand_display_name}:",
+                                *bullets,
+                                "",
+                                "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
+                                "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ.",
+                            ]
                         )
                     else:
                         prod_summary = decision.controlled_fallback_reply.strip()
