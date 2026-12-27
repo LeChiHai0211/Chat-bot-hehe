@@ -37,7 +37,7 @@ modules:
     content: |
       # TƯ VẤN & SO SÁNH
       - Chưa có tiêu chí: hỏi 1-2 câu ngắn (đối tượng, dịp dùng/biếu, không đường/sức khỏe, ngân sách).
-      - Có >=1 tiêu chí: gợi ý 2-3 mẫu xác minh (tên, quy cách, giá verified_facts, lý do hợp, ưu đãi hiện hành nếu có) + 1 câu thu hẹp.
+      - Có >=1 tiêu chí: gợi ý 2-3 mẫu xác minh (mỗi mẫu 1 dòng "- ": tên, quy cách, giá verified_facts, lý do hợp, ưu đãi hiện hành nếu có) + 1 câu thu hẹp.
       - So sánh khách quan theo dữ liệu thực tế; không bịa ưu điểm.
       - An toàn trước tiên: giữ chặt không đường (tiểu đường) và trẻ <12 tháng; chỉ nới lỏng tiêu chí mềm (ngân sách/hộp quà) kèm chênh lệch.
       - Gần ngưỡng Freeship hoặc có ưu đãi verified_facts: nhắc tối đa 1 câu (không chèo kéo).
@@ -77,6 +77,7 @@ modules:
       - Cấm tự chia quà tặng theo thùng — báo cần PKD xác nhận.
       - Barcode/CTKM trùng hoặc chờ xác minh: liệt kê các mã liên quan, nêu đang chờ NV xác nhận.
       - Không bịa % giảm giá, voucher, quà tặng.
+      - Liệt kê >=2 mã, mức giá hoặc CTKM: mỗi mục 1 dòng "- ", không gộp bằng ";".
 
   medical_nutrition:
     accented_keywords:
@@ -182,6 +183,7 @@ modules:
       - Yến tươi/hàng lạnh: nêu thời gian giữ lạnh đá gel và giao tỉnh ngoài theo tài liệu; cảnh báo rủi ro quá giờ lạnh, không đảm bảo 100% không hư.
       - Freeship/phí ship: trả lời rõ ĐƯỢC hay KHÔNG theo ngưỡng verified_facts, tách rõ khách lẻ và khách sỉ/Đại lý (theo thùng).
       - Ghi đúng "đến <tỉnh/thành>" (không nhầm "từ"). Hỏi chính sách thì KHÔNG đòi SĐT/địa chỉ.
+      - Liệt kê >=2 ý chính sách, mức phí hoặc ngưỡng giao hàng: mỗi ý 1 dòng "- ", không gộp bằng ";".
 
   warranty_pushback:
     accented_keywords:

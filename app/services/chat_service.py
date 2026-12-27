@@ -2358,11 +2358,11 @@ class ChatService:
             else:
                 lines.append("- Giá bán: Chưa có dữ liệu giá xác minh (KHÔNG tự suy đoán hoặc báo giá).")
             if detail and detail.get("active_promotions"):
-                promo_str = "; ".join(
-                    f"{pr['title']}: {pr['conditions']} (hiệu lực {pr['valid_from']} -> {pr['valid_to']})"
+                promo_items = [
+                    f"  - {pr['title']}: {pr['conditions']} (hiệu lực {pr['valid_from']} -> {pr['valid_to']})"
                     for pr in detail["active_promotions"]
-                )
-                lines.append(f"- Khuyến mãi còn hiệu lực: {promo_str}")
+                ]
+                lines.append("- Khuyến mãi còn hiệu lực:\n" + "\n".join(promo_items))
             if pu_res.pending_conflicts:
                 lines.append(
                     "- LƯU Ý XÁC MINH: Sản phẩm này có thông tin đang chờ xác minh "
@@ -2374,11 +2374,13 @@ class ChatService:
             return "\n".join(lines)
 
         if pu_res.status in {"ambiguous", "missing_context"}:
-            cands = ", ".join(f"{c.name} ({c.spec_unit})" for c in pu_res.candidates[:4])
+            cand_lines = "\n".join(
+                f"  - {c.name} ({c.spec_unit})" for c in pu_res.candidates[:4]
+            )
             return (
                 "# NGỮ CẢNH SẢN PHẨM CẦN LÀM RÕ\n"
                 f"- Trạng thái: {pu_res.status}\n"
-                + (f"- Ứng viên liên quan: {cands}\n" if cands else "")
+                + (f"- Ứng viên liên quan:\n{cand_lines}\n" if cand_lines else "")
                 + f"- Hướng xử lý bắt buộc: Hỏi lại khách để làm rõ ({pu_res.clarification_question or 'Vui lòng hỏi rõ tên sản phẩm hoặc quy cách'})."
             )
 
@@ -3157,7 +3159,14 @@ class ChatService:
                             _update_session_state()
                         else:
                             clean_err = re.sub(r"^LỖI:\s*", "", tool_output).strip()
-                            confirm_answer = f"Dạ để hoàn tất đơn hàng, anh/chị vui lòng kiểm tra giúp em: {clean_err}"
+                            err_items = [item.strip() for item in clean_err.split("|") if item.strip()]
+                            if len(err_items) >= 2:
+                                confirm_answer = (
+                                    "Dạ để hoàn tất đơn hàng, anh/chị vui lòng kiểm tra giúp em:\n"
+                                    + "\n".join(f"- {item}" for item in err_items)
+                                )
+                            else:
+                                confirm_answer = f"Dạ để hoàn tất đơn hàng, anh/chị vui lòng kiểm tra giúp em: {clean_err}"
                             confirm_ho_id = None
                             confirm_ho_status = None
                             confirm_escalated = False
