@@ -1626,7 +1626,7 @@
           return res.json();
         })
         .then(function (data) {
-          if (state.destroyed || state.sessionEpoch !== epoch || !data) {
+          if (state.destroyed || state.sessionEpoch !== epoch || state.hasUserMessage || !data) {
             return;
           }
           if (Array.isArray(data.messages) && data.messages.length > 0) {
@@ -1714,7 +1714,9 @@
         appendMessageBubble("user", text);
         if (els.input && !opts.keepInput) {
           els.input.value = "";
+          els.input.style.height = "";
           autoResizeInput();
+          updateComposerState();
         }
       }
 
@@ -2074,7 +2076,9 @@
         }
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
-          sendMessage(input.value);
+          if (!state.isSending) {
+            sendMessage(input.value);
+          }
         }
       });
       els.input = input;

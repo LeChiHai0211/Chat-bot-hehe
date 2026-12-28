@@ -372,6 +372,48 @@ class ResponseDecisionEngine:
         wants_shipping_or_threshold = (
             any(cls._wb(k, ascii_lower) for k in ("ship", "freeship", "fs", "giao hang", "van chuyen", "cuoc"))
         )
+        is_order_slot_filling = (
+            bool(re.search(r"\b0\d{8,10}\b", ascii_lower))
+            or any(
+                k in ascii_lower
+                for k in (
+                    "giao den", "nguoi nhan", "ho ten", "ten toi", "dat hang",
+                    "chot don", "len don", "xac nhan dat", "sdt:", "so dien thoai:",
+                    "dia chi:", "dia chi giao", "dia chi nhan",
+                )
+            )
+        )
+        wants_legal_entity = any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh"))
+        wants_company_info = (
+            not is_order_slot_filling
+            and not wants_legal_entity
+            and not wants_bank_transfer_details
+            and not any(k in ascii_lower for k in ("xoa thong tin", "xoa du lieu", "du lieu ca nhan", "bao mat"))
+            and any(
+                cls._wb(k, ascii_lower)
+                for k in (
+                    "thong tin cong ty", "thong tin ve cong ty", "gioi thieu cong ty",
+                    "dia chi", "tru so", "gio lam viec", "gio mo cua",
+                    "hotline", "lien he", "so dien thoai",
+                )
+            )
+        )
+        wants_catalog_overview = any(
+            cls._wb(k, ascii_lower)
+            for k in (
+                "co nhung san pham", "nhung san pham nao", "san pham nao",
+                "bang gia", "danh muc san pham", "danh muc", "menu",
+                "dich vu nao", "san pham dich vu", "co ban gi", "ban nhung gi",
+                "co gi ban", "tat ca san pham", "list san pham", "bao gia chung",
+                "san pham gi", "nhung loai san pham",
+            )
+        ) or bool(re.search(r"san pham\s*/\s*dich vu", ascii_lower))
+        is_bare_price_query = cleaned_ascii in {
+            "gia bao nhieu", "bao nhieu", "bao nhieu tien", "gia sao",
+            "gia the nao", "gia bn", "cho xin gia", "cho hoi gia",
+            "xin gia", "xin bang gia", "gia ca sao", "gia ca the nao",
+            "gia nhieu", "bnhieu", "bn",
+        }
         return {
             "is_small_talk": is_small_talk,
             "wants_human": any(m in ascii_lower for m in cls._HANDOFF_HUMAN_MARKERS),
@@ -383,7 +425,10 @@ class ResponseDecisionEngine:
             ),
             "wants_price": wants_price,
             "wants_wholesale": wants_wholesale,
-            "wants_legal_entity": any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh")),
+            "wants_legal_entity": wants_legal_entity,
+            "wants_company_info": wants_company_info,
+            "wants_catalog_overview": wants_catalog_overview,
+            "is_bare_price_query": is_bare_price_query,
             "wants_bank_transfer": (
                 not is_bank_landmark
                 and any(k in ascii_lower for k in ("stk", "so tai khoan", "tai khoan", "chuyen khoan", "vietcombank", "vietinbank"))
@@ -398,6 +443,37 @@ class ResponseDecisionEngine:
             "is_customer_caused_damage": is_customer_caused_damage,
             "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
         }
+
+    @classmethod
+    def _detect_policy_dimensions(cls, query: str) -> list[str]:
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        dims: list[str] = []
+        if any(cls._wb(k, q_ascii) for k in ("doi tra", "bao hanh", "hoan tien", "hoan tra", "unboxing", "video")):
+            dims.append("return_warranty")
+        if any(cls._wb(k, q_ascii) for k in ("kiem hang", "dong kiem", "kiem tra hang")):
+            dims.append("inspection")
+        if any(cls._wb(k, q_ascii) for k in ("giao hang", "van chuyen", "ship", "freeship", "fs", "phi ship", "thoi gian giao")):
+            dims.append("shipping")
+        if any(cls._wb(k, q_ascii) for k in ("thanh toan", "cod", "chuyen khoan", "payment", "tra tien")):
+            dims.append("payment")
+        return dims
+
+    @staticmethod
+    def _format_dmy(iso_date: str) -> str:
+        s = (iso_date or "").strip()
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+        if m:
+            return f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
+        return s
+
+    @staticmethod
+    def _is_off_topic_rag_chunk(text: str, *, allow_ship: bool = False, allow_privacy: bool = False) -> bool:
+        t_ascii = strip_vietnamese_accents(text or "").lower()
+        if not allow_ship and any(k in t_ascii for k in ("ship hoa toc", "giao hoa toc", "giao hang hoa toc")):
+            return True
+        if not allow_privacy and "chinh sach bao mat" in t_ascii:
+            return True
+        return False
 
     @classmethod
     def _extract_query_date(cls, query: str) -> str | None:
@@ -1017,6 +1093,191 @@ class ResponseDecisionEngine:
                     controlled_fallback_reply=bc_fallback,
                 )
 
+        # 1a-0. Company profile & contact info branch (before policy/RAG fallback so Q1 never dumps Privacy/OEM chunks)
+        if (
+            needs["wants_company_info"]
+            and not _has_explicit_sku
+            and not needs["wants_legal_entity"]
+            and not needs["wants_bank_transfer_details"]
+            and not (pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None)
+        ):
+            cskh_hotlines_str = " / ".join(pol.cskh_order_hotlines) if pol.cskh_order_hotlines else "(0258) 6 53 54 55 / 0833 83 11 83"
+            company_facts = [
+                f"Thương hiệu: {pol.brand_display_name}",
+                "Trụ sở: KCN Đắc Lộc, xã Vĩnh Phương, TP. Nha Trang, tỉnh Khánh Hòa",
+                f"Hotline CSKH & Đặt hàng: {cskh_hotlines_str}",
+                f"Phòng Kinh doanh (PKD - mua sỉ, đại lý, gia công, in logo): {pol.sales_hotline}",
+                f"Hotline Kiểm hàng & Bảo mật: {pol.inspection_privacy_hotline}",
+                "Website: sieuthidt.com / Dtvietnam.com",
+                f"Email: {pol.business_email} / {pol.support_email}",
+                f"Giờ làm việc: Hiện tài liệu chưa ghi cụ thể khung giờ làm việc; anh/chị vui lòng gọi Hotline {cskh_hotlines_str} để được xác nhận trực tiếp.",
+            ]
+            company_reply = "\n".join(
+                [
+                    f"Dạ thông tin liên hệ của {pol.brand_display_name} ạ:",
+                    "- Trụ sở: KCN Đắc Lộc, xã Vĩnh Phương, TP. Nha Trang, tỉnh Khánh Hòa",
+                    f"- Hotline CSKH & Đặt hàng: {cskh_hotlines_str}",
+                    f"- PKD (mua sỉ / đại lý / in logo): {pol.sales_hotline}",
+                    f"- Hotline Kiểm hàng & Bảo mật: {pol.inspection_privacy_hotline}",
+                    "- Website: sieuthidt.com / Dtvietnam.com",
+                    f"- Email: {pol.business_email} / {pol.support_email}",
+                    f"- Giờ làm việc: Hiện tài liệu chưa quy định cụ thể giờ làm việc, anh/chị vui lòng gọi hotline {cskh_hotlines_str} để xác nhận giúp em nhé ạ.",
+                ]
+            )
+            return DecisionResult(
+                decision="ANSWER",
+                reason="company_info_grounded",
+                confidence=0.95,
+                verified_facts=company_facts + quoted_fact_lines,
+                source_refs=doc_sources or ["config:policy_rules"],
+                controlled_fallback_reply=company_reply,
+                source_conflict_types=conflict_types,
+            )
+
+        # 1a-1. Multi-policy combined query support (e.g. Q4: warranty/return + inspection + shipping/freeship + payment)
+        policy_dims = self._detect_policy_dimensions(query)
+        if (
+            needs["wants_policy"]
+            and len(policy_dims) >= 2
+            and not _has_explicit_sku
+            and not needs["wants_bank_transfer_details"]
+            and not needs["is_customer_caused_damage"]
+            and not needs["is_complaint"]
+            and not (pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None)
+        ):
+            mp_facts: list[str] = []
+            mp_bullets: list[str] = []
+            if "return_warranty" in policy_dims:
+                ret_line = (
+                    f"Đổi trả / Bảo hành: Hỗ trợ đổi trả miễn phí lỗi nhà sản xuất hoặc bể vỡ do vận chuyển khi gửi Video Unboxing trong vòng {pol.video_unboxing_hours} giờ kể từ khi nhận hàng "
+                    "(quay rõ mã vận đơn, tem niêm phong, tình trạng sản phẩm). Không áp dụng lỗi do khách tự làm rơi vỡ hoặc rạch rách tem. "
+                    f"Thời gian hoàn tiền đang đồng bộ 2 mốc ({pol.refund_source_a} / {pol.refund_source_b}); liên hệ CSKH {pol.inspection_privacy_hotline}."
+                )
+                mp_facts.append(ret_line)
+                mp_bullets.append(
+                    f"- Đổi trả / Bảo hành: Hỗ trợ đổi trả lỗi sản xuất hoặc hư hỏng vận chuyển khi có Video Unboxing trong vòng {pol.video_unboxing_hours} giờ (rõ mã vận đơn, tem niêm phong); không áp dụng lỗi phía khách tự làm rơi vỡ/rạch tem. Thời gian hoàn tiền đang đồng bộ ({pol.refund_source_a} hoặc {pol.refund_source_b}), CSKH {pol.inspection_privacy_hotline} xác nhận theo từng hồ sơ."
+                )
+            if "inspection" in policy_dims or ("return_warranty" in policy_dims and "shipping" in policy_dims):
+                insp_line = (
+                    f"Kiểm hàng khi nhận: Hỗ trợ đồng kiểm ngoại quan, bao bì và tem niêm phong khi nhận hàng (Hotline {pol.inspection_privacy_hotline})."
+                )
+                mp_facts.append(insp_line)
+                mp_bullets.append(
+                    f"- Kiểm hàng khi nhận: Khách được kiểm tra ngoại quan, bao bì và tem niêm phong khi nhận hàng (Hotline {pol.inspection_privacy_hotline})."
+                )
+            if "shipping" in policy_dims:
+                ship_line = (
+                    f"Giao hàng & Freeship: Nội thành dự kiến 24h–48h, các tỉnh khác 3–5 ngày. "
+                    f"Khách lẻ Freeship toàn quốc với đơn từ {pol.retail_freeship_min_vnd:,}đ trở lên hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên; "
+                    f"khách sỉ/Đại lý hỗ trợ {pol.wholesale_support_pct}% cước dưới {pol.wholesale_freeship_min_cases:02d} thùng và Freeship 100% từ {pol.wholesale_freeship_min_cases:02d} thùng trở lên."
+                )
+                mp_facts.append(ship_line)
+                mp_bullets.append(
+                    f"- Giao hàng & Freeship: Nội thành 24h–48h, tỉnh khác 3–5 ngày. Khách lẻ Freeship đơn từ {pol.retail_freeship_min_vnd:,}đ hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên; khách sỉ hỗ trợ {pol.wholesale_support_pct}% cước dưới {pol.wholesale_freeship_min_cases:02d} thùng và Freeship 100% từ {pol.wholesale_freeship_min_cases:02d} thùng trở lên."
+                )
+            if "payment" in policy_dims:
+                pay_line = (
+                    f"Thanh toán: Hỗ trợ thanh toán COD (tiền mặt khi nhận hàng) và chuyển khoản ngân hàng. "
+                    f"Vì lý do an toàn giao dịch, trợ lý AI không tự gửi số tài khoản; anh/chị cần chuyển khoản vui lòng liên hệ PKD {pol.sales_hotline} để nhân viên cung cấp thông tin chính xác."
+                )
+                mp_facts.append(pay_line)
+                mp_bullets.append(
+                    f"- Thanh toán: Hỗ trợ COD (thanh toán khi nhận hàng) và Chuyển khoản ngân hàng (vui lòng liên hệ PKD {pol.sales_hotline} để nhân viên gửi đúng thông tin chuyển khoản)."
+                )
+            filtered_policy_docs = [
+                str(d.page_content)[:800]
+                for d in docs
+                if not self._is_off_topic_rag_chunk(
+                    str(getattr(d, "page_content", "") or ""),
+                    allow_ship=("shipping" in policy_dims),
+                    allow_privacy=False,
+                )
+            ][:2]
+            mp_reply = "\n".join(
+                [
+                    f"Dạ {pol.brand_display_name} xin gửi anh/chị tổng hợp các chính sách chính ạ:",
+                    *mp_bullets,
+                    f"Anh/chị cần giải đáp chi tiết mục nào hoặc hỗ trợ đơn hàng, vui lòng liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} ạ.",
+                ]
+            )
+            return DecisionResult(
+                decision="ANSWER",
+                reason="policy_grounded_in_rag",
+                confidence=0.92,
+                verified_facts=mp_facts + filtered_policy_docs + quoted_fact_lines,
+                source_refs=doc_sources or ["config:policy_rules"],
+                controlled_fallback_reply=mp_reply,
+                source_conflict_types=conflict_types,
+            )
+
+        # 1a-2. General catalog/pricing overview (Q2, Part B 5x, bare "giá bao nhiêu" without context)
+        _has_prior_selected_product = bool(
+            (conv_ctx or {}).get("selected_product_id")
+            or (session_state is not None and (getattr(session_state, "active_skus", None) or []))
+        )
+        _is_bare_price_no_ctx = needs["is_bare_price_query"] and not _has_prior_selected_product
+        _pu_has_specific_entity = bool(
+            pu_res is not None
+            and (
+                pu_res.entities.product_line
+                or pu_res.entities.package_form
+                or pu_res.entities.volume_ml
+                or pu_res.entities.weight_g
+                or pu_res.entities.target_audience
+            )
+        )
+        if (
+            (needs["wants_catalog_overview"] or _is_bare_price_no_ctx)
+            and not _has_explicit_sku
+            and not (pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None)
+            and not _pu_has_specific_entity
+            and not needs["wants_policy"]
+            and not needs["wants_promo"]
+            and not needs["wants_legal_entity"]
+            and not needs["wants_bank_transfer_details"]
+        ):
+            overview_res = self._build_catalog_overview_result(
+                team_id=team_id,
+                query=query,
+                doc_sources=doc_sources,
+                quoted_fact_lines=quoted_fact_lines,
+                conflict_types=conflict_types,
+                effective_as_of_date=effective_as_of_date,
+                is_bare_price=_is_bare_price_no_ctx,
+                pol=pol,
+            )
+            if overview_res is not None:
+                return overview_res
+
+        # 1a-3. General CTKM overview (Q3) when no specific product matched and promo window is active
+        if (
+            needs["wants_promo"]
+            and not _has_explicit_sku
+            and not query_date_outside_promo
+            and not (pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None)
+            and not _pu_has_specific_entity
+            and not needs["wants_policy"]
+            and not needs["wants_wholesale"]
+            and not needs["wants_legal_entity"]
+            and not needs["wants_bank_transfer_details"]
+        ):
+            # Let multi-SKU comparison run first if >=2 SKUs explicitly appear in query
+            if len(self._extract_multi_sku_candidates(team_id, query, as_of_date=effective_as_of_date)) < 2:
+                ctkm_res = self._build_ctkm_overview_result(
+                    team_id=team_id,
+                    docs=docs,
+                    doc_sources=doc_sources,
+                    quoted_fact_lines=quoted_fact_lines,
+                    conflict_types=conflict_types,
+                    effective_as_of_date=effective_as_of_date,
+                    promo_name=promo_name,
+                    promo_vf=promo_vf,
+                    promo_vt=promo_vt,
+                    pol=pol,
+                )
+                if ctkm_res is not None:
+                    return ctkm_res
+
         # 1a. Customer-caused damage warranty policy question (e.g. Q12: dropped/torn seal)
         if needs["is_customer_caused_damage"] and docs:
             return DecisionResult(
@@ -1400,6 +1661,8 @@ class ResponseDecisionEngine:
                 needs["wants_policy"]
                 or needs["wants_wholesale"]
                 or needs["wants_bank_transfer"]
+                or needs["wants_promo"]
+                or needs["wants_company_info"]
                 or is_medical_audience_q
                 or has_concrete_criteria
                 or is_broad_consult
@@ -1897,6 +2160,251 @@ class ResponseDecisionEngine:
                 f"Dạ hiện {pol.brand_display_name} chưa có đủ thông tin xác nhận về nội dung này trong tài liệu. "
                 f"Anh/chị cho {pol.brand_display_name} xin phép chuyển nhân viên hỗ trợ kiểm tra và phản hồi chính xác giúp anh/chị nhé ạ."
             ),
+        )
+
+    def _build_catalog_overview_result(
+        self,
+        *,
+        team_id: str,
+        query: str,
+        doc_sources: list[str],
+        quoted_fact_lines: list[str],
+        conflict_types: list[str],
+        effective_as_of_date: str | None,
+        is_bare_price: bool,
+        pol: Any,
+    ) -> DecisionResult | None:
+        """Build grounded product line & retail price range overview from the catalog."""
+        try:
+            all_products = self.catalog.search_products(team_id, query="", limit=150)
+        except Exception:
+            all_products = []
+
+        finished = [
+            p for p in all_products
+            if str(p.get("product_kind") or "finished_product") != "raw_material"
+        ]
+        if not finished:
+            finished = list(all_products)
+
+        canonical_order = ("KhaNest", "DTNest", "Chè Yến", "Okinawa / Thạch", "Baby Joy")
+        grouped: dict[str, list[tuple[dict[str, Any], int]]] = {}
+        sources = set(doc_sources)
+
+        for p in finished:
+            line = str(p.get("product_line") or p.get("category") or "Sản phẩm khác").strip() or "Sản phẩm khác"
+            det = self.catalog.get_product_detail(team_id, str(p["id"]), as_of_date=effective_as_of_date)
+            if p.get("source_ref"):
+                sources.add(str(p["source_ref"]))
+            retail_vnd = 0
+            for pr_row in (det or {}).get("prices") or []:
+                if str(pr_row.get("price_type", "")).lower() == "retail_vat":
+                    retail_vnd = int(pr_row.get("amount_vnd", 0) or 0)
+                    break
+            if retail_vnd <= 0:
+                for pr_row in (det or {}).get("prices") or []:
+                    if "retail" in str(pr_row.get("price_type", "")).lower():
+                        retail_vnd = int(pr_row.get("amount_vnd", 0) or 0)
+                        break
+            grouped.setdefault(line, []).append((p, retail_vnd))
+
+        if not grouped:
+            q_ascii_fb = strip_vietnamese_accents(query or "").lower()
+            asks_b2b = any(k in q_ascii_fb for k in ("dich vu", "gia cong", "in logo", "oem", "si", "dai ly"))
+            bullets_empty = [
+                f"- Hiện {pol.brand_display_name} chưa tải đầy đủ bảng giá chi tiết cho phiên này.",
+            ]
+            if asks_b2b:
+                bullets_empty.append(
+                    f"- Dịch vụ gia công / in logo / mua sỉ & đại lý: vui lòng liên hệ PKD {pol.sales_hotline} để nhận báo giá theo số lượng."
+                )
+            reply_empty = "\n".join(
+                [
+                    f"Dạ anh/chị cho {pol.brand_display_name} hỏi mình đang quan tâm sản phẩm nào ạ?",
+                    *bullets_empty,
+                    f"Anh/chị có thể liên hệ nhanh PKD {pol.sales_hotline} để được báo giá chính xác nhé ạ.",
+                ]
+            )
+            return DecisionResult(
+                decision="ASK_CLARIFICATION",
+                reason="catalog_overview_grounded",
+                confidence=0.75,
+                verified_facts=bullets_empty + quoted_fact_lines,
+                missing_information=["tên sản phẩm hoặc dòng sản phẩm quan tâm"],
+                clarification_question=reply_empty,
+                source_refs=sorted(sources),
+                controlled_fallback_reply=reply_empty,
+                source_conflict_types=conflict_types,
+            )
+
+        ordered_lines = [ln for ln in canonical_order if ln in grouped] + [
+            ln for ln in sorted(grouped.keys()) if ln not in canonical_order
+        ]
+
+        facts: list[str] = [f"Tổng quan danh mục sản phẩm {pol.brand_display_name} (giá bán lẻ đã VAT):"]
+        bullets: list[str] = []
+        for ln in ordered_lines:
+            items = grouped[ln]
+            priced = [(p, v) for p, v in items if v > 0]
+            priced.sort(key=lambda x: x[1])
+            rep_names = [
+                str(p.get("name") or "").strip()
+                for p, _ in (priced[:2] if priced else items[:2])
+                if str(p.get("name") or "").strip()
+            ]
+            rep_text = ", ".join(rep_names)
+            if priced:
+                min_v = priced[0][1]
+                max_v = priced[-1][1]
+                price_range = f"{min_v:,}đ" if min_v == max_v else f"{min_v:,}đ – {max_v:,}đ"
+                facts.append(f"Dòng {ln} ({len(items)} mã) — Giá bán lẻ xác minh: {price_range}. Tiêu biểu: {rep_text}")
+                bullets.append(
+                    f"- {ln} ({len(items)} mã): giá từ {price_range} (tiêu biểu: {rep_text})"
+                    if not is_bare_price
+                    else f"- {ln}: giá từ {price_range}"
+                )
+            else:
+                facts.append(f"Dòng {ln} ({len(items)} mã) — Giá bán lẻ: liên hệ báo giá. Tiêu biểu: {rep_text}")
+                bullets.append(
+                    f"- {ln} ({len(items)} mã): liên hệ báo giá (tiêu biểu: {rep_text})"
+                    if not is_bare_price
+                    else f"- {ln}: liên hệ báo giá"
+                )
+
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        asks_services = any(
+            self._wb(k, q_ascii) for k in ("dich vu", "gia cong", "in logo", "oem", "si", "dai ly", "qua tang doanh nghiep")
+        )
+        if asks_services:
+            svc_line = f"Dịch vụ mua sỉ / đại lý / gia công / in logo: vui lòng liên hệ PKD {pol.sales_hotline} để nhận báo giá theo số lượng."
+            facts.append(svc_line)
+            bullets.append(f"- {svc_line}")
+
+        intro = (
+            f"Dạ anh/chị đang hỏi giá sản phẩm nào ạ? {pol.brand_display_name} gửi nhanh khung giá bán lẻ (đã VAT) theo từng dòng để mình dễ chọn:"
+            if is_bare_price
+            else f"Dạ {pol.brand_display_name} xin gửi tổng quan các dòng sản phẩm và mức giá bán lẻ (đã VAT) hiện có:"
+        )
+        outro = (
+            "Anh/chị nhắn tên sản phẩm hoặc dòng muốn xem để em báo giá chi tiết từng mã nhé ạ!"
+        )
+        return DecisionResult(
+            decision="ANSWER",
+            reason="catalog_overview_grounded",
+            confidence=0.92,
+            verified_facts=facts + quoted_fact_lines,
+            source_refs=sorted(sources),
+            controlled_fallback_reply="\n".join([intro, *bullets, outro]),
+            source_conflict_types=conflict_types,
+        )
+
+    def _build_ctkm_overview_result(
+        self,
+        *,
+        team_id: str,
+        docs: list[Any],
+        doc_sources: list[str],
+        quoted_fact_lines: list[str],
+        conflict_types: list[str],
+        effective_as_of_date: str | None,
+        promo_name: str,
+        promo_vf: str,
+        promo_vt: str,
+        pol: Any,
+    ) -> DecisionResult | None:
+        """Build grounded overview of active CTKM promotions and rules without off-topic FAQ noise."""
+        try:
+            all_products = self.catalog.search_products(team_id, query="", limit=150)
+        except Exception:
+            all_products = []
+
+        seen_promos: set[tuple[str, str]] = set()
+        promo_facts: list[str] = []
+        promo_bullets: list[str] = []
+        proactive_promos: list[dict[str, Any]] = []
+        sources = set(doc_sources)
+
+        for p in all_products:
+            det = self.catalog.get_product_detail(team_id, str(p["id"]), as_of_date=effective_as_of_date)
+            for pr in (det or {}).get("active_promotions") or []:
+                title = str(pr.get("title") or "").strip()
+                cond = str(pr.get("conditions") or pr.get("description") or "").strip()
+                vf = str(pr.get("valid_from") or promo_vf)
+                vt = str(pr.get("valid_to") or promo_vt)
+                key = (title.lower(), cond.lower())
+                if not title or key in seen_promos:
+                    continue
+                seen_promos.add(key)
+                if pr.get("source_ref"):
+                    sources.add(str(pr["source_ref"]))
+                pname = str(p.get("name") or "").strip()
+                psku = str(p.get("sku") or "").strip()
+                label = f"{pname} ({psku})" if psku else pname
+                promo_facts.append(
+                    f"Khuyến mãi còn hiệu lực: {label} — {title} — {cond} ({vf} đến {vt})"
+                )
+                promo_bullets.append(f"- {label}: {cond} ({title})")
+                proactive_promos.append(pr)
+
+        # Also extract relevant CTKM RAG snippets, strictly dropping shipping/privacy chunks
+        ctkm_re = re.compile(r"(?:ctkm|khuyen mai|mua\s+\d+(?:\s+\w+){0,3}\s+tang\s+\d+)")
+        rag_ctkm_facts: list[str] = []
+        for d in docs or []:
+            txt = str(getattr(d, "page_content", "") or "").strip()
+            if not txt:
+                continue
+            if self._is_off_topic_rag_chunk(txt, allow_ship=False, allow_privacy=False):
+                continue
+            t_ascii = strip_vietnamese_accents(txt).lower()
+            if ctkm_re.search(t_ascii):
+                rag_ctkm_facts.append(txt[:900])
+
+        vf_dmy = self._format_dmy(promo_vf)
+        vt_dmy = self._format_dmy(promo_vt)
+        rules_fact = (
+            f"Điều kiện áp dụng {promo_name} ({vf_dmy} – {vt_dmy}): "
+            "chỉ áp dụng cùng mã hàng, không cộng dồn khác mã; hiện chưa có chương trình thẻ thành viên."
+        )
+
+        if not promo_facts and not rag_ctkm_facts:
+            no_promo_reply = (
+                f"Dạ hiện trong danh mục đã xác minh chưa ghi nhận chương trình khuyến mãi đang mở riêng lẻ. "
+                f"Theo thông tin {promo_name} ({vf_dmy} – {vt_dmy}), ưu đãi chỉ áp dụng cùng mã hàng, không cộng dồn khác mã và hiện chưa có thẻ thành viên. "
+                f"Anh/chị vui lòng nhắn tên sản phẩm quan tâm hoặc liên hệ PKD {pol.sales_hotline} để được kiểm tra ưu đãi chính xác nhé ạ."
+            )
+            return DecisionResult(
+                decision="PARTIAL_ANSWER",
+                reason="ctkm_overview_grounded",
+                confidence=0.65,
+                verified_facts=[rules_fact] + quoted_fact_lines,
+                missing_information=["chi tiết CTKM đang áp dụng cho từng mã"],
+                source_refs=sorted(sources),
+                controlled_fallback_reply=no_promo_reply,
+                source_conflict_types=conflict_types,
+            )
+
+        reply_lines = [
+            f"Dạ {pol.brand_display_name} xin gửi thông tin {promo_name} hiện đang áp dụng ({vf_dmy} – {vt_dmy}):",
+        ]
+        if promo_bullets:
+            reply_lines.extend(promo_bullets[:6])
+            if len(promo_bullets) > 6:
+                reply_lines.append(f"- (Và {len(promo_bullets) - 6} mã khác trong {promo_name}; anh/chị nhắn mã cụ thể em kiểm tra ngay ạ.)")
+        else:
+            reply_lines.append(f"- {rag_ctkm_facts[0][:300]}")
+        reply_lines.append("- Điều kiện chung: áp dụng cùng mã hàng, không cộng dồn khác mã; hiện chưa có thẻ thành viên.")
+        reply_lines.append(
+            f"Anh/chị cần kiểm tra ưu đãi theo đúng số lượng hoặc mã sản phẩm nào thì nhắn em, hoặc liên hệ PKD {pol.sales_hotline} ạ!"
+        )
+        return DecisionResult(
+            decision="ANSWER",
+            reason="ctkm_overview_grounded",
+            confidence=0.92,
+            verified_facts=[*promo_facts, rules_fact, *rag_ctkm_facts[:2], *quoted_fact_lines],
+            source_refs=sorted(sources),
+            proactive_promotions=proactive_promos[:6],
+            controlled_fallback_reply="\n".join(reply_lines),
+            source_conflict_types=conflict_types,
         )
 
     def _build_safety_first_recommendation(

@@ -348,7 +348,24 @@ class ResponseGuardrail:
         # Check affirmative promo claims scoped locally (so "không cộng dồn" elsewhere
         # does NOT suppress detection of an unverified/fabricated promo claim!)
         pol = load_policy_rules()
-        has_verified_promo = "khuyen mai con hieu luc:" in facts_ascii
+        decision_reason = str(getattr(decision, "reason", "") or "").lower()
+        is_expired_or_conflict = any(
+            k in decision_reason for k in ("expired", "conflict", "pending_verification")
+        )
+        has_date_caveat = any(
+            k in facts_ascii
+            for k in ("khong the khang dinh con ap dung", "da het han", "chua den ngay ap dung")
+        )
+        has_verified_ctkm_block = (
+            not is_expired_or_conflict
+            and not has_date_caveat
+            and (
+                "ctkm t12/2026" in facts_ascii
+                or "chuong trinh khuyen mai thang 12/2026" in facts_ascii
+            )
+            and bool(re.search(r"\bmua\s+\d+\s+tang\s+\d+\b", facts_ascii))
+        )
+        has_verified_promo = ("khuyen mai con hieu luc:" in facts_ascii) or has_verified_ctkm_block
         has_verified_freeship = any(
             k in facts_ascii for k in ("freeship", "mien phi van chuyen", "mien phi ship")
         )
@@ -467,7 +484,7 @@ class ResponseGuardrail:
         return None
 
     @classmethod
-    def _check_conflicts(cls, reply: str, decision: "DecisionResult") -> tuple[str, str] | None:
+    def _check_conflicts(cls, reply: str, decision: "DecisionResult", query: str = "") -> tuple[str, str] | None:
         pol = load_policy_rules()
         ascii_lower = strip_vietnamese_accents(reply).lower()
         has_pending_disclaimer = any(
@@ -487,7 +504,21 @@ class ResponseGuardrail:
         # Legal entity conflict loaded from policy_config
         matched_entities = [le for le in pol.conflicting_legal_entities if le in ascii_lower]
         if matched_entities and not has_pending_disclaimer:
-            return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
+            q_ascii = strip_vietnamese_accents(query or "").lower()
+            asks_legal_entity = any(
+                k in q_ascii
+                for k in (
+                    "phap nhan", "ten cong ty", "giay phep", "loai hinh",
+                    "co phan", "tnhh", "quacert", "chuyen khoan", "stk",
+                    "vietcombank", "vietinbank",
+                )
+            )
+            conflict_types = {str(ct).lower() for ct in (getattr(decision, "source_conflict_types", None) or ())}
+            has_legal_conflict_flag = any(
+                k in ct for ct in conflict_types for k in ("legal_entity", "company")
+            )
+            if asks_legal_entity or has_legal_conflict_flag or len(matched_entities) >= 2:
+                return ("CONFLICT_LEGAL_ENTITY_ASSERTED", "Khẳng định tên pháp nhân đang có xung đột chờ xác minh.")
 
         return None
 
@@ -1049,6 +1080,28 @@ class ResponseGuardrail:
         if decision.verified_facts:
             safe_list = cls._sanitize_fallback_facts(list(decision.verified_facts))
             if safe_list:
+                # Filter off-topic FAQ chunks (e.g. ship hỏa tốc, Chính sách Bảo mật) unless all would be removed.
+                q_ascii_fb = strip_vietnamese_accents(query or "").lower()
+                wants_ship_fb = any(
+                    k in q_ascii_fb
+                    for k in ("ship", "freeship", "giao hang", "van chuyen", "cuoc", "hoa toc", "delivery", "shipping")
+                )
+                wants_privacy_fb = any(
+                    k in q_ascii_fb
+                    for k in (
+                        "bao mat", "rieng tu", "du lieu ca nhan", "thong tin ca nhan",
+                        "xoa thong tin", "xoa du lieu", "privacy", "huy nhan tin",
+                    )
+                )
+                filtered_safe = [
+                    f for f in safe_list
+                    if not (
+                        (not wants_ship_fb and any(k in strip_vietnamese_accents(f).lower() for k in ("ship hoa toc", "giao hoa toc", "giao hang hoa toc")))
+                        or (not wants_privacy_fb and "chinh sach bao mat" in strip_vietnamese_accents(f).lower())
+                    )
+                ]
+                if filtered_safe:
+                    safe_list = filtered_safe
                 # Summarize strictly verified facts without fabricated additions or sensitive leaks.
                 prod_fact_count = sum(1 for f in safe_list if f.strip().startswith("Sản phẩm:"))
                 if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
@@ -1141,7 +1194,7 @@ class ResponseGuardrail:
             cls._check_sensitive_bank_info(text),
             cls._check_prices(text, decision, query=query),
             cls._check_promotions(text, decision, query=query),
-            cls._check_conflicts(text, decision),
+            cls._check_conflicts(text, decision, query=query),
             cls._check_verified_facts(text, decision, query),
             cls._check_return_exception_claims(text, query),
             cls._check_medical_claims(text, query=query),

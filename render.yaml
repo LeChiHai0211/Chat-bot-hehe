@@ -75,7 +75,7 @@ services:
       - key: MESSENGER_APP_SECRET
         sync: false
       - key: ENABLE_GOOGLE_SHEET
-        value: "false"
+        value: "true"
       - key: GOOGLE_SHEET_ID
         sync: false
       - key: GOOGLE_CREDENTIALS_JSON

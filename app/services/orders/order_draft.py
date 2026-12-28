@@ -359,6 +359,23 @@ class OrderDraftService:
                 if updated_item is not None:
                     safe_patch["items"] = [updated_item]
 
+        incoming_unit_price = safe_patch.get("unit_price")
+        prev_unit_price = prev_payload.get("unit_price")
+        if (
+            "items" not in safe_patch
+            and isinstance(incoming_unit_price, (int, float))
+            and not isinstance(incoming_unit_price, bool)
+            and int(incoming_unit_price) > 0
+            and prev_unit_price in (None, 0, "")
+        ):
+            prev_items = prev_payload.get("items")
+            if isinstance(prev_items, list) and len(prev_items) == 1 and isinstance(prev_items[0], dict):
+                item0 = _normalize_cart_item(prev_items[0])
+                if item0 is not None and int(item0.get("unit_price", 0) or 0) == 0:
+                    item0["unit_price"] = int(incoming_unit_price)
+                    item0["subtotal"] = int(item0.get("quantity", 0) or 0) * int(incoming_unit_price)
+                    safe_patch["items"] = [item0]
+
         if "address_components" in patch and isinstance(patch["address_components"], dict):
             merged_comp = self.merge_address_components(
                 prev_payload.get("address_components") if isinstance(prev_payload.get("address_components"), dict) else {},
@@ -876,6 +893,7 @@ class OrderDraftService:
         address = str(draft_payload.get("address", "") or "Chưa có").strip()
         payment = str(draft_payload.get("payment_method", "") or "Chưa chọn").strip()
 
+        no_verified_price = unit_price <= 0 and subtotal <= 0 and total_amount <= 0
         if len(items) >= 2:
             item_lines = []
             for it in items:
@@ -891,10 +909,20 @@ class OrderDraftService:
                 "Dạ em xin tóm tắt thông tin đơn hàng của anh/chị:",
                 "1. Danh sách sản phẩm:\n" + "\n".join(item_lines),
                 f"2. Tổng số lượng mua: {qty}" + (f" (Tặng: {gift_qty}, Tổng nhận: {total_delivered})" if gift_qty > 0 else ""),
-                f"3. Tạm tính: {subtotal:,}đ"
-                + (f" | Giảm giá: {discount:,}đ" if discount > 0 else "")
-                + (f" | Phí ship: {shipping_fee:,}đ" if shipping_fee > 0 else ""),
-                f"4. Tổng thanh toán: {total_amount:,}đ",
+                (
+                    "3. Tạm tính: Theo báo giá xác minh"
+                    if no_verified_price
+                    else (
+                        f"3. Tạm tính: {subtotal:,}đ"
+                        + (f" | Giảm giá: {discount:,}đ" if discount > 0 else "")
+                        + (f" | Phí ship: {shipping_fee:,}đ" if shipping_fee > 0 else "")
+                    )
+                ),
+                (
+                    "4. Tổng thanh toán: Theo báo giá xác minh"
+                    if no_verified_price
+                    else f"4. Tổng thanh toán: {total_amount:,}đ"
+                ),
                 f"5. Người nhận: {name} - SĐT: {phone}",
                 f"6. Địa chỉ giao hàng: {address}",
                 f"7. Thanh toán: {payment}",
@@ -906,10 +934,20 @@ class OrderDraftService:
             f"1. Sản phẩm: {prod}",
             f"2. Số lượng mua: {qty}" + (f" (Tặng: {gift_qty}, Tổng nhận: {total_delivered})" if gift_qty > 0 else ""),
             f"3. Đơn giá: {unit_price:,}đ" if unit_price > 0 else "3. Đơn giá: Theo báo giá xác minh",
-            f"4. Tạm tính: {subtotal:,}đ"
-            + (f" | Giảm giá: {discount:,}đ" if discount > 0 else "")
-            + (f" | Phí ship: {shipping_fee:,}đ" if shipping_fee > 0 else ""),
-            f"5. Tổng thanh toán: {total_amount:,}đ",
+            (
+                "4. Tạm tính: Theo báo giá xác minh"
+                if no_verified_price
+                else (
+                    f"4. Tạm tính: {subtotal:,}đ"
+                    + (f" | Giảm giá: {discount:,}đ" if discount > 0 else "")
+                    + (f" | Phí ship: {shipping_fee:,}đ" if shipping_fee > 0 else "")
+                )
+            ),
+            (
+                "5. Tổng thanh toán: Theo báo giá xác minh"
+                if no_verified_price
+                else f"5. Tổng thanh toán: {total_amount:,}đ"
+            ),
             f"6. Người nhận: {name} - SĐT: {phone}",
             f"7. Địa chỉ giao hàng: {address}",
             f"8. Thanh toán: {payment}",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -258,12 +259,21 @@ def public_widget_chat(
         )
 
     chat_service: ChatService = request.app.state.chat_service
-    chat_resp = chat_service.chat(
-        team_id=resolved_team_id,
-        user_id=payload.user_id,
-        conversation_id=payload.conversation_id,
-        question=payload.question,
-    )
+    chat_kwargs = {
+        "team_id": resolved_team_id,
+        "user_id": payload.user_id,
+        "conversation_id": payload.conversation_id,
+        "question": payload.question,
+    }
+    try:
+        sig = inspect.signature(chat_service.chat)
+        if "channel" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            chat_kwargs["channel"] = "Widget"
+    except (TypeError, ValueError):
+        pass
+    chat_resp = chat_service.chat(**chat_kwargs)
     token_service: VisitorSessionTokenService = request.app.state.visitor_token_service
     signed_token = token_service.issue_token(
         team_id=resolved_team_id,
