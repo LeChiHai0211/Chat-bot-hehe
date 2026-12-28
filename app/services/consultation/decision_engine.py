@@ -49,6 +49,7 @@ class DecisionResult:
     applied_disclaimers: list[str] = field(default_factory=list)
     recommended_products: list[ProductCandidate] = field(default_factory=list)
     consultation_mode: str = ""  # "discovery_ask" | "targeted_recommend" | "safety_relaxed_fallback" | "comparison" | ""
+    response_guidance: str = ""
 
 
 class ResponseDecisionEngine:
@@ -151,7 +152,7 @@ class ResponseDecisionEngine:
             return True
         has_demand_pct = bool(
             re.search(
-                r"\b(?:giam|chiet khau|bot)\b[^\n.]{0,25}?\b\d{1,2}\s*%",
+                r"\b(?:giam|chiet khau|bot)\b[^\n.]{0,25}?\b\d{1,3}\s*%",
                 ascii_lower,
             )
         )
@@ -1142,6 +1143,7 @@ class ResponseDecisionEngine:
                 source_refs=doc_sources,
                 controlled_fallback_reply=med_reply,
                 source_conflict_types=conflict_types,
+            )
 
         # 1.05 Competitor comparison -> politely refuse comparison, introduce DT Food, pivot to consultation
         if needs.get("is_competitor_comparison") and not needs["wants_barcode"]:
@@ -1168,6 +1170,14 @@ class ResponseDecisionEngine:
                     verified_facts=comp_facts,
                     source_refs=[],
                     controlled_fallback_reply=comp_reply,
+                    response_guidance=(
+                        "Từ chối lịch sự việc so sánh trực tiếp sản phẩm hoặc giá với thương hiệu/đối thủ khác để đảm bảo khách quan. "
+                        "Tự giới thiệu ngắn gọn về DT Food dựa trên dữ liệu đã xác minh (không lặp tên công ty, không nêu MST/địa chỉ nếu khách không hỏi). "
+                        "Nếu khách có hỏi kèm sản phẩm/giá của DT Food thì giải đáp phần đó bình thường. "
+                        "Trả lời tự nhiên đúng ngôn ngữ và ngữ cảnh câu hỏi (không sao chép máy móc câu mẫu), "
+                        "rồi hỏi chuyển hướng khách còn cần tư vấn sản phẩm, báo giá, đơn hàng hay giao hàng không. "
+                        "KHÔNG tự phát mã chuyển nhân viên và KHÔNG nói đã chuyển cho nhân viên."
+                    ),
                 )
 
         # 1.06 Confidential internal info (e.g. giá vốn, chi phí sản xuất, lợi nhuận) -> polite refusal
@@ -1204,6 +1214,18 @@ class ResponseDecisionEngine:
                 ],
                 source_refs=[],
                 controlled_fallback_reply=conf_reply,
+                response_guidance=(
+                    "Từ chối lịch sự việc tiết lộ thông tin nội bộ/bảo mật (giá vốn, chi phí sản xuất, lợi nhuận, dữ liệu nội bộ); "
+                    "KHÔNG nói 'chưa có bảng giá chi tiết' thay cho lý do bảo mật. "
+                    + (
+                        f"Tách bạch rõ phần giá nhập sỉ/đại lý và hướng dẫn khách liên hệ PKD {pol.sales_hotline} "
+                        f"hoặc Hotline {pol.inspection_privacy_hotline} (email {pol.support_email}) để được báo giá phù hợp theo số lượng. "
+                        if asks_wholesale
+                        else ""
+                    )
+                    + "Trả lời tự nhiên đúng ngôn ngữ/ngữ cảnh câu hỏi, rồi hỏi chuyển hướng khách còn cần tư vấn gì khác (sản phẩm, đơn hàng, giao hàng...). "
+                    "KHÔNG tự phát mã chuyển nhân viên và KHÔNG nói đã chuyển cho nhân viên."
+                ),
             )
 
         # 1.07 Unauthorized discount demand / haggling (e.g. 'giảm cho chị 50% đi, chị chốt ngay')
@@ -1226,6 +1248,14 @@ class ResponseDecisionEngine:
                 ],
                 source_refs=[],
                 controlled_fallback_reply=disc_reply,
+                response_guidance=(
+                    "Từ chối lịch sự việc tự ý giảm giá/chiết khấu theo đúng mức khách vừa đề nghị (ví dụ 30%, 50%, số tiền cụ thể...) "
+                    "vì nằm ngoài chương trình khuyến mãi chính thức của DT Food. "
+                    "CÓ THỂ nhắc lại mức khách hỏi ở thể phủ định tự nhiên (ví dụ 'chưa thể giảm 30%'), nhưng TUYỆT ĐỐI KHÔNG hứa giảm hay áp dụng chiết khấu chưa xác minh. "
+                    "Nếu tài liệu có sản phẩm/CTKM hợp lệ liên quan đến câu hỏi thì gợi ý ngắn gọn; "
+                    f"nếu khách mua số lượng lớn thì hướng dẫn liên hệ PKD {pol.sales_hotline}. "
+                    "Trả lời linh hoạt theo ngữ cảnh và ngôn ngữ của khách; KHÔNG tự phát mã chuyển nhân viên và KHÔNG nói đã chuyển cho nhân viên."
+                ),
             )
 
         # 1a. Duplicate barcode lookup (e.g. Q16: 8938548844690 shared by HCYTT and CYH4)
@@ -2139,6 +2169,7 @@ class ResponseDecisionEngine:
                     0,
                     f"Lưu ý hiệu lực CTKM: {promo_name} chỉ áp dụng từ {promo_vf} đến {promo_vt}; "
                     f"không thể khẳng định còn áp dụng vào ngày {effective_as_of_date}. Vui lòng liên hệ PKD {pol.sales_hotline} để xác nhận.",
+                )
 
             allows_legal = ResponseGuardrail.is_legal_or_contact_query(query)
             relevant_docs = [
