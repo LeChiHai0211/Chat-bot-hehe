@@ -292,10 +292,13 @@ class ResponseGuardrail:
 
         pol = load_policy_rules()
         verified_prices = cls._extract_verified_prices(decision.verified_facts)
-        # Allow policy Freeship threshold when shipping/threshold/freeship is discussed
+        # Allow policy Freeship threshold when shipping/threshold/freeship or order slot filling is discussed
         r_ascii = strip_vietnamese_accents(reply or "").lower()
         q_ascii = strip_vietnamese_accents(query or "").lower()
-        if any(k in r_ascii or k in q_ascii for k in ("freeship", "fs", "mien phi ship", "van chuyen", "giao hang", "dat nguong")):
+        if decision.reason == "order_slot_filling_in_progress" or any(
+            k in r_ascii or k in q_ascii
+            for k in ("freeship", "fs", "mien phi ship", "van chuyen", "giao hang", "dat nguong")
+        ):
             verified_prices.add(pol.freeship_threshold_vnd)
 
         if not verified_prices:
@@ -391,7 +394,18 @@ class ResponseGuardrail:
             )
             and bool(re.search(r"\bmua\s+\d+\s+tang\s+\d+\b", facts_ascii))
         )
-        has_verified_promo = ("khuyen mai con hieu luc:" in facts_ascii) or has_verified_ctkm_block
+        has_verified_rag_btg = (
+            decision_reason == "grounded_in_rag_docs"
+            and not is_expired_or_conflict
+            and not has_date_caveat
+            and bool(re.search(r"\b(?:ctkm|khuyen mai|uu dai)\b", facts_ascii))
+            and bool(re.search(r"\bmua\s+\d+\s+tang\s+\d+\b", facts_ascii))
+        )
+        has_verified_promo = (
+            ("khuyen mai con hieu luc:" in facts_ascii)
+            or has_verified_ctkm_block
+            or has_verified_rag_btg
+        )
         has_verified_freeship = any(
             k in facts_ascii for k in ("freeship", "mien phi van chuyen", "mien phi ship")
         )
@@ -417,6 +431,13 @@ class ResponseGuardrail:
                         continue
                 if not has_verified_promo:
                     return ("UNVERIFIED_PROMOTION", "Khẳng định khuyến mãi khi chưa có CTKM xác minh còn hiệu lực.")
+                if (
+                    has_verified_rag_btg
+                    and not ("khuyen mai con hieu luc:" in facts_ascii or has_verified_ctkm_block)
+                    and pat in {r"\bgiam gia\b", r"\bchiet khau\b"}
+                    and not re.search(pat, facts_ascii)
+                ):
+                    return ("UNVERIFIED_PROMOTION", "Khẳng định giảm giá/chiết khấu không có trong dữ liệu đã xác minh.")
 
         if has_verified_promo:
             for m in re.finditer(r"\bmua\s+(\d+)\s+tang\s+(\d+)\b", promo_scan_text):
@@ -1140,22 +1161,61 @@ class ResponseGuardrail:
         return filtered
 
     @classmethod
-    def _sanitize_fallback_facts(cls, verified_facts: list[str]) -> list[str]:
-        """Strip internal spreadsheet headers and sensitive bank account lines before surfacing facts."""
+    def _sanitize_fallback_facts(
+        cls,
+        verified_facts: list[str],
+        *,
+        query: str = "",
+    ) -> list[str]:
+        """Strip internal spreadsheet headers, off-topic raw-nest FAQs, and sensitive bank lines."""
         internal_prefixes = (
             "sheet:", "stt:", "cau hoi khach hang:", "chu de:",
             "danh dau cau bay:", "loai cau bay:", "ghi chu xu ly:",
             "ma noi bo",
         )
         internal_id_re = re.compile(r"\b(?:HO-\d{8}-[A-Z0-9]+|DRF-[A-Z0-9]+)\b", flags=re.IGNORECASE)
+        faq_q_prefix_re = re.compile(
+            r"^(?:ben minh|shop|cong ty|cua hang|dt\s*food)\s+co\s+(?:ban|kinh doanh|ho tro|giao|ship)\b[^?\n]*\?\s*$",
+            flags=re.IGNORECASE,
+        )
+        q_ascii = strip_vietnamese_accents(query or "").lower()
+        wants_raw_nest = bool(
+            not q_ascii
+            or any(k in q_ascii for k in ("yen to", "yen tho", "to kho", "to yen", "tinh che"))
+        )
         sanitized: list[str] = []
         for raw_fact in verified_facts or []:
             fact = str(raw_fact or "").strip()
             if not fact:
                 continue
+            fact_ascii = strip_vietnamese_accents(fact).lower()
+            if (
+                not wants_raw_nest
+                and any(
+                    k in fact_ascii
+                    for k in ("yen to kho", "yen tho", "to yen tho", "to yen kho", "tinh che")
+                )
+                and "che yen" not in fact_ascii
+            ):
+                continue
             # Extract clean answer body from raw FAQ sheet rows when present
             if "Câu trả lời:" in fact and ("Sheet:" in fact or "Đánh dấu câu bẫy:" in fact):
                 fact = fact.split("Câu trả lời:", 1)[1].strip()
+            # Also strip a leading FAQ question sentence/line when answer text follows it
+            if "?" in fact:
+                lines_raw = [ln for ln in fact.splitlines() if ln.strip()]
+                if len(lines_raw) > 1 and faq_q_prefix_re.match(
+                    strip_vietnamese_accents(lines_raw[0].strip())
+                ):
+                    fact = "\n".join(lines_raw[1:]).strip()
+                else:
+                    m_lead_q = re.match(
+                        r"^(?:bên mình|shop|công ty|cửa hàng|dt\s*food)\s+có\s+(?:bán|kinh doanh|hỗ trợ|giao|ship)[^?\n]{1,140}\?\s*",
+                        fact,
+                        flags=re.IGNORECASE,
+                    )
+                    if m_lead_q and fact[m_lead_q.end() :].strip():
+                        fact = fact[m_lead_q.end() :].strip()
             clean_lines: list[str] = []
             for line in fact.splitlines():
                 stripped = line.strip()
@@ -1234,19 +1294,37 @@ class ResponseGuardrail:
                         "xoa thong tin", "xoa du lieu", "privacy", "huy nhan tin",
                     )
                 )
-                filtered_safe = [
-                    f for f in safe_list
-                    if not (
-                        (not wants_ship_fb and any(k in strip_vietnamese_accents(f).lower() for k in ("ship hoa toc", "giao hoa toc", "giao hang hoa toc")))
-                        or (not wants_privacy_fb and "chinh sach bao mat" in strip_vietnamese_accents(f).lower())
-                    )
-                ]
-                if filtered_safe:
-                    safe_list = filtered_safe
+            )
+            wants_raw_nest_fb = any(
+                k in q_ascii_fb
+                for k in ("yen to", "yen tho", "to kho", "to yen", "tinh che")
+            )
+            filtered_raw = []
+            for f in raw_facts:
+                f_ascii = strip_vietnamese_accents(f).lower()
+                if not wants_ship_fb and any(
+                    k in f_ascii for k in ("ship hoa toc", "giao hoa toc", "giao hang hoa toc")
+                ):
+                    continue
+                if not wants_privacy_fb and "chinh sach bao mat" in f_ascii:
+                    continue
+                if (
+                    not wants_raw_nest_fb
+                    and any(k in f_ascii for k in ("yen to kho", "yen tho", "to yen tho", "to yen kho", "tinh che"))
+                    and "che yen" not in f_ascii
+                ):
+                    continue
+                filtered_raw.append(f)
+            if filtered_raw:
+                raw_facts = filtered_raw
+            safe_list = cls._sanitize_fallback_facts(raw_facts, query=query)
+            if safe_list:
                 # Summarize strictly verified facts without fabricated additions or sensitive leaks.
                 prod_fact_count = sum(1 for f in safe_list if f.strip().startswith("Sản phẩm:"))
                 if decision.reason == "multi_product_promo_or_comparison" or prod_fact_count >= 2:
                     selected = list(safe_list[:12])
+                elif decision.reason == "grounded_in_rag_docs":
+                    selected = list(safe_list[:5])
                 else:
                     selected = list(safe_list[:3])
                     for f in safe_list[3:]:

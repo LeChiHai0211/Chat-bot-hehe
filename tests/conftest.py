@@ -691,6 +691,119 @@ def seed_canonical_dtfood_db(db: Any, *, team_id: str = "dtfood") -> None:
         source_ref="seed:dtfood_ctkm",
     )
 
+    # Chè Yến single cups & 2-cup box
+    p_cynv = cat.upsert_product(
+        team_id=team_id,
+        sku="CYNV",
+        barcode="8938548844676",
+        name="Chè Yến Ngũ Vị 140ml",
+        category="Chè yến cao cấp",
+        product_kind="finished_product",
+        product_line="Chè Yến",
+        spec_unit="45 chén/thùng",
+        description=(
+            "Chè Yến Ngũ Vị 140ml (12g sợi yến tươi, đường phèn, rong nho 3g, táo đỏ 3g, "
+            "long nhãn 1.1g, hạt sen 0.5g, kỷ tử 0.4g). Mở nắp dùng ngay, ngon hơn khi ăn lạnh. "
+            "Phù hợp người cao tuổi, người cần bồi bổ sức khỏe."
+        ),
+        attributes={
+            "package_form": "chén",
+            "volume_ml": "140ml",
+            "target_audience": "bồi bổ / mới ốm dậy, người lớn tuổi",
+        },
+        aliases=["chè yến ngũ vị", "chè yến ngũ vị 140ml", "ngũ vị", "CYNV"],
+        source_ref="seed:dtfood_catalog",
+        bump_version=False,
+    )
+    cat.upsert_price_rule(
+        team_id=team_id, product_id=p_cynv, price_type="retail_vat", spec_unit="chén",
+        amount_vnd=110_000, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_price_rule(
+        team_id=team_id, product_id=p_cynv, price_type="retail_ex_vat", spec_unit="chén",
+        amount_vnd=101_852, vat_included=False, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_promotion(
+        team_id=team_id,
+        title="CTKM T12/2026 - CYNV",
+        description="Mua 7 tặng 1 cùng mã.",
+        product_id=p_cynv,
+        conditions="Mua 7 tặng 1 cùng mã",
+        valid_from="2026-12-01",
+        valid_to="2026-12-31",
+        source_ref="seed:dtfood_ctkm",
+    )
+
+    p_cyrn = cat.upsert_product(
+        team_id=team_id,
+        sku="CYRN",
+        barcode="8938548844683",
+        name="Chè Yến Rong Nho 140ml",
+        category="Chè yến cao cấp",
+        product_kind="finished_product",
+        product_line="Chè Yến",
+        spec_unit="45 chén/thùng",
+        description=(
+            "Chè Yến Rong Nho 140ml (12g sợi yến tươi, 12g rong nho tươi, đường phèn). "
+            "Dùng trực tiếp, ngon nhất khi dùng lạnh."
+        ),
+        attributes={"package_form": "chén", "volume_ml": "140ml"},
+        aliases=["chè yến rong nho", "chè yến rong nho 140ml", "CYRN"],
+        source_ref="seed:dtfood_catalog",
+        bump_version=False,
+    )
+    cat.upsert_price_rule(
+        team_id=team_id, product_id=p_cyrn, price_type="retail_vat", spec_unit="chén",
+        amount_vnd=110_000, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_price_rule(
+        team_id=team_id, product_id=p_cyrn, price_type="retail_ex_vat", spec_unit="chén",
+        amount_vnd=101_852, vat_included=False, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_promotion(
+        team_id=team_id,
+        title="CTKM T12/2026 - CYRN",
+        description="Mua 7 tặng 1 cùng mã.",
+        product_id=p_cyrn,
+        conditions="Mua 7 tặng 1 cùng mã",
+        valid_from="2026-12-01",
+        valid_to="2026-12-31",
+        source_ref="seed:dtfood_ctkm",
+    )
+
+    p_cyh2 = cat.upsert_product(
+        team_id=team_id,
+        sku="CYH2",
+        name="Hộp Chè Yến Cao Cấp 2 chén",
+        category="Chè yến cao cấp",
+        product_kind="finished_product",
+        product_line="Chè Yến",
+        spec_unit="12 hộp/thùng",
+        description="Hộp Chè Yến Cao Cấp 2 chén 140ml sang trọng thích hợp làm quà biếu.",
+        attributes={"package_form": "hộp", "volume_ml": "140ml", "pack_count": "2", "tier": "cao cấp", "gift_worthy": "true"},
+        aliases=["hộp chè yến 2 chén", "chè yến hộp 2 chén", "CYH2"],
+        source_ref="seed:dtfood_catalog",
+        bump_version=False,
+    )
+    cat.upsert_price_rule(
+        team_id=team_id, product_id=p_cyh2, price_type="retail_vat", spec_unit="hộp",
+        amount_vnd=250_000, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_price_rule(
+        team_id=team_id, product_id=p_cyh2, price_type="retail_ex_vat", spec_unit="hộp",
+        amount_vnd=231_481, vat_included=False, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_promotion(
+        team_id=team_id,
+        title="CTKM T12/2026 - CYH2",
+        description="Mua 5 tặng 1 cùng mã.",
+        product_id=p_cyh2,
+        conditions="Mua 5 tặng 1 cùng mã",
+        valid_from="2026-12-01",
+        valid_to="2026-12-31",
+        source_ref="seed:dtfood_ctkm",
+    )
+
     # Duplicate barcode 8938548844690 (HCYTT vs CYH4)
     p_hcytt = cat.upsert_product(
         team_id=team_id,
@@ -702,7 +815,7 @@ def seed_canonical_dtfood_db(db: Any, *, team_id: str = "dtfood") -> None:
         product_line="Chè Yến",
         spec_unit="6 Hộp/Thùng",
         description="Chè yến cao cấp hộp quà sang trọng thích hợp làm quà tặng Tết, biếu sếp.",
-        attributes={"package_form": "hộp quà", "tier": "cao cấp", "gift_worthy": "true"},
+        attributes={"package_form": "hộp", "tier": "cao cấp", "gift_worthy": "true"},
         aliases=["chè yến thịnh vượng", "HCYTT"],
         source_ref="seed:dtfood_catalog",
         bump_version=False,
@@ -714,6 +827,16 @@ def seed_canonical_dtfood_db(db: Any, *, team_id: str = "dtfood") -> None:
     cat.upsert_price_rule(
         team_id=team_id, product_id=p_hcytt, price_type="case_vat", spec_unit="6 Hộp/Thùng",
         amount_vnd=3_600_000, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_promotion(
+        team_id=team_id,
+        title="CTKM T12/2026 - HCYTT",
+        description="Mua 5 tặng 1 cùng mã.",
+        product_id=p_hcytt,
+        conditions="Mua 5 tặng 1 cùng mã",
+        valid_from="2026-12-01",
+        valid_to="2026-12-31",
+        source_ref="seed:dtfood_ctkm",
     )
 
     p_cyh4 = cat.upsert_product(
@@ -738,6 +861,16 @@ def seed_canonical_dtfood_db(db: Any, *, team_id: str = "dtfood") -> None:
     cat.upsert_price_rule(
         team_id=team_id, product_id=p_cyh4, price_type="case_vat", spec_unit="6 Hộp/Thùng",
         amount_vnd=2_880_000, valid_from=None, valid_to=None, source_ref="seed:dtfood_price",
+    )
+    cat.upsert_promotion(
+        team_id=team_id,
+        title="CTKM T12/2026 - CYH4",
+        description="Mua 5 tặng 1 cùng mã.",
+        product_id=p_cyh4,
+        conditions="Mua 5 tặng 1 cùng mã",
+        valid_from="2026-12-01",
+        valid_to="2026-12-31",
+        source_ref="seed:dtfood_ctkm",
     )
 
     cat.upsert_product(

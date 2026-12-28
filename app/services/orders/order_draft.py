@@ -67,6 +67,8 @@ def _sync_top_level_from_items(
             total_sub = sum(int(it.get("subtotal", 0) or 0) for it in norm_items)
             payload["product_id"] = str(norm_items[0].get("product_id") or "")
             payload["product_name"] = _format_items_product_name(norm_items)
+            if len(norm_items) == 1 and norm_items[0].get("sku") and not payload.get("sku"):
+                payload["sku"] = str(norm_items[0]["sku"])
             payload["quantity"] = total_qty
             if "unit_price" in cleared:
                 payload.pop("unit_price", None)
@@ -97,6 +99,7 @@ def _sync_top_level_from_items(
                 "product_name": payload.get("product_name", ""),
                 "quantity": int(payload.get("quantity", 0) or 0),
                 "unit_price": int(payload.get("unit_price", 0) or 0),
+                "sku": str(payload.get("sku") or "").strip(),
             }
         )
         if single is not None:
@@ -354,6 +357,11 @@ class OrderDraftService:
                             if "unit_price" in safe_patch
                             else (0 if sku_or_name_changed else prev_payload.get("unit_price", 0))
                         ),
+                        "sku": (
+                            safe_patch["sku"]
+                            if "sku" in safe_patch
+                            else ("" if sku_or_name_changed else str(prev_payload.get("sku") or ""))
+                        ),
                     }
                 )
                 if updated_item is not None:
@@ -394,9 +402,14 @@ class OrderDraftService:
                     if road_low not in prev_addr.lower():
                         safe_patch["address"] = f"{road_label}, {prev_addr}"
                 else:
-                    built = self.format_address_from_components(merged_comp)
-                    if built:
-                        safe_patch["address"] = built
+                    has_sub_province_detail = any(
+                        str(merged_comp.get(k, "") or "").strip()
+                        for k in ("house_number", "road_hint", "hamlet", "detail", "ward", "district")
+                    )
+                    if has_sub_province_detail:
+                        built = self.format_address_from_components(merged_comp)
+                        if built:
+                            safe_patch["address"] = built
 
         fields_to_clear: set[str] | None = None
         if product_field_changed:
@@ -427,6 +440,7 @@ class OrderDraftService:
                     "product_name": payload.get("product_name", ""),
                     "quantity": int(payload.get("quantity", 0) or 0),
                     "unit_price": int(payload.get("unit_price", 0) or 0),
+                    "sku": str(payload.get("sku") or "").strip(),
                 }
             )
             return [single] if single is not None else []
@@ -890,7 +904,19 @@ class OrderDraftService:
         total_amount = int(draft_payload.get("total_amount", max(0, subtotal - discount + shipping_fee)) or 0)
         name = str(draft_payload.get("customer_name", "") or "Chưa có").strip()
         phone = str(draft_payload.get("phone", "") or "Chưa có").strip()
-        address = str(draft_payload.get("address", "") or "Chưa có").strip()
+        raw_address = str(draft_payload.get("address", "") or "").strip()
+        addr_comps = (
+            draft_payload.get("address_components")
+            if isinstance(draft_payload.get("address_components"), dict)
+            else {}
+        )
+        saved_province = str(addr_comps.get("province", "") or "").strip()
+        if raw_address:
+            address = raw_address
+        elif saved_province:
+            address = f"{saved_province} (cần bổ sung số nhà/đường/thôn, phường/xã, quận/huyện)"
+        else:
+            address = "Chưa có"
         payment = str(draft_payload.get("payment_method", "") or "Chưa chọn").strip()
 
         no_verified_price = unit_price <= 0 and subtotal <= 0 and total_amount <= 0

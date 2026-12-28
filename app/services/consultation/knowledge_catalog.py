@@ -224,12 +224,21 @@ def normalize_retail_spec_unit(
     m_jars = re.search(r"(\d+)\s*h[ũu]\b", name_l)
     jar_suffix = f" {m_jars.group(1)} hũ" if m_jars else ""
 
+    if sku_u in {"CYNV", "CYRN"}:
+        return "chén"
+    if sku_u in {"CYH2", "CYH4", "HCYTT"}:
+        return "hộp"
     if "lốc" in name_l or re.search(r"L\d+$", sku_u):
         return f"lốc{jar_suffix}".strip()
     if "hộp quà" in name_l or sku_u.endswith("HQ"):
         return f"hộp quà{jar_suffix}".strip()
     if "khay" in name_l or re.search(r"C\d*$", sku_u):
         return f"khay{jar_suffix}".strip()
+    if "chè yến" in name_l:
+        if "hộp" in raw.lower() or "hộp" in name_l:
+            return "hộp"
+        if "chén" in raw.lower():
+            return "chén"
     return raw
 
 
@@ -831,6 +840,14 @@ class KnowledgeCatalogService:
         col_name_sku = col_map.get("Tên sản phẩm & Mã SKU", "")
         col_spec_price = col_map.get("Quy cách & Giá niêm yết", "")
         col_ingredients = col_map.get("Thành phần chính chi tiết", "")
+        col_promo = next(
+            (
+                v
+                for k, v in col_map.items()
+                if k.lower().startswith("khuyến mãi") or "ctkm" in k.lower()
+            ),
+            "",
+        )
         if not col_name_sku:
             return False
 
@@ -983,6 +1000,24 @@ class KnowledgeCatalogService:
                         source_ref=source,
                     )
                     stats["prices_processed"] += 1
+                if (
+                    col_promo
+                    and col_promo not in {"—", "-", "Không", "Không áp dụng"}
+                    and "mã bổ sung" not in col_promo.lower()
+                    and "chưa có trong bảng" not in col_promo.lower()
+                ):
+                    promo_title = f"CTKM T12/2026 - {t_sku or t_name}"
+                    self.upsert_promotion(
+                        team_id=team_id,
+                        title=promo_title,
+                        description=col_promo,
+                        product_id=pid,
+                        conditions=col_promo,
+                        valid_from="2026-12-01",
+                        valid_to="2026-12-31",
+                        source_ref=source,
+                    )
+                    stats["promotions_processed"] = stats.get("promotions_processed", 0) + 1
 
         return processed_any
 

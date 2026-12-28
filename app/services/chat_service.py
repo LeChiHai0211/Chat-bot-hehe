@@ -338,9 +338,365 @@ _ADDR_STOP_LABELS = (
 
 _BAD_NAME_LABELS = frozenset({
     "so dien thoai", "dien thoai", "sdt", "dt", "so", "sđt", "lien he",
-    "goi", "dia chi", "dia chi giao hang", "nguoi nhan", "ho ten", "ten",
-    "toi", "em", "anh", "chi", "minh", "gui", "ship", "giao", "cho",
+    "goi", "goi so", "anh goi", "dia chi", "dia chi giao hang", "nguoi nhan",
+    "ho ten", "ten", "toi", "em", "anh", "chi", "minh", "gui", "ship", "giao",
+    "giao ve", "cho", "dat hang", "mua hang", "khong",
 })
+
+_LEADING_REFUSAL_FILLER_RE = re.compile(
+    r"^\s*"
+    r"(?:(?:dạ|da|vâng|vang|à|a|ồ|o|ừ|u|ờ)\s+)?"
+    r"(?:không(?:\s+(?:phải|đâu|ạ|a))?|khong(?:\s+(?:phai|dau|a))?|ko|k|thôi|thoi|chưa\s+phải|chua\s+phai)"
+    r"(?:\s*[,;.:\-–—]+\s*|\s+(?=(?:tôi|toi|mình|minh|em|anh|chị|chi)\s+(?:muốn|muon|cần|can|lấy|lay|đặt|dat|mua|xem|hỏi|hoi)|cho\s+(?:tôi|toi|mình|minh|em|anh|chị|chi)\s+(?:xem|mua|lấy|lay|đặt|dat|hỏi|hoi|tư\s+vấn|tu\s+van)))",
+    flags=re.IGNORECASE,
+)
+
+_REFUSAL_TAIL_STOP_RE = re.compile(
+    r"^(?:khong\s+mua|ko\s+mua|khong\s+dat|ko\s+dat|thoi\s+khong|huy\b|cam\s+on|thank|tam\s+biet|bye)",
+    flags=re.IGNORECASE,
+)
+
+_ORDER_QTY_PREFIX_RE = re.compile(
+    r"^(?:(?:tôi|mình|em|anh|chị|toi|minh|chi)\s+)?(?:(?:muốn|muon)\s+)?(?:mua|đặt|lấy|dat|lay|chốt|chot)\s+\d+\s*"
+    r"(?:chén|chen|hũ|hu|lốc|loc|hộp|hop|thố|tho|gói|goi|thùng|thung|khay|chai|lọ|lo|bộ|bo|set|phần|phan|combo)?(?:\s+|$)",
+    flags=re.IGNORECASE,
+)
+
+_QTY_UNIT_SEG_RE = re.compile(
+    r"\b(?:mua|đặt|lấy|dat|lay|chốt|chot)\s+\d+\b|"
+    r"\b\d+\s*(?:chén|chen|hũ|hu|lốc|loc|hộp|hop|thố|tho|gói|goi|thùng|thung|khay|chai|lọ|lo|bộ|bo|set|phần|phan|combo)\b",
+    flags=re.IGNORECASE,
+)
+
+_ADMIN_SEG_PREFIX_RE = re.compile(
+    r"^(?:thon|xom|ap|xa|phuong|huyen|quan|tinh|tp|thanh\s+pho|duong|so\s+nha|ngo|hem|khu|to\s+\d+)\b",
+    flags=re.IGNORECASE,
+)
+
+_NON_SKU_TOKENS = frozenset({
+    "VAT", "COD", "CTKM", "HCM", "VND", "PKD", "CSKH", "SKU", "BARCODE", "SALE",
+    "DT", "RN", "NV", "ML", "KG", "GR", "TP", "TX", "TT", "Q", "P", "H", "X",
+})
+
+_PRODUCT_RECOVERY_STOPWORDS = frozenset({
+    "toi", "minh", "em", "anh", "chi", "muon", "mua", "dat", "lay", "cho",
+    "xem", "gia", "bao", "nhieu", "chen", "hu", "hop", "loc", "thung", "goi",
+    "tho", "khong", "thoi", "da", "a", "nhe", "nha", "giup", "nho", "can",
+    "tim", "hoi", "loai", "san", "pham", "mau", "cai", "nay", "do", "la",
+    "co", "ban", "duoc", "khuyen", "mai", "uu", "dai", "chot", "don", "va",
+    "voi", "cua", "tu", "van", "them", "nua", "sp",
+})
+
+_PRICE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d{1,3}(?:[.,]\d{3})+|\d{2,3}\s*k)(?:\s*(?:đ|₫|vnđ|vnd|đồng))?(?![A-Za-z0-9])",
+    flags=re.IGNORECASE,
+)
+
+_SKU_LABEL_RE = re.compile(
+    r"(?:SKU|mã(?:\s+sp|\s+sản\s+phẩm)?)\s*[:=\-]?\s*([A-Z][A-Z0-9\-]{2,15})\b",
+    flags=re.IGNORECASE,
+)
+
+_SKU_PARENS_RE = re.compile(r"\(([A-Z][A-Z0-9\-]{2,15})\)")
+
+_PROMO_BUY_GET_EXTRACT_RE = re.compile(
+    r"(mua\s+\d+(?:\s+(?:chén|hũ|hộp|lốc|thố|gói|thùng|sp|sản\s+phẩm))?\s+tặng\s+\d+(?:\s+(?:chén|hũ|hộp|lốc|thố|gói|thùng|sp|sản\s+phẩm))?(?:\s+cùng\s+mã)?)",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_leading_conversational_refusal(text: str) -> str:
+    """Strip leading refusal/filler like 'không ,' / 'dạ không,' / 'thôi,' before a positive request."""
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+    m = _LEADING_REFUSAL_FILLER_RE.match(raw)
+    if not m:
+        return raw
+    remainder = raw[m.end() :].strip()
+    if not remainder or len(remainder.split()) < 2:
+        return raw
+    rem_ascii = " ".join(strip_vietnamese_accents(remainder).lower().split())
+    if _REFUSAL_TAIL_STOP_RE.search(rem_ascii):
+        return raw
+    return remainder
+
+
+def _parse_vnd_amount(raw: str) -> int:
+    s = (raw or "").strip().lower()
+    if not s:
+        return 0
+    if s.endswith("k"):
+        digits = re.sub(r"[^\d]", "", s[:-1])
+        return int(digits) * 1000 if digits else 0
+    digits = re.sub(r"[^\d]", "", s)
+    return int(digits) if digits else 0
+
+
+def _extract_promo_summary_from_text(text: str) -> str:
+    if not text:
+        return ""
+    m = _PROMO_BUY_GET_EXTRACT_RE.search(text)
+    if not m:
+        return ""
+    promo = " ".join(m.group(1).split())
+    if promo:
+        promo = promo[0].upper() + promo[1:]
+    return promo
+
+
+def _extract_retail_price_from_line(text: str) -> int:
+    """Extract retail VAT-inclusive VND price from a product line (prefers second value in ex-VAT/incl-VAT slash pair)."""
+    if not text:
+        return 0
+    pair_m = re.search(
+        r"(\d{1,3}(?:[.,]\d{3})+)\s*(?:đ|₫|vnđ|vnd)?\s*/\s*(\d{1,3}(?:[.,]\d{3})+)\s*(?:đ|₫|vnđ|vnd)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if pair_m:
+        p1 = _parse_vnd_amount(pair_m.group(1))
+        p2 = _parse_vnd_amount(pair_m.group(2))
+        if p2 >= p1 and 10_000 <= p2 <= 50_000_000:
+            return p2
+        if 10_000 <= p1 <= 50_000_000:
+            return p1
+
+    candidates: list[int] = []
+    for m in _PRICE_TOKEN_RE.finditer(text):
+        amt = _parse_vnd_amount(m.group(1))
+        if not (10_000 <= amt <= 50_000_000):
+            continue
+        before = strip_vietnamese_accents(text[max(0, m.start() - 30) : m.start()]).lower()
+        # Require currency suffix or price word so barcodes/ml/dates aren't mistaken
+        raw_match = m.group(0).lower()
+        has_currency = any(u in raw_match for u in ("đ", "₫", "vnd", "dong", "k"))
+        if not has_currency and not any(w in before for w in ("gia", "vnd", "trieu")):
+            continue
+        if any(
+            skip in before
+            for skip in (
+                "chua vat", "chua thue", "ex-vat", "truoc thue",
+                "freeship", "mien phi van chuyen", "don tu", "tu ", "tren ",
+                "nguong", "tich luy",
+            )
+        ):
+            continue
+        candidates.append(amt)
+    return candidates[0] if candidates else 0
+
+
+def _extract_sku_from_text(text: str) -> str:
+    if not text:
+        return ""
+    for m in _SKU_LABEL_RE.finditer(text):
+        cand = m.group(1).upper().strip()
+        if cand not in _NON_SKU_TOKENS and not cand.isdigit():
+            return cand
+    for m in _SKU_PARENS_RE.finditer(text):
+        cand = m.group(1).upper().strip()
+        if cand not in _NON_SKU_TOKENS and not cand.isdigit():
+            return cand
+    return ""
+
+
+def _clean_recovered_product_name(raw_name: str, sku: str = "") -> str:
+    name = (raw_name or "").strip(" -•*|:;,.\t")
+    name = re.sub(
+        r"^(?:dạ|vâng|hiện(?:\s+tại)?|sản\s+phẩm|mẫu|đối\s+với|tên\s+sản\s+phẩm|tên)\s*[:\-]?\s*",
+        "",
+        name,
+        flags=re.IGNORECASE,
+    ).strip(" -•*|:;,.\t")
+    name = re.sub(
+        r"\s*\((?:SKU|mã)?\s*[:\-]?\s*[A-Z0-9\-/,\s]{2,25}\)\s*",
+        " ",
+        name,
+        flags=re.IGNORECASE,
+    ).strip()
+    if sku:
+        name = re.sub(rf"\s*(?:SKU|mã)?\s*[:\-]?\s*{re.escape(sku)}\b", "", name, flags=re.IGNORECASE).strip()
+    name = re.sub(r"\s*Barcode\s*[:\-]?\s*\d+.*$", "", name, flags=re.IGNORECASE).strip()
+    name = re.sub(r"\s+(?:hiện\s+)?(?:có\s+)?giá.*$", "", name, flags=re.IGNORECASE).strip()
+    name = re.sub(r"\s*[:|\-–—]\s*\d.*$", "", name).strip()
+    return " ".join(name.split()).strip(" -•*|:;,.")
+
+
+def _extract_single_product_from_ai_message(text: str) -> dict[str, Any] | None:
+    """Recover product_name, sku, unit_price, promo_summary when an AIMessage quotes exactly ONE product."""
+    if not text or not text.strip():
+        return None
+    # Count distinct product SKUs or bulleted price lines — refuse to guess from multi-product lists
+    skus_found: list[str] = []
+    for m in _SKU_LABEL_RE.finditer(text):
+        c = m.group(1).upper().strip()
+        if c not in _NON_SKU_TOKENS and not c.isdigit() and c not in skus_found:
+            skus_found.append(c)
+    for m in _SKU_PARENS_RE.finditer(text):
+        c = m.group(1).upper().strip()
+        if c not in _NON_SKU_TOKENS and not c.isdigit() and c not in skus_found:
+            skus_found.append(c)
+    if len(skus_found) >= 2:
+        return None
+
+    priced_bullet_lines = [
+        ln for ln in text.splitlines()
+        if re.match(r"^\s*[-•*]\s+", ln) and _extract_retail_price_from_line(ln) > 0
+    ]
+    if len(priced_bullet_lines) >= 2:
+        return None
+
+    unit_price = _extract_retail_price_from_line(text)
+    if unit_price <= 0:
+        return None
+    sku = skus_found[0] if skus_found else ""
+    promo_summary = _extract_promo_summary_from_text(text)
+
+    # Try extracting product name from the first sentence/line mentioning the SKU or price
+    product_name = ""
+    for seg in re.split(r"[\n.!?]+", text):
+        seg_s = seg.strip()
+        if not seg_s:
+            continue
+        if (sku and sku in seg_s.upper()) or _extract_retail_price_from_line(seg_s) == unit_price:
+            cand = _clean_recovered_product_name(seg_s, sku=sku)
+            # Strip leading conversational clauses like "Dạ em gửi thông tin"
+            cand = re.sub(
+                r"^(?:em\s+(?:gửi|xin\s+báo|báo)\s+(?:thông\s+tin|giá)\s+)",
+                "",
+                cand,
+                flags=re.IGNORECASE,
+            ).strip()
+            if 3 <= len(cand) <= 80 and not cand.lower().startswith(("tổng", "tạm tính", "phí ship", "đơn từ", "freeship")):
+                product_name = cand
+                break
+    if not product_name:
+        return None
+    return {
+        "product_id": "",
+        "product_name": product_name,
+        "sku": sku,
+        "unit_price": unit_price,
+        "promo_summary": promo_summary,
+    }
+
+
+def _extract_product_from_rag_docs(docs: list[Any], query: str) -> dict[str, Any] | None:
+    """Recover a single matching product (name, sku, retail unit_price, promo_summary) from retrieved RAG chunks."""
+    if not docs or not query:
+        return None
+    q_norm = _strip_leading_conversational_refusal(query)
+    q_ascii = strip_vietnamese_accents(q_norm).lower()
+    q_tokens = [
+        t for t in re.findall(r"[a-z0-9]+", q_ascii)
+        if len(t) >= 2 and t not in _PRODUCT_RECOVERY_STOPWORDS and not t.isdigit()
+    ]
+    if not q_tokens:
+        return None
+
+    # Track highest-scoring entry per distinct product (sku or normalized name)
+    by_product: dict[str, tuple[float, bool, dict[str, Any]]] = {}
+    for doc in docs:
+        content = str(getattr(doc, "page_content", "") or "")
+        if not content.strip():
+            continue
+        # Split multi-entry docs into logical candidate chunks/lines
+        blocks = [b.strip() for b in re.split(r"\n{2,}", content) if b.strip()]
+        if len(blocks) == 1 and len(content.splitlines()) > 1:
+            line_blocks = [ln.strip() for ln in content.splitlines() if ln.strip()]
+            # Keep line-level if lines look like distinct products with prices
+            if sum(1 for ln in line_blocks if _extract_retail_price_from_line(ln) > 0) >= 2:
+                blocks = line_blocks
+        for block in blocks:
+            b_price = _extract_retail_price_from_line(block)
+            if b_price <= 0:
+                continue
+            # First line or pipe-segment gives the product title
+            head_seg = re.split(r"[\n|]", block, maxsplit=1)[0].strip()
+            head_ascii = strip_vietnamese_accents(head_seg).lower()
+            block_ascii = strip_vietnamese_accents(block).lower()
+            b_sku = _extract_sku_from_text(block)
+            head_hits = sum(1 for t in q_tokens if re.search(rf"\b{re.escape(t)}\b", head_ascii))
+            block_hits = sum(1 for t in q_tokens if re.search(rf"\b{re.escape(t)}\b", block_ascii))
+            sku_exact = bool(b_sku and b_sku.lower() in q_tokens)
+            coverage_head = head_hits / len(q_tokens)
+            coverage_block = block_hits / len(q_tokens)
+            if not sku_exact and coverage_head < 0.75 and coverage_block < 1.0:
+                continue
+            b_name = _clean_recovered_product_name(head_seg, sku=b_sku)
+            if not (3 <= len(b_name) <= 90):
+                continue
+            score = (10.0 if sku_exact else 0.0) + coverage_head * 5.0 + coverage_block * 2.0
+            # Prefer specific single-product blocks over merged multi-SKU rows
+            if block.count("/") >= 3:
+                score -= 2.0
+            key = b_sku.lower() if b_sku else strip_vietnamese_accents(b_name).lower()
+            prev = by_product.get(key)
+            if prev is None or score > prev[0]:
+                by_product[key] = (
+                    score,
+                    sku_exact,
+                    {
+                        "product_id": "",
+                        "product_name": b_name,
+                        "sku": b_sku,
+                        "unit_price": b_price,
+                        "promo_summary": _extract_promo_summary_from_text(block),
+                    },
+                )
+
+    if not by_product:
+        return None
+
+    exact_sku_matches = [entry for entry in by_product.values() if entry[1]]
+    if len(exact_sku_matches) == 1:
+        best_item = exact_sku_matches[0][2]
+    else:
+        ranked = sorted(by_product.values(), key=lambda x: x[0], reverse=True)
+        # Refuse to guess when >=2 distinct products match/tie near the top score
+        if len(ranked) >= 2 and (ranked[0][0] - ranked[1][0]) <= 0.5:
+            return None
+        top_score, top_exact, top_item = ranked[0]
+        # Refuse to lock a generic 1-2 token category browse (e.g. "chè yến") onto a specific variant
+        if not top_exact and len(q_tokens) <= 2:
+            name_ascii = strip_vietnamese_accents(str(top_item.get("product_name") or "")).lower()
+            extra_tokens = [
+                t for t in re.findall(r"[a-z0-9]+", name_ascii)
+                if len(t) >= 2
+                and t not in q_tokens
+                and t not in _PRODUCT_RECOVERY_STOPWORDS
+                and not re.fullmatch(r"\d+(?:ml|g|gr|kg|l)", t)
+            ]
+            if len(extra_tokens) >= 2:
+                return None
+        best_item = top_item
+
+    # If promo wasn't in the product row itself, look across other retrieved docs matching this SKU/name
+    if not best_item.get("promo_summary"):
+        target_sku = str(best_item.get("sku") or "").lower()
+        name_ascii = strip_vietnamese_accents(str(best_item.get("product_name") or "")).lower()
+        target_tokens = [
+            t for t in re.findall(r"[a-z0-9]+", name_ascii)
+            if len(t) >= 2 and t not in _PRODUCT_RECOVERY_STOPWORDS and not t.isdigit()
+        ]
+        for doc in docs:
+            content = str(getattr(doc, "page_content", "") or "")
+            if not content:
+                continue
+            for line in content.splitlines():
+                promo = _extract_promo_summary_from_text(line)
+                if not promo:
+                    continue
+                line_ascii = strip_vietnamese_accents(line).lower()
+                if (target_sku and re.search(rf"\b{re.escape(target_sku)}\b", line_ascii)) or (
+                    target_tokens and sum(1 for t in target_tokens if re.search(rf"\b{re.escape(t)}\b", line_ascii)) >= min(3, len(target_tokens))
+                ):
+                    best_item["promo_summary"] = promo
+                    break
+            if best_item.get("promo_summary"):
+                break
+
+    return best_item
 
 
 def _extract_labeled_contact_fields(text: str) -> dict[str, str]:
@@ -1207,10 +1563,13 @@ class ChatService:
                         "ho ten",
                         "ten nguoi nhan",
                         "so dien thoai",
+                        "sdt",
                         "dia chi giao hang",
                         "dia chi nhan hang",
                         "bo sung dia chi",
                         "phuong thuc thanh toan",
+                        "hinh thuc thanh toan",
+                        "thanh toan",
                     )
                 ):
                     last_ai_asked_slot = True
@@ -1413,6 +1772,96 @@ class ChatService:
                     return best_pid, price
         return product_id, 0
 
+    def _recover_draft_product_from_context(
+        self,
+        *,
+        team_id: str,
+        clean_question: str,
+        conv_ctx: dict[str, Any] | None,
+        retrieved_docs: list[Any] | None,
+        history_messages: list[HumanMessage | AIMessage] | None,
+        is_slot_filling: bool,
+        as_of_date: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Recover product_name, sku, unit_price, promo_summary in RAG-only mode or missing-product slot-filling."""
+        q_ascii = strip_vietnamese_accents(clean_question or "").lower()
+        has_ref = any(
+            m in q_ascii
+            for m in ("loai do", "loai nay", "san pham do", "san pham nay", "cai do", "cai nay", "hu do", "hop do", "chen do")
+        )
+
+        # 1. Try conv_ctx["selected_product_id"] via knowledge_catalog (if catalog has it)
+        sel_pid = str((conv_ctx or {}).get("selected_product_id") or "").strip()
+        if sel_pid:
+            try:
+                detail = self.knowledge_catalog.get_product_detail(
+                    team_id, sel_pid, as_of_date=as_of_date
+                )
+            except Exception:
+                detail = None
+            if detail:
+                prod_obj = detail.get("product") or {}
+                d_name = str(prod_obj.get("name") or detail.get("name") or "").strip()
+                d_sku = str(prod_obj.get("sku") or detail.get("sku") or "").strip()
+                d_name_ascii = strip_vietnamese_accents(d_name).lower()
+                d_tokens = [
+                    t for t in re.findall(r"[a-z0-9]+", d_name_ascii)
+                    if len(t) >= 3 and t not in _PRODUCT_RECOVERY_STOPWORDS and not t.isdigit()
+                ]
+                name_overlap = bool(d_tokens and sum(1 for t in d_tokens if t in q_ascii) >= max(1, len(d_tokens) // 2))
+                sku_hit = bool(d_sku and d_sku.lower() in q_ascii)
+                if d_name and (is_slot_filling or has_ref or sku_hit or name_overlap):
+                    d_price = self._resolve_verified_unit_price(team_id, sel_pid, as_of_date=as_of_date)
+                    d_promo = ""
+                    for pr in detail.get("active_promotions") or []:
+                        p_txt = str(pr.get("title") or pr.get("conditions") or "").strip()
+                        if p_txt:
+                            d_promo = p_txt
+                            break
+                    if d_price > 0:
+                        return {
+                            "product_id": sel_pid,
+                            "product_name": d_name,
+                            "sku": d_sku,
+                            "unit_price": d_price,
+                            "promo_summary": d_promo,
+                        }
+
+        def _try_history() -> dict[str, Any] | None:
+            if not history_messages:
+                return None
+            checked = 0
+            for msg in reversed(history_messages):
+                if isinstance(msg, AIMessage):
+                    rec = _extract_single_product_from_ai_message(_extract_text(msg.content))
+                    if rec is not None:
+                        return rec
+                    checked += 1
+                    if checked >= 2:
+                        break
+            return None
+
+        def _try_docs() -> dict[str, Any] | None:
+            if not retrieved_docs:
+                return None
+            return _extract_product_from_rag_docs(retrieved_docs, clean_question)
+
+        # On slot-filling (e.g. Turn 4 "mua 5 chén,võ hoài bút,..."), prefer latest single-product AIMessage.
+        # On non-slot-filling turns, avoid inheriting a prior turn's product if the current turn names an ambiguous category.
+        if is_slot_filling:
+            return _try_history() or _try_docs()
+        doc_rec = _try_docs()
+        if doc_rec is not None:
+            return doc_rec
+        q_norm_ascii = strip_vietnamese_accents(_strip_leading_conversational_refusal(clean_question or "")).lower()
+        explicit_q_tokens = [
+            t for t in re.findall(r"[a-z0-9]+", q_norm_ascii)
+            if len(t) >= 2 and t not in _PRODUCT_RECOVERY_STOPWORDS and not t.isdigit()
+        ]
+        if has_ref or not explicit_q_tokens:
+            return _try_history()
+        return None
+
     def _sync_order_draft_from_turn(
         self,
         *,
@@ -1426,6 +1875,10 @@ class ChatService:
         has_order_intent: bool,
         as_of_date: str | None = None,
         effective_query: str | None = None,
+        conv_ctx: dict[str, Any] | None = None,
+        history_messages: list[HumanMessage | AIMessage] | None = None,
+        retrieved_docs: list[Any] | None = None,
+        is_slot_filling: bool = False,
     ) -> tuple[dict[str, Any] | None, list[str]]:
         """Deterministically extract/validate cart items, customer, phone, address, road hint & payment into OrderDraft."""
         patch: dict[str, Any] = {}
@@ -1514,10 +1967,23 @@ class ChatService:
             elif not prev_items and not prev_payload.get("product_name"):
                 patch["product_id"] = mp.product_id
                 patch["product_name"] = mp.name
+                if mp.sku:
+                    patch["sku"] = str(mp.sku)
                 if requested_qty and requested_qty > 0:
                     patch["quantity"] = requested_qty
                 if retail_price > 0:
                     patch["unit_price"] = retail_price
+                try:
+                    mp_detail = self.knowledge_catalog.get_product_detail(
+                        team_id, mp.product_id, as_of_date=as_of_date
+                    )
+                    for pr in (mp_detail or {}).get("active_promotions") or []:
+                        p_txt = str(pr.get("title") or pr.get("conditions") or "").strip()
+                        if p_txt:
+                            patch["promo_summary"] = p_txt
+                            break
+                except Exception:
+                    pass
             else:
                 same_product = any(
                     OrderDraftService._items_match(it, mp.product_id, mp.name)
@@ -1552,6 +2018,59 @@ class ChatService:
                         quantity=requested_qty,
                         unit_price=retail_price,
                         sku=str(mp.sku or ""),
+                    )
+                    cart_mutated = True
+        elif pu_res is None and cart_action == "none":
+            prev_items = OrderDraftService._existing_items(prev_payload)
+            has_existing_prod = bool(prev_items or prev_payload.get("product_name"))
+            if not has_existing_prod and (has_order_intent or is_slot_filling) and "?" not in clean_question:
+                recovered = self._recover_draft_product_from_context(
+                    team_id=team_id,
+                    clean_question=effective_query or clean_question,
+                    conv_ctx=conv_ctx,
+                    retrieved_docs=retrieved_docs,
+                    history_messages=history_messages,
+                    is_slot_filling=is_slot_filling,
+                    as_of_date=as_of_date,
+                )
+                if recovered is not None:
+                    if recovered.get("product_id"):
+                        patch["product_id"] = str(recovered["product_id"])
+                    patch["product_name"] = str(recovered["product_name"])
+                    if recovered.get("sku"):
+                        patch["sku"] = str(recovered["sku"])
+                    if int(recovered.get("unit_price", 0) or 0) > 0:
+                        patch["unit_price"] = int(recovered["unit_price"])
+                    if recovered.get("promo_summary"):
+                        patch["promo_summary"] = str(recovered["promo_summary"])
+                    if requested_qty and requested_qty > 0:
+                        patch["quantity"] = requested_qty
+            elif has_existing_prod:
+                if int(prev_payload.get("unit_price", 0) or 0) <= 0 and (has_order_intent or is_slot_filling):
+                    recovered = self._recover_draft_product_from_context(
+                        team_id=team_id,
+                        clean_question=str(prev_payload.get("product_name") or clean_question),
+                        conv_ctx=conv_ctx,
+                        retrieved_docs=retrieved_docs,
+                        history_messages=history_messages,
+                        is_slot_filling=True,
+                        as_of_date=as_of_date,
+                    )
+                    if recovered is not None:
+                        if int(recovered.get("unit_price", 0) or 0) > 0:
+                            patch["unit_price"] = int(recovered["unit_price"])
+                        if recovered.get("sku") and not prev_payload.get("sku"):
+                            patch["sku"] = str(recovered["sku"])
+                        if recovered.get("promo_summary") and not prev_payload.get("promo_summary"):
+                            patch["promo_summary"] = str(recovered["promo_summary"])
+                if requested_qty and requested_qty > 0 and "?" not in clean_question:
+                    updated_draft = self.order_draft_service.update_item_quantity(
+                        team_id,
+                        user_id,
+                        conversation_id,
+                        quantity=requested_qty,
+                        product_id=str(prev_payload.get("product_id") or ""),
+                        product_name=str(prev_payload.get("product_name") or ""),
                     )
                     cart_mutated = True
 
@@ -1630,13 +2149,13 @@ class ChatService:
                 clean_question[: phone_m.start()],
                 flags=re.IGNORECASE,
             )[0]
-            lead_clean = re.sub(
+            lead_name_label_re = re.compile(
                 r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?|anh|chị|em|tên|mình|tôi)\s*[:,-]?\s*",
-                "",
-                lead.strip(" ,:-."),
                 flags=re.IGNORECASE,
-            ).strip(" ,:-.")
+            )
+            lead_clean = lead_name_label_re.sub("", lead.strip(" ,;:-.")).strip(" ,;:-.")
             lead_ascii = strip_vietnamese_accents(lead_clean).lower().strip()
+            split_done = False
             if lead_clean and lead_ascii not in _BAD_NAME_LABELS and "\n" not in lead_clean:
                 split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
                     lead_clean,
@@ -1647,8 +2166,48 @@ class ChatService:
                         patch["customer_name"] = split_name
                     pre_phone_addr = split_addr
                     pre_phone_addr_res = split_addr_res
-                elif 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
-                    patch["customer_name"] = lead_clean
+                    split_done = True
+
+            if not split_done and lead.strip():
+                has_delim_or_qty = (
+                    any(ch in lead for ch in (",", ";", "\n"))
+                    or bool(_ORDER_QTY_PREFIX_RE.match(lead.strip(" ,;:-.")))
+                )
+                if has_delim_or_qty:
+                    segments = [s.strip(" ,;:-.") for s in re.split(r"[,;\n]", lead) if s.strip(" ,;:-.")]
+                    for seg in reversed(segments):
+                        seg_clean = _ORDER_QTY_PREFIX_RE.sub("", seg).strip(" ,;:-.")
+                        seg_clean = lead_name_label_re.sub("", seg_clean).strip(" ,;:-.")
+                        seg_ascii = " ".join(strip_vietnamese_accents(seg_clean).lower().split())
+                        if (
+                            seg_clean
+                            and 2 <= len(seg_clean) <= 50
+                            and 1 <= len(seg_clean.split()) <= 6
+                            and not re.search(r"\d", seg_clean)
+                            and not _QTY_UNIT_SEG_RE.search(seg_clean)
+                            and not _ADMIN_SEG_PREFIX_RE.match(seg_ascii)
+                            and seg_ascii not in _BAD_NAME_LABELS
+                        ):
+                            patch["customer_name"] = seg_clean
+                            split_done = True
+                            break
+                if (
+                    not split_done
+                    and lead_clean
+                    and lead_ascii not in _BAD_NAME_LABELS
+                    and "\n" not in lead_clean
+                ):
+                    stripped_lead = _ORDER_QTY_PREFIX_RE.sub("", lead_clean).strip(" ,;:-.")
+                    stripped_lead = lead_name_label_re.sub("", stripped_lead).strip(" ,;:-.")
+                    stripped_ascii = " ".join(strip_vietnamese_accents(stripped_lead).lower().split())
+                    if (
+                        stripped_lead
+                        and 2 <= len(stripped_lead) <= 50
+                        and not re.search(r"\d", stripped_lead)
+                        and not _QTY_UNIT_SEG_RE.search(stripped_lead)
+                        and stripped_ascii not in _BAD_NAME_LABELS
+                    ):
+                        patch["customer_name"] = stripped_lead
         else:
             name_m = re.match(
                 r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?)\s*[:,-]?\s*([^\r\n,;]+)$",
@@ -1712,12 +2271,33 @@ class ChatService:
             tail = addr_label_re.sub("", tail).strip(" ,:-.")
             if tail:
                 addr_res = validate_address(tail)
+                saved_province = str(existing_comp.get("province") or "").strip()
+                saved_prov_bare = re.sub(
+                    r"^(?:tinh|thanh\s+pho)\s+",
+                    "",
+                    strip_vietnamese_accents(saved_province).lower(),
+                ).strip()
+                tail_ascii = strip_vietnamese_accents(tail).lower()
+                if not addr_res.is_valid and saved_province and saved_prov_bare and saved_prov_bare not in tail_ascii:
+                    combined_tail = f"{tail}, {saved_province}"
+                    comb_res = validate_address(combined_tail)
+                    if comb_res.is_valid:
+                        tail = combined_tail
+                        addr_res = comb_res
                 if addr_res.is_valid:
                     patch["address"] = tail
                     merged_c = OrderDraftService.merge_address_components(existing_comp, addr_res.address_components)
                     patch["address_components"] = merged_c
                     validation_notes.append(
                         f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {tail}"
+                    )
+                elif addr_res.province:
+                    merged_c = OrderDraftService.merge_address_components(
+                        existing_comp, {"province": addr_res.province}
+                    )
+                    patch["address_components"] = merged_c
+                    validation_notes.append(
+                        f"ĐỊA CHỈ CHƯA ĐỦ CHI TIẾT (đã ghi nhận {addr_res.province}): {addr_res.error}"
                     )
                 elif addr_res.error:
                     validation_notes.append(f"ĐỊA CHỈ CẦN BỔ SUNG: {addr_res.error}")
@@ -1732,7 +2312,13 @@ class ChatService:
                     f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {clean_pre_addr}"
                 )
         elif has_order_intent or active_draft is not None:
-            # Handle bare rural addresses (no Thôn/Xã/commas), leading name + address, or road hints
+            # Handle bare rural addresses (no Thôn/Xã/commas), leading name + address, saved province completion, or road hints
+            saved_province = str(existing_comp.get("province") or "").strip()
+            saved_prov_bare = re.sub(
+                r"^(?:tinh|thanh\s+pho)\s+",
+                "",
+                strip_vietnamese_accents(saved_province).lower(),
+            ).strip()
             road_m = re.search(r"\b(?:duong\s+)?((?:dt|ql|tl)\s*\d+)\b", ascii_lower)
             has_admin_words = any(
                 w in ascii_lower for w in ("thon ", "xom ", "ap ", "xa ", "phuong ", "huyen ", "tinh ")
@@ -1744,10 +2330,19 @@ class ChatService:
                 flags=re.IGNORECASE,
             ).strip(" ,:-.")
             cand_no_pay = addr_label_re.sub("", cand_no_pay).strip(" ,:-.")
+            cand_no_pay_ascii = strip_vietnamese_accents(cand_no_pay).lower()
             extracted_name, extracted_addr, extracted_addr_res = self._split_leading_name_and_address(
                 cand_no_pay,
                 need_name=not bool(prev_payload.get("customer_name")),
             )
+            if extracted_addr is None and saved_province and saved_prov_bare and len(cand_no_pay) >= 5 and saved_prov_bare not in cand_no_pay_ascii:
+                combined_with_prov = f"{cand_no_pay}, {saved_province}"
+                comb_name, comb_addr, comb_res = self._split_leading_name_and_address(
+                    combined_with_prov,
+                    need_name=not bool(prev_payload.get("customer_name")),
+                )
+                if comb_addr is not None and comb_res is not None and comb_res.is_valid:
+                    extracted_name, extracted_addr, extracted_addr_res = comb_name, comb_addr, comb_res
             if extracted_addr is not None and extracted_addr_res is not None and extracted_addr_res.is_valid:
                 if extracted_name:
                     patch["customer_name"] = extracted_name
@@ -1766,8 +2361,26 @@ class ChatService:
                     merged_c = OrderDraftService.merge_address_components(existing_comp, addr_res.address_components)
                     patch["address_components"] = merged_c
                     validation_notes.append(f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {cand_no_pay}")
+                elif addr_res.province:
+                    merged_c = OrderDraftService.merge_address_components(
+                        existing_comp, {"province": addr_res.province}
+                    )
+                    patch["address_components"] = merged_c
+                    validation_notes.append(
+                        f"ĐỊA CHỈ CHƯA ĐỦ CHI TIẾT (đã ghi nhận {addr_res.province}): {addr_res.error}"
+                    )
                 elif addr_res.error:
                     validation_notes.append(f"ĐỊA CHỈ CẦN BỔ SUNG: {addr_res.error}")
+            elif not existing_addr and not saved_province and active_draft is not None and len(cand_no_pay) >= 4:
+                prov_res = validate_address(cand_no_pay)
+                if not prov_res.is_valid and prov_res.province:
+                    merged_c = OrderDraftService.merge_address_components(
+                        existing_comp, {"province": prov_res.province}
+                    )
+                    patch["address_components"] = merged_c
+                    validation_notes.append(
+                        f"ĐỊA CHỈ CHƯA ĐỦ CHI TIẾT (đã ghi nhận {prov_res.province}): {prov_res.error}"
+                    )
             elif road_m:
                 road_code = road_m.group(1).upper().replace(" ", "")
                 road_label = f"Đường {road_code}"
@@ -1863,6 +2476,22 @@ class ChatService:
                                 if pk not in seen_promo_keys:
                                     seen_promo_keys.add(pk)
                                     promo_rules.append(r)
+                    promo_summary_fallback = str(p_now.get("promo_summary") or "").strip()
+                    if not promo_rules and promo_summary_fallback and len(draft_items) == 1:
+                        it0 = draft_items[0]
+                        pid0 = str(it0.get("product_id") or it0.get("product_name") or "").strip()
+                        r_fb = PromotionRule.from_catalog_row(
+                            {
+                                "id": f"rag_{it0.get('sku') or p_now.get('sku') or pid0}",
+                                "title": promo_summary_fallback,
+                                "conditions": promo_summary_fallback,
+                                "verification_status": "verified",
+                            },
+                            product_id=pid0,
+                            product_name=str(it0.get("product_name", "")),
+                        )
+                        if r_fb is not None:
+                            promo_rules.append(r_fb)
                     updated_draft = self.order_draft_service.recalculate_totals(
                         team_id,
                         user_id,
@@ -2377,14 +3006,15 @@ class ChatService:
         history_messages: list[HumanMessage | AIMessage],
     ) -> str:
         """Enrich short or referential follow-up questions with recent conversation context."""
-        if not history_messages or not clean_question:
-            return clean_question
-        if cls._classify_small_talk(clean_question) is not None:
-            return clean_question
-        if cls._is_phone_only_message(clean_question):
-            return clean_question
+        sanitized_q = _strip_leading_conversational_refusal(clean_question)
+        if not history_messages or not sanitized_q:
+            return sanitized_q
+        if cls._classify_small_talk(sanitized_q) is not None:
+            return sanitized_q
+        if cls._is_phone_only_message(sanitized_q):
+            return sanitized_q
 
-        lower_q = clean_question.lower()
+        lower_q = sanitized_q.lower()
         ascii_q = strip_vietnamese_accents(lower_q)
         explicit_ref_markers = (
             "loại đó", "loại này", "sản phẩm này", "sản phẩm đó",
@@ -2403,7 +3033,7 @@ class ChatService:
             )
         )
         if has_self_contained_product and not has_explicit_ref:
-            return clean_question
+            return sanitized_q
 
         tokens = re.findall(r"[^\W_]+", lower_q, flags=re.UNICODE)
         has_marker = any(
@@ -2411,11 +3041,11 @@ class ChatService:
             for marker in cls._FOLLOWUP_MARKERS
         )
         is_elliptical_question = len(tokens) <= 4 and (
-            "?" in clean_question
+            "?" in sanitized_q
             or any(tok in cls._ELLIPTICAL_INTERROGATIVES for tok in tokens)
         )
         if not (has_marker or is_elliptical_question):
-            return clean_question
+            return sanitized_q
 
         last_human = ""
         last_ai = ""
@@ -2439,8 +3069,8 @@ class ChatService:
 
         prior_snippet = " / ".join(part for part in snippet_parts if part)[:160].strip()
         if not prior_snippet:
-            return clean_question
-        return f"{clean_question} | Ngữ cảnh trước: {prior_snippet}"
+            return sanitized_q
+        return f"{sanitized_q} | Ngữ cảnh trước: {prior_snippet}"
 
     @staticmethod
     def _prompt_with_knowledge(
@@ -4285,6 +4915,25 @@ class ChatService:
                 # Synchronize OrderDraft slots + deterministic phone/address validation (block weak desc_only matches)
                 prev_draft_updated_at = (active_draft or {}).get("updated_at")
                 pu_for_draft = None if is_desc_only_match else pu_res
+                prev_dp_check = (active_draft or {}).get("payload") or {}
+                need_rag_prefetch_for_draft = bool(
+                    pu_for_draft is None
+                    and (has_order_intent or is_slot_filling)
+                    and not (
+                        prev_dp_check.get("product_name")
+                        and int(prev_dp_check.get("unit_price", 0) or 0) > 0
+                    )
+                )
+                prefetched_retrieval_query = ""
+                prefetched_docs: list[Any] | None = None
+                if need_rag_prefetch_for_draft:
+                    prefetched_retrieval_query = self._build_retrieval_query(effective_query, history_messages)
+                    prefetched_docs = self.rag_service.search(
+                        team_id,
+                        prefetched_retrieval_query,
+                        k=self.settings.rag_top_k,
+                        typo_query=clean_question,
+                    )
                 active_draft, draft_val_notes = self._sync_order_draft_from_turn(
                     team_id=team_id,
                     user_id=clean_user_id,
@@ -4296,6 +4945,10 @@ class ChatService:
                     has_order_intent=has_order_intent or is_slot_filling,
                     as_of_date=as_of_date,
                     effective_query=effective_query,
+                    conv_ctx=conv_ctx,
+                    history_messages=history_messages,
+                    retrieved_docs=prefetched_docs,
+                    is_slot_filling=is_slot_filling,
                 )
                 draft_updated_this_turn = (
                     active_draft is not None
@@ -4371,10 +5024,14 @@ class ChatService:
                         )
 
                 # Retrieve against the rewritten standalone query (enriched with resolved product or recent context).
-                retrieval_query = self._build_retrieval_query(effective_query, history_messages)
-                if pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None:
-                    mp = pu_res.matched_product
-                    retrieval_query = f"{effective_query} | {mp.name} {mp.sku or ''}".strip()
+                if prefetched_docs is not None:
+                    retrieval_query = prefetched_retrieval_query
+                    retrieved_docs = prefetched_docs
+                else:
+                    retrieval_query = self._build_retrieval_query(effective_query, history_messages)
+                    if pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None:
+                        mp = pu_res.matched_product
+                        retrieval_query = f"{effective_query} | {mp.name} {mp.sku or ''}".strip()
 
                 _slot_q_ascii = strip_vietnamese_accents(effective_query or "").lower()
                 _slot_has_extra_question = (
@@ -4448,6 +5105,16 @@ class ChatService:
                     as_of_date=as_of_date,
                     requested_quantity=requested_qty,
                     session_state=session_state,
+                    active_draft=active_draft,
+                    draft_validation_notes=draft_val_notes,
+                    is_order_slot_filling=bool(
+                        is_slot_filling
+                        or (
+                            draft_updated_this_turn
+                            and active_draft is not None
+                            and "?" not in clean_question
+                        )
+                    ),
                 )
 
                 if decision_res is not None and decision_res.decision == "HANDOFF":
