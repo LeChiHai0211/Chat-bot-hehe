@@ -863,6 +863,47 @@ class OrderDraftService:
             resolved["patch"] = {"address_components": comp}
             return resolved
 
+        # Short product/variant selection replies during order disambiguation (e.g. "hộp quà 6 hũ với rong nho tách nước nha")
+        has_variant_signal = any(
+            k in ascii_lower
+            for k in (
+                "hop qua 6 hu", "hop qua 6", "loc 6", "hu le",
+                "rong nho tach nuoc", "rong nho tuoi",
+                "tui zip", "goi zip", "hop 5 goi", "hop 12 goi",
+                "dt-rt100", "dt-rh100", "dt-rh240",
+            )
+        )
+        if has_variant_signal and len(ascii_lower) <= 100:
+            selected_note: list[str] = []
+            next_pending = ""
+            if "hop qua 6" in ascii_lower:
+                selected_note.append("hộp quà 6 hũ")
+            elif "loc 6" in ascii_lower:
+                selected_note.append("lốc 6 hũ")
+            elif "hu le" in ascii_lower:
+                selected_note.append("hũ lẻ")
+
+            if "rong nho tach nuoc" in ascii_lower:
+                if any(k in ascii_lower for k in ("tui zip", "goi zip", "dt-rt100")):
+                    selected_note.append("rong nho tách nước túi zip 100g (DT-RT100)")
+                elif any(k in ascii_lower for k in ("hop 5 goi", "5 goi", "dt-rh100")):
+                    selected_note.append("rong nho tách nước hộp 100g 5 gói (DT-RH100)")
+                elif any(k in ascii_lower for k in ("hop 12 goi", "12 goi", "240g", "dt-rh240")):
+                    selected_note.append("rong nho tách nước hộp 240g 12 gói (DT-RH240)")
+                else:
+                    selected_note.append("rong nho tách nước (chưa chọn quy cách gói/hộp)")
+                    next_pending = "variant_rong_nho"
+            elif "rong nho tuoi" in ascii_lower:
+                selected_note.append("rong nho tươi")
+
+            resolved["matched"] = True
+            resolved["action"] = "select_product_variant"
+            resolved["patch"] = {
+                "variant_selection_note": "; ".join(selected_note) if selected_note else raw,
+                "pending_field": next_pending,
+            }
+            return resolved
+
         return resolved
 
     @staticmethod
