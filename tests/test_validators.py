@@ -48,8 +48,10 @@ def test_validate_phone_number_carriers_and_rejections() -> None:
     long_res = validate_phone_number("09123456789")
     assert not long_res.is_valid and "11 chữ số" in (long_res.error or "")
 
-    # Fake / repeated / sequential digits
-    for fake in ["0987654321", "0000000000", "0900000000"]:
+    # Sequential numbers with valid VN carrier prefixes are allowed; all-repeated tails & invalid prefixes are rejected
+    pretty_res = validate_phone_number("0987654321")
+    assert pretty_res.is_valid and pretty_res.normalized == "0987654321"
+    for fake in ["0000000000", "0900000000"]:
         res = validate_phone_number(fake)
         assert not res.is_valid
         assert res.error

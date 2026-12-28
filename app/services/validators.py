@@ -323,16 +323,11 @@ def validate_phone_number(phone_number: str) -> PhoneValidationResult:
         )
 
     tail = cleaned[3:]
-    if (
-        cleaned in _FAKE_PHONE_NUMBERS
-        or len(set(tail)) == 1
-        or tail in "0123456789"
-        or tail in "9876543210"
-    ):
+    if len(set(tail)) == 1:
         return PhoneValidationResult(
             is_valid=False,
             error=(
-                f"Số điện thoại '{cleaned}' có dạng số mẫu/không có thật. "
+                f"Số điện thoại '{cleaned}' có dạng số lặp/không hợp lệ. "
                 "Vui lòng cung cấp số điện thoại liên hệ chính xác của anh/chị."
             ),
         )

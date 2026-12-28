@@ -14,7 +14,6 @@ from typing import Any
 from app.db_migrations import run_migrations
 
 
-from app.core.text_sanitizer import sanitize_plain_text
 def utc_now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat()
@@ -458,6 +457,7 @@ class Database:
     ) -> dict[str, Any]:
         """Append a chat message to conversation history."""
         if role == "assistant":
+            from app.core.text_sanitizer import sanitize_plain_text
             content = sanitize_plain_text(content)
         ts = created_at or utc_now_iso()
         with self._lock:
