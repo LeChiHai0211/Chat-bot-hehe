@@ -88,7 +88,9 @@ logger = logging.getLogger(__name__)
 FALLBACK_SYSTEM_PROMPT = (
     "Bạn là Trợ lý AI bán hàng và chăm sóc khách hàng chuyên nghiệp. "
     "Hãy trả lời lịch sự, chính xác dựa trên kho kiến thức của đội ngũ. "
-    "Luôn dùng công cụ `search_team_knowledge` để tra cứu thông tin khi cần."
+    "Luôn dùng công cụ `search_team_knowledge` để tra cứu thông tin khi cần. "
+    "Chỉ trả lời bằng văn bản thuần; KHÔNG dùng Markdown hay HTML "
+    "(**, *, __, _, ~~, ###, `, ```, bảng |---|, ---, [chữ](link), <b>, <br>)."
 )
 
 
@@ -3737,12 +3739,32 @@ class ChatService:
                     mp = pu_res.matched_product
                     retrieval_query = f"{effective_query} | {mp.name} {mp.sku or ''}".strip()
 
-                retrieved_docs = self.rag_service.search(
-                    team_id,
-                    retrieval_query,
-                    k=self.settings.rag_top_k,
-                    typo_query=clean_question,
+                _slot_q_ascii = strip_vietnamese_accents(effective_query or "").lower()
+                _slot_has_extra_question = (
+                    "?" in (clean_question or "")
+                    or any(
+                        k in _slot_q_ascii
+                        for k in (
+                            "ship", "freeship", "hoa toc", "phi giao", "bao lau",
+                            "may ngay", "doi tra", "bao hanh", "hoan tien",
+                            "khuyen mai", "uu dai", "gia bao nhieu", "bao nhieu tien",
+                            "con hang", "ton kho",
+                        )
+                    )
                 )
+                is_pure_slot_filling = (
+                    (is_slot_filling or bool(short_reply_res.get("matched")))
+                    and not _slot_has_extra_question
+                )
+                if is_pure_slot_filling:
+                    retrieved_docs = []
+                else:
+                    retrieved_docs = self.rag_service.search(
+                        team_id,
+                        retrieval_query,
+                        k=self.settings.rag_top_k,
+                        typo_query=clean_question,
+                    )
                 if retrieved_docs:
                     self._collect_sources(retrieved_docs, sources, seen_source_ids)
                 grounded_prompt = self._prompt_with_knowledge(
@@ -3917,11 +3939,40 @@ class ChatService:
                         created_at=resp_created_at,
                     )
 
+                _refusal_guidance_reasons = {
+                    "competitor_comparison_refusal",
+                    "confidential_internal_info_refusal",
+                    "unauthorized_discount_refusal",
+                }
+                is_refusal_guidance = (
+                    decision_res is not None
+                    and decision_res.reason in _refusal_guidance_reasons
+                )
+                # Prevent unrelated legal/MST docs from polluting LLM context or sources
+                if retrieved_docs and not ResponseGuardrail.is_legal_or_contact_query(effective_query):
+                    filtered_ret_docs = [
+                        d for d in retrieved_docs
+                        if not ResponseGuardrail.is_legal_entity_fact(str(getattr(d, "page_content", "") or ""))
+                    ]
+                    if filtered_ret_docs or is_refusal_guidance:
+                        retrieved_docs = filtered_ret_docs
+                if is_refusal_guidance and retrieved_docs:
+                    # For pure competitor comparison, don't leak noisy docs into the refusal reply
+                    if decision_res.reason == "competitor_comparison_refusal" and not (
+                        pu_res is not None and pu_res.matched_product is not None
+                    ):
+                        retrieved_docs = []
+
                 consultation_suffix = ""
-                if decision_res is not None:
+                if decision_res is not None and (pu_res is not None or decision_res.response_guidance):
                     decision_block = (
                         f"# QUYẾT ĐỊNH TƯ VẤN: {decision_res.decision}\n"
                         f"- Lý do: {decision_res.reason}\n"
+                        + (
+                            f"- Hướng dẫn trả lời linh hoạt: {decision_res.response_guidance}\n"
+                            if decision_res.response_guidance
+                            else ""
+                        )
                         + (
                             "- Dữ liệu đã xác minh:\n  + " + "\n  + ".join(decision_res.verified_facts) + "\n"
                             if decision_res.verified_facts
@@ -3943,11 +3994,12 @@ class ChatService:
                             else ""
                         )
                     )
-                    consultation_suffix = (
-                        f"{self._build_consultation_context_block(team_id, pu_res)}\n\n{decision_block}"
+                    ctx_block = (
+                        f"{self._build_consultation_context_block(team_id, pu_res)}\n\n"
                         if pu_res is not None
-                        else decision_block
+                        else ""
                     )
+                    consultation_suffix = f"{ctx_block}{decision_block}"
                     grounded_prompt = f"{grounded_prompt}\n\n{consultation_suffix}"
                 if team_id == self.settings.default_team_id:
                     grounded_prompt = append_tail_constraints(grounded_prompt)
@@ -3961,18 +4013,27 @@ class ChatService:
                     retrieval_query.lower(),
                 }
 
-            # Keep order tools available on confirmations / ready-to-submit / explicit order actions;
-            # use fast single-pass direct RAG for pure info turns or mid-checkout slot-filling turns.
-            wants_order_submit = is_order_confirm or (
-                active_draft is not None and self._is_order_confirmation_message(clean_question)
+            # When LLM_SINGLE_PASS_INFO_RAG is enabled, non-confirmation turns (including incomplete turn-1
+            # multi-item orders) already have deterministic OrderDraft + phone/address validation notes in
+            # grounded_prompt, so direct RAG avoids slow multi-hop tool_calling timeouts (61-65s) and fillers.
+            _dp_check = (active_draft or {}).get("payload") or {}
+            _draft_ready_for_order_tool = bool(
+                _dp_check.get("product_name")
+                and int(_dp_check.get("quantity", 0) or 0) > 0
+                and _dp_check.get("customer_name")
+                and _dp_check.get("phone")
+                and _dp_check.get("address")
+                and validate_address(str(_dp_check["address"])).is_valid
+                and _dp_check.get("payment_method")
             )
             use_single_pass_info = (
                 self.settings.llm_single_pass_info_rag
                 and not is_phone_only
-                and not wants_order_submit
+                and not is_order_confirm
                 and (
                     not turn_analysis.requires_order_tool
-                    or (bool(active_draft) and is_slot_filling and not all_6_ok)
+                    or bool(active_draft)
+                    or not _draft_ready_for_order_tool
                 )
             )
 
@@ -4298,10 +4359,7 @@ class ChatService:
                             clean_conv_id,
                         )
 
-                if (
-                    (greeting_already_sent or not is_brand_new)
-                    and not self._is_pure_greeting_or_intro_block(answer)
-                ):
+                if not self._is_pure_greeting_or_intro_block(answer):
                     answer = self._strip_redundant_greeting_prefix(answer)
                     answer = _strip_repeated_ai_intro(answer, clean_question)
 
@@ -4319,6 +4377,18 @@ class ChatService:
                         clean_conv_id,
                     )
                     escalation_reason = None
+
+            # Avoid bogus escalation notices when the turn is a polite policy refusal
+            if (
+                escalation_reason is not None
+                and decision_res is not None
+                and decision_res.reason in {
+                    "competitor_comparison_refusal",
+                    "confidential_internal_info_refusal",
+                    "unauthorized_discount_refusal",
+                }
+            ):
+                escalation_reason = None
 
             if escalation_reason is not None:
                 answer = ensure_escalation_notice(answer, escalation_reason)

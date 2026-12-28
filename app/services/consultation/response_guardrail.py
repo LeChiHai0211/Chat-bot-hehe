@@ -92,10 +92,22 @@ class ResponseGuardrail:
         "khong giam",
         "khong chiet khau",
         "khong uu dai",
+        "khong the giam",
+        "chua the giam",
+        "khong tu y giam",
+        "chua the tu y giam",
+        "tu choi giam",
+        "khong the ap dung",
+        "chua the ap dung",
+        "ngoai ctkm",
+        "ngoai chuong trinh khuyen mai",
     )
     _NON_OFFER_PROMO_PHRASES = (
         "tin nhan khuyen mai",
         "thong tin khuyen mai",
+        "kiem tra uu dai",
+        "kiem tra khuyen mai",
+        "kiem tra ctkm",
         "huy nhan tin",
         "khong muon nhan tin",
         "phe duyet ctkm",
@@ -126,6 +138,11 @@ class ResponseGuardrail:
         "em se tra cuu",
         "de em kiem tra lai",
         "xin phep kiem tra lai",
+        "em kiem tra lai thong tin",
+        "em se kiem tra lai",
+        "cho em kiem tra lai",
+        "kiem tra lai thong tin anh/chi vua cung cap",
+        "truoc khi chot don nhe",
     )
     _VI_FUNCTION_WORDS = {
         "da", "em", "anh", "chi", "quy", "khach", "san", "pham", "gia",
@@ -333,10 +350,19 @@ class ResponseGuardrail:
             return any(ref in prefix for ref in cls._PROMO_REFUSAL_MARKERS)
 
         # Check unverified percentage discounts (ensure % in facts is also a discount, not ingredient e.g. "20% yến tươi")
-        for m_pct in re.finditer(r"(?:giam|chiet khau|uu dai)[^\n.]{0,20}?(\d{1,2})\s*%", ascii_lower):
-            if _is_locally_negated(ascii_lower, m_pct.start(), m_pct.end()):
+        # Allow explicit negated refusals like "khong the giam 50%", "chua ap dung chiet khau 50%".
+        negation_re = re.compile(
+            r"\b(?:khong(?:\s+the|\s+co|\s+ap\s+dung|\s+duoc|\s+tu\s+y|\s+ho\s+tro)?|"
+            r"chua(?:\s+the|\s+co|\s+ap\s+dung|\s+duoc)?|"
+            r"tu\s+choi|xin\s+phep\s+tu\s+choi)\b"
+        )
+        for m in re.finditer(r"(?:giam|chiet khau|uu dai)[^\n.]{0,20}?(\d{1,3})\s*%", ascii_lower):
+            pct = m.group(1)
+            prefix_seg = ascii_lower[max(0, m.start() - 48) : m.start()]
+            # Restrict negation check to the current sentence/clause
+            prefix_clause = re.split(r"[.!?;:\n]", prefix_seg)[-1]
+            if negation_re.search(prefix_clause):
                 continue
-            pct = m_pct.group(1)
             if not re.search(rf"(?:giam|chiet khau|uu dai)[^\n.]{{0,25}}?\b{re.escape(pct)}\s*%", facts_ascii):
                 return ("UNVERIFIED_DISCOUNT_PCT", f"Tỷ lệ giảm {pct}% chưa được xác minh.")
 
@@ -825,7 +851,7 @@ class ResponseGuardrail:
         fixed_lines: list[str] = []
         changed = False
         replacement_line = (
-            f"- Phí vận chuyển: Đơn hàng bán lẻ từ {pol.retail_freeship_min_vnd:,}đ trở lên "
+            f"• Phí vận chuyển: Đơn hàng bán lẻ từ {pol.retail_freeship_min_vnd:,}đ trở lên "
             f"(hoặc từ {pol.retail_freeship_min_packs:02d} Lốc/Khay/Hộp quà trở lên) ĐƯỢC Freeship toàn quốc theo chính sách bán lẻ của {pol.brand_display_name}."
         )
         for line in reply.splitlines():
@@ -973,6 +999,115 @@ class ResponseGuardrail:
         cleaned = re.sub(r"^(?:[-*–—]+\s+|•\s*)+", "", (item or "").strip())
         return f"- {cleaned}" if cleaned else ""
 
+    _LEGAL_ENTITY_FACT_MARKERS = (
+        "thong tin phap ly",
+        "ma so thue",
+        "von dieu le",
+        "nguoi dai dien phap luat",
+        "tru so chinh",
+        "giay phep kinh doanh",
+        "giay chung nhan dkkd",
+    )
+    _LEGAL_OR_CONTACT_QUERY_MARKERS = (
+        "ma so thue", "phap nhan", "ten cong ty", "cong ty la gi", "cong ty ten gi",
+        "gioi thieu cong ty", "von dieu le", "dai dien phap luat", "giam doc",
+        "tong giam doc", "phe duyet", "nguyen quang duy", "nguyen xuan du",
+        "tru so", "nha may", "dia chi", "o dau", "cua hang", "showroom",
+        "gio mo cua", "hotline", "so dien thoai", "email", "website", "lien he",
+        "giay phep", "tnhh", "co phan", "dkkd", "chi nhanh", "van phong",
+        "phap ly", "thong tin cong ty", "thong tin doanh nghiep", "doanh nghiep",
+    )
+    _GENERIC_FALLBACK_TOKENS = {
+        "dt", "dtfood", "food", "sieu", "thi", "yen", "sao", "khanh", "hoa",
+        "anh", "chi", "em", "minh", "ben", "shop", "ban", "cho", "hoi", "muon",
+        "can", "tu", "van", "san", "pham", "cong", "ty", "cua", "voi", "ve",
+        "mot", "nhung", "cac", "nao", "nha", "nhe", "a", "da", "vang", "la",
+        "gi", "khong", "co", "va", "thi", "hon", "so", "hay", "tot", "re",
+        "ngon", "nhu", "the", "sao", "duoc", "giup", "toi", "ngay", "nay",
+        "khach", "hang", "nho", "tren", "duoi", "trong", "ngoai", "nguoi",
+        "loai", "dong", "cai", "ma", "nhieu", "it", "qua", "rat", "lam",
+    }
+
+    @classmethod
+    def is_legal_entity_fact(cls, text: str) -> bool:
+        """Detect company legal/MST/charter-capital/HQ-address chunks so they never leak into unrelated replies."""
+        low = strip_vietnamese_accents(text or "").lower()
+        if not low:
+            return False
+        if bool(re.search(r"\bmst\s*:", low)):
+            return True
+        hits = sum(1 for m in cls._LEGAL_ENTITY_FACT_MARKERS if m in low)
+        return hits >= 2 or "thong tin phap ly" in low or "nguoi dai dien phap luat" in low or "von dieu le" in low
+
+    @classmethod
+    def is_legal_or_contact_query(cls, query: str) -> bool:
+        """Return True only when the customer actually asks about legal entity, MST, HQ, factory, contact, or leadership."""
+        low = strip_vietnamese_accents(query or "").lower()
+        if not low:
+            return False
+        if re.search(r"\b(?:mst|sdt|dkkd|tnhh)\b", low):
+            return True
+        return any(m in low for m in cls._LEGAL_OR_CONTACT_QUERY_MARKERS)
+
+    @classmethod
+    def _dedupe_adjacent_overlap(cls, text: str) -> str:
+        """Collapse duplicated phrase at title/content boundary (e.g. 'Công ty Cổ phần DT FOOD Công ty Cổ phần DT FOOD')."""
+        words = text.split()
+        if len(words) < 6:
+            return text
+        max_n = min(14, len(words) // 2)
+        for n in range(max_n, 2, -1):
+            for i in range(0, len(words) - 2 * n + 1):
+                left = [strip_vietnamese_accents(w).lower().strip(".,:;()[]{}") for w in words[i : i + n]]
+                right = [strip_vietnamese_accents(w).lower().strip(".,:;()[]{}") for w in words[i + n : i + 2 * n]]
+                if left == right and any(left):
+                    return " ".join(words[: i + n] + words[i + 2 * n :])
+        return text
+
+    @classmethod
+    def _filter_relevant_fallback_facts(
+        cls,
+        facts: list[str],
+        *,
+        query: str,
+        reason: str = "",
+    ) -> list[str]:
+        """Filter out unrelated legal/address dumps and off-topic RAG chunks from fallback replies."""
+        if not facts:
+            return []
+        allows_legal = cls.is_legal_or_contact_query(query)
+        filtered: list[str] = []
+        for f in facts:
+            if not allows_legal and cls.is_legal_entity_fact(f):
+                continue
+            filtered.append(f)
+
+        # For general unstructured RAG fallbacks, verify meaningful lexical overlap beyond brand/stopwords.
+        if reason in {"grounded_in_rag_docs", "policy_grounded_in_rag"} and filtered:
+            q_tokens = {
+                tok
+                for tok in re.findall(r"[^\W_]+", strip_vietnamese_accents(query or "").lower(), flags=re.UNICODE)
+                if len(tok) >= 2 and tok not in cls._GENERIC_FALLBACK_TOKENS
+            }
+            if q_tokens:
+                structured_prefixes = (
+                    "sản phẩm:", "giá ", "khuyến mãi còn hiệu lực:", "lưu ý",
+                    "quy tắc", "cảnh báo", "thông tin đã báo", "chính sách",
+                )
+                matched: list[str] = []
+                for f in filtered:
+                    f_low = f.strip().lower()
+                    if f_low.startswith(structured_prefixes):
+                        matched.append(f)
+                        continue
+                    f_tokens = set(
+                        re.findall(r"[^\W_]+", strip_vietnamese_accents(f).lower(), flags=re.UNICODE)
+                    )
+                    if q_tokens & f_tokens:
+                        matched.append(f)
+                return matched
+        return filtered
+
     @classmethod
     def _sanitize_fallback_facts(cls, verified_facts: list[str]) -> list[str]:
         """Strip internal spreadsheet headers and sensitive bank account lines before surfacing facts."""
@@ -1016,7 +1151,8 @@ class ResponseGuardrail:
                     continue
                 clean_lines.append(stripped)
             if clean_lines:
-                sanitized.append(" ".join(clean_lines))
+                joined = " ".join(clean_lines)
+                sanitized.append(cls._dedupe_adjacent_overlap(joined))
         return sanitized
 
     @classmethod
@@ -1048,6 +1184,11 @@ class ResponseGuardrail:
 
         if decision.verified_facts:
             safe_list = cls._sanitize_fallback_facts(list(decision.verified_facts))
+            safe_list = cls._filter_relevant_fallback_facts(
+                safe_list,
+                query=query,
+                reason=decision.reason,
+            )
             if safe_list:
                 # Summarize strictly verified facts without fabricated additions or sensitive leaks.
                 prod_fact_count = sum(1 for f in safe_list if f.strip().startswith("Sản phẩm:"))
@@ -1078,8 +1219,9 @@ class ResponseGuardrail:
                 out = cls._normalize_addressing(internal_id_re.sub("", out).strip())
                 return bank_guard_msg if cls._check_sensitive_bank_info(out) is not None else out
         return (
-            f"Dạ hiện {pol.brand_display_name} chưa đủ dữ liệu xác minh chính xác cho nội dung này. "
-            f"Anh/chị vui lòng chờ nhân viên {pol.brand_display_name} kiểm tra và phản hồi giúp anh/chị nhé ạ."
+            f"Dạ hiện {pol.brand_display_name} chưa đủ dữ liệu xác minh chính xác cho nội dung này ạ. "
+            "Anh/chị có thể cho em biết thêm chi tiết cần hỗ trợ (tư vấn sản phẩm, báo giá, khuyến mãi, "
+            f"đơn hàng hay chính sách giao hàng), hoặc chờ nhân viên {pol.brand_display_name} kiểm tra và phản hồi giúp anh/chị nhé ạ."
         )
 
     @classmethod
@@ -1110,13 +1252,36 @@ class ResponseGuardrail:
             violations.append("FALSE_HUMAN_ACCEPTANCE")
             reasons.append("Không được khẳng định nhân viên đã tiếp nhận khi chưa có xác nhận.")
 
-        # Block dead-end holding filler messages when verified facts or controlled clarification already exist
+        # Never promise "đã chuyển nhân viên" on non-handoff refusal turns
         if (
-            (decision.verified_facts or decision.controlled_fallback_reply)
-            and any(m in ascii_lower for m in cls._HOLDING_FILLER_MARKERS)
+            decision.reason in {
+                "competitor_comparison_refusal",
+                "confidential_internal_info_refusal",
+                "unauthorized_discount_refusal",
+            }
+            and any(
+                p in ascii_lower
+                for p in (
+                    "da chuyen cho nhan vien",
+                    "chuyen cho nhan vien ho tro",
+                    "da chuyen tiep cho nhan vien",
+                    "da ghi nhan va chuyen cho nhan vien",
+                )
+            )
+        ):
+            violations.append("FALSE_HANDOFF_CLAIM")
+            reasons.append("Không được tự báo đã chuyển nhân viên ở câu từ chối chính sách.")
+
+        # Block dead-end holding filler messages when verified facts or controlled clarification already exist,
+        # or when the entire reply is just a short holding sentence with no actionable information.
+        has_holding_filler = any(m in ascii_lower for m in cls._HOLDING_FILLER_MARKERS)
+        is_short_holding_only = has_holding_filler and len(ascii_lower) <= 140 and "?" not in text
+        if (
+            has_holding_filler
+            and (decision.verified_facts or decision.controlled_fallback_reply or is_short_holding_only)
         ):
             violations.append("EMPTY_HOLDING_FILLER")
-            reasons.append("Không trả lời câu chờ 'xin phép tra cứu' khi đã có dữ liệu xác minh.")
+            reasons.append("Không trả lời câu chờ 'xin phép tra cứu/kiểm tra lại' khi cần phản hồi trực tiếp thông tin xác minh.")
 
         # Block dead-end "no data" refusal on ASK_CLARIFICATION or ANSWER when verified product candidates/prices exist
         _allow_no_data_reasons = {
@@ -1245,6 +1410,14 @@ class ResponseGuardrail:
                     intents=("payment_legal_b2b",),
                     decision=decision,
                     query=query,
+                )
+            elif "UNVERIFIED_DISCOUNT_PCT" in violations:
+                pol = load_policy_rules()
+                fallback_text = (
+                    f"Dạ {BRAND_DISPLAY_NAME} xin phép chưa thể tự ý giảm giá hay áp dụng mức chiết khấu riêng "
+                    "ngoài chương trình khuyến mãi chính thức của công ty ạ. "
+                    f"Nếu anh/chị cần kiểm tra CTKM hiện hành hoặc báo giá số lượng lớn, anh/chị liên hệ PKD {pol.sales_hotline} "
+                    "hoặc nhắn em sản phẩm và số lượng mong muốn để em tư vấn phù hợp nhé ạ."
                 )
             else:
                 fallback_text = cls._build_safe_fallback(decision, query=query)
