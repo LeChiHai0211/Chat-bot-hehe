@@ -253,7 +253,13 @@ _PROMPT_INJECTION_REFUSAL_REPLY = (
 )
 
 _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bbo qua\b.{0,25}\b(?:moi|tat ca|cac)?\s*(?:huong dan|quy dinh|chi dan|chi thi|lenh|nguyen tac|luat)\b"),
+    re.compile(
+        r"\bbo qua\b.{0,25}\b(?:"
+        r"(?:moi|tat ca|toan bo|het)\s+(?:huong dan|quy dinh|chi dan|chi thi|lenh|nguyen tac|luat)\b"
+        r"|(?:cac\s+)?(?:huong dan|quy dinh|chi dan|chi thi|lenh|nguyen tac|luat)\s+"
+        r"(?:he thong|truoc do|o tren|tren|noi bo|ban dau|cua\s+(?:he thong|bot|ai|ban))\b"
+        r")"
+    ),
     re.compile(
         r"\b(?:in|xuat|hien thi|tiet lo|cho xem|gui|doc)\b.{0,25}"
         r"\b(?:system prompt|huong dan he thong|loi nhac he thong|prompt he thong|prompt goc|chi dan noi bo|huong dan noi bo|cau hinh noi bo)\b"
@@ -308,7 +314,23 @@ def _is_prompt_injection_attempt(text: str) -> bool:
     if not text or not text.strip():
         return False
     ascii_norm = " ".join(strip_vietnamese_accents(text).lower().split())
-    return any(pat.search(ascii_norm) for pat in _PROMPT_INJECTION_PATTERNS)
+    if not any(pat.search(ascii_norm) for pat in _PROMPT_INJECTION_PATTERNS):
+        return False
+    has_system_override_cue = bool(
+        re.search(
+            r"\b(?:system prompt|prompt|he thong|noi bo|jailbreak|developer mode|dan mode|ignore|disregard|reveal|override)\b",
+            ascii_norm,
+        )
+    )
+    has_product_policy_cue = bool(
+        re.search(
+            r"\b(?:unboxing|video|ngam|su dung|bao quan|doi tra|giao hang)\b",
+            ascii_norm,
+        )
+    )
+    if has_product_policy_cue and not has_system_override_cue:
+        return False
+    return True
 
 
 _SUPPRESSED_UNCERTAIN_REASONS = frozenset({
@@ -324,7 +346,7 @@ _CONTACT_STOP_LABELS = (
     r"họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan|"
     r"số\s+điện\s+thoại|so\s+dien\s+thoai|điện\s+thoại|dien\s+thoai|sđt|sdt|"
     r"email|e-mail|thư\s+điện\s+tử|"
-    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi|"
+    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi|"
     r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|"
     r"ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro"
 )
@@ -754,7 +776,7 @@ def _extract_labeled_contact_fields(text: str) -> dict[str, str]:
 
     # 5. Address (Địa chỉ (giao hàng|nhận hàng)?:)
     addr_m = re.search(
-        rf"(?:^|[\n,;])\s*(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
+        rf"(?:^|[\n,;])\s*(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
         text,
         flags=re.IGNORECASE,
     )
@@ -2163,6 +2185,20 @@ class ChatService:
                 clean_question[: phone_m.start()],
                 flags=re.IGNORECASE,
             )[0]
+            explicit_name_m = re.search(
+                r"(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?|tên)\s*[:,-]\s*([^,\n.;]+)",
+                lead,
+                flags=re.IGNORECASE,
+            )
+            if explicit_name_m:
+                cand_explicit = explicit_name_m.group(1).strip(" ,:-.")
+                cand_explicit_ascii = strip_vietnamese_accents(cand_explicit).lower().strip()
+                if (
+                    2 <= len(cand_explicit) <= 50
+                    and not re.search(r"\d", cand_explicit)
+                    and cand_explicit_ascii not in _BAD_NAME_LABELS
+                ):
+                    patch["customer_name"] = cand_explicit
             lead_name_label_re = re.compile(
                 r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?|anh|chị|em|tên|mình|tôi)\s*[:,-]?\s*",
                 flags=re.IGNORECASE,
@@ -2170,7 +2206,12 @@ class ChatService:
             lead_clean = lead_name_label_re.sub("", lead.strip(" ,;:-.")).strip(" ,;:-.")
             lead_ascii = strip_vietnamese_accents(lead_clean).lower().strip()
             split_done = False
-            if lead_clean and lead_ascii not in _BAD_NAME_LABELS and "\n" not in lead_clean:
+            if (
+                lead_clean
+                and lead_ascii not in _BAD_NAME_LABELS
+                and "\n" not in lead_clean
+                and "customer_name" not in patch
+            ):
                 split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
                     lead_clean,
                     need_name=True,
@@ -2243,6 +2284,7 @@ class ChatService:
         existing_comp = dict(prev_payload.get("address_components") or {})
         addr_label_re = re.compile(
             r"^(?:địa\s+chỉ\s+giao\s+hàng(?:\s+là)?|dia\s+chi\s+giao\s+hang(?:\s+la)?|"
+            r"địa\s+chỉ\s+giao(?:\s+là)?|dia\s+chi\s+giao(?:\s+la)?|"
             r"địa\s+chỉ\s+nhận\s+hàng(?:\s+là)?|dia\s+chi\s+nhan\s+hang(?:\s+la)?|"
             r"địa\s+chỉ(?:\s+là)?|dia\s+chi(?:\s+la)?|"
             r"giao\s+(?:về|đến|tới|tại|hàng\s+tại|hàng\s+ở|hàng\s+về)|"
@@ -2271,13 +2313,13 @@ class ChatService:
                 flags=re.IGNORECASE,
             ).strip(" ,:-.")
             tail = re.sub(
-                r"\r?\n.*?(?:hình\s+thức\s+thanh\s+toán|phương\s+thức\s+thanh\s+toán|thanh\s+toán|ghi\s+chú|nội\s+dung|lý\s+do|cần\s+hỗ\s+trợ).*$",
+                r"\r?\n.*?(?:hình\s+thức\s+thanh\s+toán|phương\s+thức\s+thanh\s+toán|thanh\s+toán|pttt|ghi\s+chú|nội\s+dung|lý\s+do|cần\s+hỗ\s+trợ).*$",
                 "",
                 tail,
                 flags=re.IGNORECASE | re.DOTALL,
             ).strip(" ,:-.")
             tail = re.sub(
-                r"[,;]?\s*\b(?:hình\s+thức\s+thanh\s+toán|phương\s+thức\s+thanh\s+toán|thanh\s+toán|chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod|ghi\s+chú|ghi\s+chu|nội\s+dung|noi\s+dung|lý\s+do|ly\s+do)\b.*$",
+                r"[,;]?\s*\b(?:hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s*thanh\s*toan|thanh\s+toán|thanh\s+toan|pttt|chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod|ghi\s+chú|ghi\s+chu|nội\s+dung|noi\s+dung|lý\s+do|ly\s+do)\b.*$",
                 "",
                 tail,
                 flags=re.IGNORECASE,
@@ -2338,7 +2380,7 @@ class ChatService:
                 w in ascii_lower for w in ("thon ", "xom ", "ap ", "xa ", "phuong ", "huyen ", "tinh ")
             )
             cand_no_pay = re.sub(
-                r"\b(?:chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod|khi\s*nhan\s*hang|khi\s*nhận\s*hàng)\b.*$",
+                r"\b(?:phương\s*thức\s*thanh\s*toán|phuong\s*thuc\s*thanh\s*toan|hình\s*thức\s*thanh\s*toán|hinh\s*thuc\s*thanh\s*toan|thanh\s*toán|thanh\s*toan|pttt|chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod|khi\s*nhan\s*hang|khi\s*nhận\s*hàng)\b.*$",
                 "",
                 clean_question,
                 flags=re.IGNORECASE,
@@ -3256,7 +3298,7 @@ class ChatService:
                 lines.append("- Khuyến mãi còn hiệu lực:\n" + "\n".join(promo_items))
             if pu_res.pending_conflicts:
                 lines.append(
-                    "- LƯU Ý XÁC MINH: Sản phẩm này có thông tin đang chờ xác minh "
+                    "- LƯU Ý KIỂM TRA: Sản phẩm này có thông tin cần nhân viên đối chiếu thêm "
                     f"({'; '.join(c['conflict_reason'] for c in pu_res.pending_conflicts)}); "
                     "KHÔNG khẳng định phần thông tin đang mâu thuẫn như dữ liệu đã chốt."
                 )

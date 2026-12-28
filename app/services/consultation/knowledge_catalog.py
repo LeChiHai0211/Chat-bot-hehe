@@ -1005,6 +1005,7 @@ class KnowledgeCatalogService:
                     and col_promo not in {"—", "-", "Không", "Không áp dụng"}
                     and "mã bổ sung" not in col_promo.lower()
                     and "chưa có trong bảng" not in col_promo.lower()
+                    and "không nằm trong ctkm" not in col_promo.lower()
                 ):
                     promo_title = f"CTKM T12/2026 - {t_sku or t_name}"
                     self.upsert_promotion(
@@ -1593,6 +1594,8 @@ class KnowledgeCatalogService:
                 for p in (
                     "chưa có trong bảng CTKM T12/2026",
                     "chưa nằm trong bảng CTKM T12/2026",
+                    "chưa nằm trong CTKM T12/2026",
+                    "không nằm trong CTKM T12/2026",
                     "chưa áp dụng CTKM T12/2026",
                 )
             ):
@@ -1600,11 +1603,11 @@ class KnowledgeCatalogService:
                     team_id=team_id,
                     entity_type="promotion",
                     entity_ref="DT-YS70",
-                    conflict_reason="Mã bổ sung chưa có trong bảng CTKM T12/2026 chính thức",
+                    conflict_reason="Mã sản phẩm không nằm trong CTKM T12/2026",
                     source_a=source,
                     value_a="DTNest Đường phèn Nhân sâm 70ml (DT-YS70)",
                     source_b=source,
-                    value_b="Chưa nằm trong bảng CTKM T12/2026",
+                    value_b="Không nằm trong CTKM T12/2026",
                 )
 
         if prune_orphans:

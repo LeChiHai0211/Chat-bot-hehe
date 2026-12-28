@@ -208,6 +208,9 @@ class Settings(BaseSettings):
     messenger_webhook_max_age_seconds: int = 300
     messenger_app_id: str = ""
     staff_messenger_psids: str = ""
+    staff_psid_names: str = ""
+    staff_directory_names: str = ""
+    staff_command_require_confirmation: bool = False
     messenger_queue_backend: str = "sqlite"
     messenger_debounce_seconds: float = 3.0
     messenger_max_wait_seconds: float = 8.0

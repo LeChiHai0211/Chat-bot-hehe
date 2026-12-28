@@ -64,6 +64,8 @@ class ResponseGuardrail:
         "chua duoc xac nhan",
         "chua co trong",
         "chua nam trong",
+        "khong co trong",
+        "khong nam trong",
         "cho nhan vien xac minh",
         "chua co du lieu xac minh",
         "dang xay dung",
@@ -964,7 +966,7 @@ class ResponseGuardrail:
         ) and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
             return (
                 f"Dạ hiện bảng chiết khấu bậc thang dành cho Đại lý/Nhà phân phối và quy định giá bán tối thiểu (MAP) "
-                f"của {pol.brand_display_name} đang trong quá trình xây dựng và chuẩn hóa, chưa có số liệu chính thức ạ. "
+                f"của {pol.brand_display_name} hiện chưa có bảng công bố công khai trên kênh tự động ạ. "
                 f"Anh/chị vui lòng liên hệ trực tiếp Phòng Kinh doanh ({pol.sales_hotline} hoặc email {pol.business_email}) "
                 f"để được tư vấn chính sách đại lý phù hợp nhất nhé ạ."
             )
@@ -1023,7 +1025,7 @@ class ResponseGuardrail:
                 [
                     f"Dạ lưu ý y khoa về sản phẩm {pol.brand_display_name}:",
                     "- Sản phẩm là thực phẩm bổ sung/dinh dưỡng, không phải thuốc và không thay thế thuốc chữa bệnh.",
-                    "- Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); chỉ số đường huyết (GI) và ngưỡng dùng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên chưa có số liệu chính thức ạ.",
+                    "- Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức, và KHÔNG khuyến nghị sử dụng yến trẻ em cho trẻ dưới 12 tháng tuổi ạ.",
                     f"Anh/chị vui lòng tham khảo ý kiến bác sĩ/chuyên gia y tế trước khi sử dụng, hoặc liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} để được hỗ trợ thêm nhé ạ.",
                 ]
             )
@@ -1495,7 +1497,7 @@ class ResponseGuardrail:
                                 *bullets,
                                 "",
                                 "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
-                                "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ.",
+                                "hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ.",
                             ]
                         )
                     else:
@@ -1515,7 +1517,7 @@ class ResponseGuardrail:
                 pol = load_policy_rules()
                 fallback_text = (
                     f"Dạ các dòng yến trẻ em của {pol.brand_display_name} chỉ phù hợp cho trẻ từ 1 tuổi (12 tháng) trở lên; "
-                    "ngưỡng sử dụng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên em chưa thể khuyến nghị sản phẩm cho bé ạ. "
+                    "KHÔNG khuyến nghị sử dụng cho trẻ dưới 12 tháng tuổi ạ. "
                     f"Anh/chị vui lòng tham khảo ý kiến bác sĩ nhi khoa hoặc liên hệ CSKH {pol.inspection_privacy_hotline} để được hỗ trợ thêm nhé ạ."
                 )
             elif "UNVERIFIED_RETURN_EXCEPTION" in violations:

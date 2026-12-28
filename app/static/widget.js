@@ -1115,6 +1115,47 @@
       "  flex-shrink: 0;",
       "}",
       ".dt-error[hidden] { display: none; }",
+      ".dt-staff-badge {",
+      "  display: inline-block;",
+      "  font-size: 10px;",
+      "  font-weight: 700;",
+      "  color: #0F766E;",
+      "  background: #CCFBF1;",
+      "  border-radius: 9999px;",
+      "  padding: 1px 6px;",
+      "  margin-bottom: 4px;",
+      "}",
+      ".dt-msg-row.staff .dt-bubble {",
+      "  background: #F0FDFA;",
+      "  border: 1px solid #99F6E4;",
+      "}",
+      ".dt-confirm-bar {",
+      "  margin: 0 12px 8px 12px;",
+      "  padding: 10px 12px;",
+      "  border-radius: 12px;",
+      "  background: #FEF2F2;",
+      "  border: 1px solid #FECACA;",
+      "  color: #7F1D1D;",
+      "  font-size: 12px;",
+      "  line-height: 1.45;",
+      "}",
+      ".dt-confirm-bar[hidden] { display: none; }",
+      ".dt-confirm-actions { display: flex; gap: 8px; margin-top: 8px; justify-content: flex-end; }",
+      ".dt-confirm-btn {",
+      "  border: 1px solid #D1D5DB;",
+      "  background: #FFFFFF;",
+      "  color: #374151;",
+      "  border-radius: 8px;",
+      "  padding: 4px 10px;",
+      "  font-size: 12px;",
+      "  font-weight: 600;",
+      "  cursor: pointer;",
+      "}",
+      ".dt-confirm-btn.danger {",
+      "  border-color: #DC2626;",
+      "  background: #DC2626;",
+      "  color: #FFFFFF;",
+      "}",
       ".dt-retry-btn {",
       "  border: 1px solid #FCA5A5;",
       "  background: #FFFFFF;",
@@ -1235,6 +1276,9 @@
       sessionEpoch: 0,
       hasUserMessage: false,
       escalated: false,
+      renderedMessageCount: 0,
+      pollTimerId: null,
+      isPolling: false,
       lastFailedQuestion: "",
       unreadCount: 0,
       destroyed: false,
@@ -1382,8 +1426,9 @@
       if (!els.messages) {
         return;
       }
+      var isStaff = role === "staff";
       var row = document.createElement("div");
-      row.className = "dt-msg-row " + (role === "user" ? "user" : "assistant");
+      row.className = "dt-msg-row " + (role === "user" ? "user" : (isStaff ? "assistant staff" : "assistant"));
 
       var bubble = document.createElement("div");
       bubble.className = "dt-bubble";
@@ -1391,6 +1436,12 @@
       if (role === "user") {
         bubble.textContent = String(content || "");
       } else {
+        if (isStaff) {
+          var badge = document.createElement("div");
+          badge.className = "dt-staff-badge";
+          badge.textContent = "Nhân viên DT Food";
+          bubble.appendChild(badge);
+        }
         bubble.appendChild(renderSafeMarkdown(content));
       }
       row.appendChild(bubble);
@@ -1535,19 +1586,22 @@
       }
 
       var hasUser = false;
+      var renderedCount = 0;
       if (Array.isArray(historyMessages) && historyMessages.length > 0) {
         for (var i = 0; i < historyMessages.length; i += 1) {
           var item = historyMessages[i];
           if (!item || !item.content) {
             continue;
           }
-          var role = item.role === "user" ? "user" : "assistant";
+          var role = item.role === "user" ? "user" : (item.role === "staff" ? "staff" : "assistant");
           if (role === "user") {
             hasUser = true;
           }
           appendMessageBubble(role, item.content);
         }
+        renderedCount = historyMessages.length;
       }
+      state.renderedMessageCount = renderedCount;
 
       state.hasUserMessage = hasUser;
       els.quickReplies = document.createElement("div");
@@ -1585,6 +1639,115 @@
       if (!state.hasUserMessage && !state.hasRestoredMessages) {
         renderInitialMessages([]);
       }
+    }
+
+    function stopHandoffPolling() {
+      if (state.pollTimerId !== null) {
+        clearInterval(state.pollTimerId);
+        state.pollTimerId = null;
+      }
+      state.isPolling = false;
+    }
+
+    function pollHandoffUpdates() {
+      if (
+        state.destroyed ||
+        !state.isOpen ||
+        !state.escalated ||
+        state.isSending ||
+        state.isPolling ||
+        !state.apiBase ||
+        !session.session_token ||
+        (document && document.hidden)
+      ) {
+        return;
+      }
+      var epoch = state.sessionEpoch;
+      var url =
+        state.apiBase +
+        "/v1/widget/conversations/" +
+        encodeURIComponent(session.conversation_id) +
+        "?user_id=" +
+        encodeURIComponent(session.user_id);
+      state.isPolling = true;
+      fetch(url, {
+        method: "GET",
+        headers: buildHeaders(state.widgetKey, false, session.session_token)
+      })
+        .then(function (res) {
+          if (!res.ok) {
+            return null;
+          }
+          return res.json();
+        })
+        .then(function (data) {
+          if (state.destroyed || state.sessionEpoch !== epoch || !data) {
+            return;
+          }
+          if (Array.isArray(data.messages) && data.messages.length > state.renderedMessageCount) {
+            for (var i = state.renderedMessageCount; i < data.messages.length; i += 1) {
+              var msg = data.messages[i];
+              if (!msg || !msg.content) {
+                continue;
+              }
+              var r = msg.role === "user" ? "user" : (msg.role === "staff" ? "staff" : "assistant");
+              appendMessageBubble(r, msg.content);
+            }
+            state.renderedMessageCount = data.messages.length;
+          }
+          var hStatus =
+            typeof data.handoff_status === "string"
+              ? data.handoff_status.trim().toLowerCase()
+              : "";
+          if (
+            hStatus === "closed" ||
+            hStatus === "cancelled" ||
+            hStatus === "resolved" ||
+            (!hStatus && data.handoff_taken_over === false)
+          ) {
+            state.escalated = false;
+            renderHandoffBanner();
+            stopHandoffPolling();
+          }
+        })
+        .catch(function () {
+          // Ignore transient polling errors silently
+        })
+        .then(function () {
+          state.isPolling = false;
+        });
+    }
+
+    function startHandoffPolling() {
+      if (state.destroyed || !state.isOpen || !state.escalated || !session.session_token) {
+        return;
+      }
+      if (state.pollTimerId !== null) {
+        return;
+      }
+      state.pollTimerId = setInterval(pollHandoffUpdates, 4000);
+    }
+
+    function hideResetConfirmation() {
+      if (els.confirmBar) {
+        els.confirmBar.hidden = true;
+      }
+    }
+
+    function requestResetConfirmation() {
+      if (state.destroyed || !els.confirmBar) {
+        return;
+      }
+      if (!state.hasUserMessage && !state.hasRestoredMessages && !state.escalated) {
+        resetConversation();
+        return;
+      }
+      if (els.confirmText) {
+        els.confirmText.textContent = state.escalated
+          ? "Anh/chị đang trong phiên hỗ trợ nhân viên. Có chắc muốn xóa cuộc trò chuyện này để tạo mới không?"
+          : "Anh/chị có chắc muốn xóa cuộc trò chuyện hiện tại để bắt đầu lại không?";
+      }
+      els.confirmBar.hidden = false;
     }
 
     function restoreHistoryIfNeeded() {
@@ -1633,6 +1796,15 @@
             state.hasRestoredMessages = true;
             renderInitialMessages(data.messages);
           }
+          var restoredStatus =
+            typeof data.handoff_status === "string"
+              ? data.handoff_status.trim().toLowerCase()
+              : "";
+          if (restoredStatus === "pending_agent" || restoredStatus === "accepted") {
+            state.escalated = true;
+            renderHandoffBanner();
+            startHandoffPolling();
+          }
         })
         .catch(function (err) {
           console.warn("[DTChatWidget] Could not restore conversation history:", err);
@@ -1669,6 +1841,9 @@
           applyConfigToUi();
           if (state.isOpen) {
             restoreHistoryIfNeeded();
+      if (state.escalated) {
+        startHandoffPolling();
+      }
           } else if (state.config.open || state.pendingOpen) {
             state.pendingOpen = false;
             openPopup();
@@ -1707,9 +1882,11 @@
       }
 
       hideError();
+      hideResetConfirmation();
 
       if (!opts.isRetry) {
         state.hasUserMessage = true;
+        state.renderedMessageCount += 1;
         updateQuickRepliesVisibility();
         appendMessageBubble("user", text);
         if (els.input && !opts.keepInput) {
@@ -1813,6 +1990,7 @@
           }
 
           if (data && data.answer) {
+            state.renderedMessageCount += 1;
             appendMessageBubble("assistant", data.answer, data.sources);
           }
 
@@ -1829,9 +2007,11 @@
             ) {
               state.escalated = false;
               renderHandoffBanner();
+              stopHandoffPolling();
             } else if (data.escalated) {
               state.escalated = true;
               renderHandoffBanner();
+              startHandoffPolling();
             }
           }
 
@@ -1877,6 +2057,9 @@
       els.launcherIcon.appendChild(createSvgIcon("close"));
 
       restoreHistoryIfNeeded();
+      if (state.escalated) {
+        startHandoffPolling();
+      }
       if (!state.unavailable && els.input) {
         setTimeout(function () {
           if (state.isOpen && els.input && !els.input.disabled) {
@@ -1891,6 +2074,8 @@
         return;
       }
       state.isOpen = false;
+      stopHandoffPolling();
+      hideResetConfirmation();
       els.window.classList.remove("is-open");
       els.window.setAttribute("aria-hidden", "true");
       els.launcher.setAttribute("aria-label", "Mở trợ lý chat");
@@ -1918,6 +2103,9 @@
       state.hasRestoredMessages = false;
       state.shouldRestoreHistory = false;
       state.escalated = false;
+      state.renderedMessageCount = 0;
+      stopHandoffPolling();
+      hideResetConfirmation();
       hideTypingIndicator();
       hideError();
 
@@ -2004,7 +2192,7 @@
       resetBtn.title = "Tạo hội thoại mới";
       resetBtn.setAttribute("aria-label", "Tạo hội thoại mới");
       resetBtn.appendChild(createSvgIcon("reset"));
-      resetBtn.addEventListener("click", resetConversation);
+      resetBtn.addEventListener("click", requestResetConfirmation);
 
       var closeBtn = document.createElement("button");
       closeBtn.type = "button";
@@ -2034,6 +2222,33 @@
       handoff.hidden = true;
       els.handoff = handoff;
       win.appendChild(handoff);
+
+      // Inline confirmation bar before deleting/resetting conversation
+      var confirmBar = document.createElement("div");
+      confirmBar.className = "dt-confirm-bar";
+      confirmBar.hidden = true;
+      var confirmText = document.createElement("div");
+      var confirmActions = document.createElement("div");
+      confirmActions.className = "dt-confirm-actions";
+      var confirmCancelBtn = document.createElement("button");
+      confirmCancelBtn.type = "button";
+      confirmCancelBtn.className = "dt-confirm-btn";
+      confirmCancelBtn.textContent = "Hủy";
+      confirmCancelBtn.addEventListener("click", hideResetConfirmation);
+      var confirmOkBtn = document.createElement("button");
+      confirmOkBtn.type = "button";
+      confirmOkBtn.className = "dt-confirm-btn danger";
+      confirmOkBtn.textContent = "Xác nhận xóa";
+      confirmOkBtn.addEventListener("click", function () {
+        resetConversation();
+      });
+      confirmActions.appendChild(confirmCancelBtn);
+      confirmActions.appendChild(confirmOkBtn);
+      confirmBar.appendChild(confirmText);
+      confirmBar.appendChild(confirmActions);
+      els.confirmBar = confirmBar;
+      els.confirmText = confirmText;
+      win.appendChild(confirmBar);
 
       // Error box
       var errorBox = document.createElement("div");
@@ -2170,6 +2385,7 @@
       state.destroyed = true;
       state.isOpen = false;
       state.mounted = false;
+      stopHandoffPolling();
       if (documentKeyHandler) {
         document.removeEventListener("keydown", documentKeyHandler);
         documentKeyHandler = null;

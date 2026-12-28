@@ -312,7 +312,7 @@ class PromotionRule:
         if self.status.strip().lower() != "active":
             return False, "Chương trình khuyến mãi hiện không còn hoạt động."
         if self.verification_status.strip().lower() != "verified":
-            return False, "Chương trình khuyến mãi đang chờ xác minh."
+            return False, "Chương trình khuyến mãi hiện chưa được xác nhận áp dụng tự động."
 
         check_day = (as_of_date or _today_vn_iso())[:10]
         if self.start_date and check_day < self.start_date:
