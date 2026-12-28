@@ -555,7 +555,22 @@ class ResponseDecisionEngine:
                 )
             )
         )
-        wants_legal_entity = any(k in ascii_lower for k in ("ten phap nhan", "phap nhan", "giay phep", "co phan", "tnhh"))
+        wants_legal_entity = (
+            any(
+                k in ascii_lower
+                for k in (
+                    "ten phap nhan",
+                    "phap nhan",
+                    "giay phep",
+                    "co phan",
+                    "tnhh",
+                    "ma so thue",
+                    "von dieu le",
+                    "dang ky kinh doanh",
+                )
+            )
+            or cls._wb("mst", ascii_lower)
+        )
         wants_company_info = (
             not is_order_slot_filling
             and not wants_legal_entity
@@ -1232,7 +1247,7 @@ class ResponseDecisionEngine:
                 ]
                 comp_reply = (
                     f"Dạ {BRAND_DISPLAY_NAME} xin phép từ chối so sánh trực tiếp sản phẩm hay giá bán với các thương hiệu khác ạ, "
-                    "để đảm bảo khách quan và chỉ cung cấp thông tin đã xác minh của công ty. "
+                    "theo nguyên tắc không đem thương hiệu khác ra so sánh để đảm bảo khách quan. "
                     f"{BRAND_DISPLAY_NAME} chuyên sản xuất và phân phối Yến sào Khánh Hòa (DTNest, KhaNest), "
                     "Chè yến cao cấp, Rong nho tách nước Okinawa và Thạch/Nước trái cây dinh dưỡng, "
                     "đạt chứng nhận ATTP và hệ thống quản lý chất lượng ISO 9001:2015, ISO 22000:2018, HACCP Codex. "
@@ -1247,7 +1262,7 @@ class ResponseDecisionEngine:
                     source_refs=[],
                     controlled_fallback_reply=comp_reply,
                     response_guidance=(
-                        "Từ chối lịch sự việc so sánh trực tiếp sản phẩm hoặc giá với thương hiệu/đối thủ khác để đảm bảo khách quan. "
+                        "Từ chối lịch sự việc so sánh trực tiếp sản phẩm hoặc giá với thương hiệu/đối thủ khác theo nguyên tắc không đem thương hiệu khác ra so sánh (TUYỆT ĐỐI KHÔNG nói vì thiếu/chưa có dữ liệu xác minh về đối thủ và KHÔNG mời gọi PKD để so sánh giá). "
                         "Tự giới thiệu ngắn gọn về DT Food dựa trên dữ liệu đã xác minh (không lặp tên công ty, không nêu MST/địa chỉ nếu khách không hỏi). "
                         "Nếu khách có hỏi kèm sản phẩm/giá của DT Food thì giải đáp phần đó bình thường. "
                         "Trả lời tự nhiên đúng ngôn ngữ và ngữ cảnh câu hỏi (không sao chép máy móc câu mẫu), "
@@ -1307,7 +1322,7 @@ class ResponseDecisionEngine:
         # 1.07 Unauthorized discount demand / haggling (e.g. 'giảm cho chị 50% đi, chị chốt ngay')
         if needs.get("is_unauthorized_discount") or self._is_unauthorized_discount_demand(raw_query):
             disc_reply = (
-                f"Dạ {BRAND_DISPLAY_NAME} xin phép chưa thể tự ý giảm giá hay áp dụng mức chiết khấu riêng "
+                f"Dạ {BRAND_DISPLAY_NAME} xin phép không thể tự ý giảm giá hay áp dụng mức chiết khấu riêng "
                 "ngoài chương trình khuyến mãi chính thức của công ty ạ. "
                 "Các ưu đãi đang áp dụng đều được niêm yết công khai theo từng sản phẩm và từng thời điểm. "
                 "Nếu anh/chị muốn kiểm tra khuyến mãi hiện hành, chọn dòng sản phẩm phù hợp ngân sách "
@@ -1327,7 +1342,7 @@ class ResponseDecisionEngine:
                 response_guidance=(
                     "Từ chối lịch sự việc tự ý giảm giá/chiết khấu theo đúng mức khách vừa đề nghị (ví dụ 30%, 50%, số tiền cụ thể...) "
                     "vì nằm ngoài chương trình khuyến mãi chính thức của DT Food. "
-                    "CÓ THỂ nhắc lại mức khách hỏi ở thể phủ định tự nhiên (ví dụ 'chưa thể giảm 30%'), nhưng TUYỆT ĐỐI KHÔNG hứa giảm hay áp dụng chiết khấu chưa xác minh. "
+                    "CÓ THỂ nhắc lại mức khách hỏi ở thể phủ định tự nhiên (ví dụ 'không thể giảm 30%'), nhưng TUYỆT ĐỐI KHÔNG hứa giảm hay áp dụng chiết khấu chưa xác minh. "
                     "Nếu tài liệu có sản phẩm/CTKM hợp lệ liên quan đến câu hỏi thì gợi ý ngắn gọn; "
                     f"nếu khách mua số lượng lớn thì hướng dẫn liên hệ PKD {pol.sales_hotline}. "
                     "Trả lời linh hoạt theo ngữ cảnh và ngôn ngữ của khách; KHÔNG tự phát mã chuyển nhân viên và KHÔNG nói đã chuyển cho nhân viên."

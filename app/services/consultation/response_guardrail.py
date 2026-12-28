@@ -1467,7 +1467,7 @@ class ResponseGuardrail:
             elif "UNVERIFIED_DISCOUNT_PCT" in violations:
                 pol = load_policy_rules()
                 fallback_text = (
-                    f"Dạ {BRAND_DISPLAY_NAME} xin phép chưa thể tự ý giảm giá hay áp dụng mức chiết khấu riêng "
+                    f"Dạ {BRAND_DISPLAY_NAME} xin phép không thể tự ý giảm giá hay áp dụng mức chiết khấu riêng "
                     "ngoài chương trình khuyến mãi chính thức của công ty ạ. "
                     f"Nếu anh/chị cần kiểm tra CTKM hiện hành hoặc báo giá số lượng lớn, anh/chị liên hệ PKD {pol.sales_hotline} "
                     "hoặc nhắn em sản phẩm và số lượng mong muốn để em tư vấn phù hợp nhé ạ."

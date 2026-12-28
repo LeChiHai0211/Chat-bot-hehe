@@ -1566,6 +1566,8 @@ class ChatService:
                 patch["phone"] = p_res.normalized
                 patch["phone_number"] = p_res.normalized
                 validation_notes.append(f"SĐT HỢP LỆ: {p_res.normalized} ({p_res.carrier})")
+            elif p_res.error:
+                validation_notes.append(f"SĐT CHƯA HỢP LỆ: {p_res.error}")
         elif phone_m is not None and norm_phone_cand:
             p_res = validate_phone_number(norm_phone_cand)
             if p_res.is_valid:
@@ -1583,6 +1585,18 @@ class ChatService:
                         f"SĐT CHƯA HỢP LỆ: '{cand_9}' mới có 9 chữ số (thiếu số 0 ở đầu, ví dụ 0{cand_9}). "
                         "Vui lòng nhắc khách kiểm tra và gửi lại SĐT đủ 10 chữ số bắt đầu bằng số 0."
                     )
+            else:
+                bad_phone_m = re.search(
+                    r"\b(?:sdt|so\s+dien\s+thoai|dien\s+thoai|dt)\b\s*[:=\-]?\s*(\+?84[\d.\-]{5,14}|0[\d.\-]{5,14})",
+                    ascii_q,
+                )
+                if bad_phone_m:
+                    cand_raw = bad_phone_m.group(1).rstrip(".-")
+                    cand_digits = re.sub(r"\D", "", cand_raw)
+                    if cand_digits and cand_digits not in _get_shop_hotline_digits():
+                        p_bad = validate_phone_number(cand_raw)
+                        if not p_bad.is_valid and p_bad.error:
+                            validation_notes.append(f"SĐT CHƯA HỢP LỆ: {p_bad.error}")
 
         if labeled.get("email"):
             patch["email"] = labeled["email"]

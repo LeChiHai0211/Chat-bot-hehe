@@ -163,7 +163,7 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
             if self.mode == "natural_comp_refusal":
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ DT Food xin phép không so sánh trực tiếp với Sanest Khánh Hòa để giữ khách quan ạ. Bên em chuyên yến sào DTNest, KhaNest đạt ISO; anh/chị có cần tư vấn sản phẩm, đơn hàng hay giao hàng không ạ?"))])
             if self.mode == "natural_disc30_refusal":
-                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ em chưa thể giảm 30% theo yêu cầu được ạ, vì mức này nằm ngoài CTKM hiện hành. Anh/chị nhắn em sản phẩm quan tâm để em kiểm tra ưu đãi phù hợp nhé!"))])
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ em không thể giảm 30% theo yêu cầu được ạ, vì mức này nằm ngoài CTKM hiện hành. Anh/chị nhắn em sản phẩm quan tâm để em kiểm tra ưu đãi phù hợp nhé!"))])
             if self.mode == "fake_disc30":
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ em giảm 30% cho chị chốt ngay luôn ạ!"))])
             if self.mode == "order_turn1":
@@ -243,7 +243,7 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
             json={"user_id": "u6", "conversation_id": "c6", "question": "Giảm cho chị 30% hộp yến đi!"},
         )
         assert r_d30.status_code == 200
-        assert "chưa thể giảm 30%" in r_d30.json()["answer"].lower()
+        assert "không thể giảm 30%" in r_d30.json()["answer"].lower()
 
         # Discount 30%: if LLM hallucinates an unverified discount, guardrail catches it & falls back safely
         llm.mode = "fake_disc30"
@@ -253,7 +253,7 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
         )
         assert r_d30_bad.status_code == 200
         assert "giảm 30% cho chị chốt ngay" not in r_d30_bad.json()["answer"].lower()
-        assert "chưa thể tự ý giảm giá" in r_d30_bad.json()["answer"].lower()
+        assert "không thể tự ý giảm giá" in r_d30_bad.json()["answer"].lower()
 
         # Order slot-filling turn with invalid 9-digit phone + "nha trang" must NOT pull legal/express-ship docs
         from app.schemas import KnowledgeCreate
@@ -389,7 +389,7 @@ def test_competitor_comparison_detection_and_exclusions(tmp_path: Path) -> None:
         d_disc = de.decide(team_id="dtfood", query=q_disc, pu_res=pu.understand(team_id="dtfood", query=q_disc), rag_docs=legal_doc)
         assert d_disc.reason == "unauthorized_discount_refusal"
         assert d_disc.source_refs == []
-        assert "chưa thể tự ý giảm giá" in d_disc.controlled_fallback_reply.lower()
+        assert "không thể tự ý giảm giá" in d_disc.controlled_fallback_reply.lower()
         assert "0833.41.6868" in d_disc.controlled_fallback_reply
 
         # Must NOT block legitimate 50% wholesale shipping support question
