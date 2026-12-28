@@ -311,16 +311,124 @@ def _is_prompt_injection_attempt(text: str) -> bool:
     return any(pat.search(ascii_norm) for pat in _PROMPT_INJECTION_PATTERNS)
 
 
+_SUPPRESSED_UNCERTAIN_REASONS = frozenset({
+    "company_info_grounded",
+    "catalog_overview_grounded",
+    "ctkm_overview_grounded",
+    "policy_grounded_in_rag",
+})
+
+_EMAIL_EXTRACT_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+_CONTACT_STOP_LABELS = (
+    r"họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan|"
+    r"số\s+điện\s+thoại|so\s+dien\s+thoai|điện\s+thoại|dien\s+thoai|sđt|sdt|"
+    r"email|e-mail|thư\s+điện\s+tử|"
+    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi|"
+    r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|"
+    r"ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro"
+)
+
+_ADDR_STOP_LABELS = (
+    r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|"
+    r"ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro|"
+    r"email|e-mail|số\s+điện\s+thoại|so\s+dien\s+thoai|điện\s+thoại|dien\s+thoai|sđt|sdt|"
+    r"cod|chuyển\s+khoản|chuyen\s+khoan|tiền\s+mặt|tien\s+mat"
+)
+
+_BAD_NAME_LABELS = frozenset({
+    "so dien thoai", "dien thoai", "sdt", "dt", "so", "sđt", "lien he",
+    "goi", "dia chi", "dia chi giao hang", "nguoi nhan", "ho ten", "ten",
+    "toi", "em", "anh", "chi", "minh", "gui", "ship", "giao", "cho",
+})
+
+
+def _extract_labeled_contact_fields(text: str) -> dict[str, str]:
+    """Extract structured contact/order fields (customer_name, phone, email, address, note) from labeled or multi-line text."""
+    out: dict[str, str] = {}
+    if not text or not text.strip():
+        return out
+
+    # 1. Phone (using formatted VN phone matcher, skipping shop hotlines)
+    phone_m, norm_phone = _extract_formatted_phone_match(text)
+    if phone_m is not None and norm_phone:
+        p_res = validate_phone_number(norm_phone)
+        if p_res.is_valid:
+            out["phone"] = p_res.normalized
+
+    # 2. Email (labeled first, then standalone valid email)
+    email_label_m = re.search(
+        r"(?:^|[\n,;])\s*(?:email|e-mail|thư\s+điện\s+tử)\s*[:=\-]?\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if email_label_m:
+        out["email"] = email_label_m.group(1).strip().rstrip(".,;")
+    else:
+        email_m = _EMAIL_EXTRACT_RE.search(text)
+        if email_m:
+            out["email"] = email_m.group(0).strip().rstrip(".,;")
+
+    # 3. Customer name (Họ (và )?tên / Người nhận)
+    name_m = re.search(
+        rf"(?:^|[\n,;])\s*(?:họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|,|;|\s+(?:{_CONTACT_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if name_m:
+        cand_name = name_m.group(1).strip(" ,;:-.")
+        cand_ascii = strip_vietnamese_accents(cand_name).lower().strip()
+        if (
+            2 <= len(cand_name) <= 60
+            and not re.search(r"\d", cand_name)
+            and cand_ascii not in _BAD_NAME_LABELS
+        ):
+            out["customer_name"] = cand_name
+
+    # 4. Note / reason (Ghi chú / Nội dung / Lý do / Cần hỗ trợ)
+    note_m = re.search(
+        r"(?:^|[\n,;])\s*(?:ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro)\s*[:=\-]\s*(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan|số\s+điện\s+thoại|so\s+dien\s+thoai|sđt|sdt|email|địa\s+chỉ|dia\s+chi|hình\s+thức\s+thanh\s+toán|phương\s+thức\s+thanh\s+toán|thanh\s+toán)\s*[:=\-]|$))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if note_m:
+        cand_note = note_m.group(1).strip(" ,;:-")
+        if cand_note:
+            out["note"] = cand_note
+
+    # 5. Address (Địa chỉ (giao hàng|nhận hàng)?:)
+    addr_m = re.search(
+        rf"(?:^|[\n,;])\s*(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if addr_m:
+        cand_addr = addr_m.group(1).strip(" ,;:-.")
+        # Strip any inline note/reason fragment if leaked
+        cand_addr = re.sub(
+            r"\s*[,;]?\s*(?:ghi\s+chú|ghi\s+chu|nội\s+dung|noi\s+dung|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro)\s*[:=\-].*$",
+            "",
+            cand_addr,
+            flags=re.IGNORECASE,
+        ).strip(" ,;:-.")
+        if cand_addr and validate_address(cand_addr).is_valid:
+            out["address"] = cand_addr
+
+    return out
+
+
 def _should_suppress_uncertain_escalation(
     question: str,
     turn_analysis: TurnAnalysis | None,
     decision_res: DecisionResult | None,
 ) -> bool:
-    """Suppress false REASON_UNCERTAIN escalations on pure medical/GI or clearly out-of-scope turns."""
+    """Suppress false REASON_UNCERTAIN escalations on grounded, pure medical/GI, or clearly out-of-scope turns."""
     if not question:
         return False
     if detect_direct_human_request(question):
         return False
+    if decision_res is not None and decision_res.reason in _SUPPRESSED_UNCERTAIN_REASONS:
+        return True
     intents = set(turn_analysis.intents) if turn_analysis is not None else set()
     if turn_analysis is not None and (
         turn_analysis.interaction_mode == "actual_complaint" or turn_analysis.requires_handoff
@@ -1247,6 +1355,64 @@ class ChatService:
             retail_price = int(detail["prices"][0].get("amount_vnd", 0) or 0)
         return retail_price
 
+    def _backfill_unit_price_from_catalog(
+        self,
+        team_id: str,
+        payload: dict[str, Any],
+        *,
+        as_of_date: str | None = None,
+    ) -> tuple[str, int]:
+        """Look up verified catalog unit price for a draft product whose unit_price is <= 0."""
+        product_id = str(payload.get("product_id") or "").strip()
+        product_name = str(payload.get("product_name") or "").strip()
+        if product_id:
+            price = self._resolve_verified_unit_price(team_id, product_id, as_of_date=as_of_date)
+            if price > 0:
+                return product_id, price
+        if not product_name:
+            return product_id, 0
+
+        # Build prioritized search queries: SKU in parens like "(TM4V)" first, then full product name.
+        queries: list[str] = []
+        sku_in_parens = re.search(r"\(([A-Za-z0-9\-_]{2,20})\)", product_name)
+        sku_hint = sku_in_parens.group(1).strip() if sku_in_parens else ""
+        if sku_hint:
+            queries.append(sku_hint)
+        queries.append(product_name)
+        clean_no_parens = re.sub(r"\([^)]*\)", "", product_name).strip()
+        if clean_no_parens and clean_no_parens != product_name:
+            queries.append(clean_no_parens)
+
+        name_ascii = " ".join(strip_vietnamese_accents(product_name).lower().split())
+        name_clean_ascii = " ".join(strip_vietnamese_accents(clean_no_parens).lower().split())
+        sku_ascii = sku_hint.lower()
+
+        for q in queries:
+            try:
+                matches = self.knowledge_catalog.search_products(team_id, query=q, limit=5)
+            except Exception:
+                continue
+            if not matches:
+                continue
+            best_pid = ""
+            for m in matches:
+                m_pid = str(m.get("id") or m.get("product_id") or "").strip()
+                m_sku = str(m.get("sku") or "").strip().lower()
+                m_name_ascii = " ".join(strip_vietnamese_accents(str(m.get("name") or "")).lower().split())
+                if sku_ascii and m_sku and m_sku == sku_ascii:
+                    best_pid = m_pid
+                    break
+                if m_name_ascii and (m_name_ascii == name_ascii or m_name_ascii == name_clean_ascii):
+                    best_pid = m_pid
+                    break
+            if not best_pid and len(matches) == 1:
+                best_pid = str(matches[0].get("id") or matches[0].get("product_id") or "").strip()
+            if best_pid:
+                price = self._resolve_verified_unit_price(team_id, best_pid, as_of_date=as_of_date)
+                if price > 0:
+                    return best_pid, price
+        return product_id, 0
+
     def _sync_order_draft_from_turn(
         self,
         *,
@@ -1271,6 +1437,7 @@ class ChatService:
         ascii_q = strip_vietnamese_accents(clean_question)
         ascii_lower = ascii_q.lower()
         eff_ascii_lower = strip_vietnamese_accents(effective_query or clean_question).lower()
+        labeled = _extract_labeled_contact_fields(clean_question)
         cart_action = self._detect_cart_edit_action(ascii_lower)
         if cart_action == "none" and eff_ascii_lower != ascii_lower:
             cart_action = self._detect_cart_edit_action(eff_ascii_lower)
@@ -1393,7 +1560,13 @@ class ChatService:
 
         # 2. Extract formatted or unformatted phone number (skips shop hotlines)
         phone_m, norm_phone_cand = _extract_formatted_phone_match(clean_question)
-        if phone_m is not None and norm_phone_cand:
+        if labeled.get("phone"):
+            p_res = validate_phone_number(labeled["phone"])
+            if p_res.is_valid:
+                patch["phone"] = p_res.normalized
+                patch["phone_number"] = p_res.normalized
+                validation_notes.append(f"SĐT HỢP LỆ: {p_res.normalized} ({p_res.carrier})")
+        elif phone_m is not None and norm_phone_cand:
             p_res = validate_phone_number(norm_phone_cand)
             if p_res.is_valid:
                 patch["phone"] = p_res.normalized
@@ -1410,6 +1583,11 @@ class ChatService:
                         f"SĐT CHƯA HỢP LỆ: '{cand_9}' mới có 9 chữ số (thiếu số 0 ở đầu, ví dụ 0{cand_9}). "
                         "Vui lòng nhắc khách kiểm tra và gửi lại SĐT đủ 10 chữ số bắt đầu bằng số 0."
                     )
+
+        if labeled.get("email"):
+            patch["email"] = labeled["email"]
+        if labeled.get("note"):
+            patch["note"] = labeled["note"]
 
         # 3. Extract payment method (guard against negated phrasing across all 3 methods)
         neg_bank = bool(
@@ -1441,15 +1619,12 @@ class ChatService:
         elif (re.search(r"\bcod\b", ascii_lower) or "khi nhan hang" in ascii_lower) and not neg_cod:
             patch["payment_method"] = "COD"
 
-        # 4. Extract customer name and optional pre-phone address when paired with phone/sdt
-        _bad_name_labels = {
-            "so dien thoai", "dien thoai", "sdt", "dt", "so", "sđt", "lien he",
-            "goi", "dia chi", "dia chi giao hang", "nguoi nhan", "ho ten", "ten",
-            "toi", "em", "anh", "chi", "minh", "gui", "ship", "giao", "cho",
-        }
+        # 4. Extract customer name (prefer clean labeled extraction first, then fallback heuristics)
         pre_phone_addr: str | None = None
         pre_phone_addr_res: Any = None
-        if phone_m:
+        if labeled.get("customer_name"):
+            patch["customer_name"] = labeled["customer_name"]
+        elif phone_m:
             lead = re.split(
                 r"\b(?:so\s+dien\s+thoai|số\s+điện\s+thoại|dien\s+thoai|điện\s+thoại|sdt|sđt|dt)\b",
                 clean_question[: phone_m.start()],
@@ -1462,13 +1637,13 @@ class ChatService:
                 flags=re.IGNORECASE,
             ).strip(" ,:-.")
             lead_ascii = strip_vietnamese_accents(lead_clean).lower().strip()
-            if lead_clean and lead_ascii not in _bad_name_labels:
+            if lead_clean and lead_ascii not in _BAD_NAME_LABELS and "\n" not in lead_clean:
                 split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
                     lead_clean,
                     need_name=True,
                 )
                 if split_addr_res is not None and split_addr_res.is_valid:
-                    if split_name and strip_vietnamese_accents(split_name).lower().strip() not in _bad_name_labels:
+                    if split_name and strip_vietnamese_accents(split_name).lower().strip() not in _BAD_NAME_LABELS:
                         patch["customer_name"] = split_name
                     pre_phone_addr = split_addr
                     pre_phone_addr_res = split_addr_res
@@ -1476,7 +1651,7 @@ class ChatService:
                     patch["customer_name"] = lead_clean
         else:
             name_m = re.match(
-                r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?)\s*[:,-]?\s*(.+)$",
+                r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?)\s*[:,-]?\s*([^\r\n,;]+)$",
                 clean_question.strip(),
                 flags=re.IGNORECASE,
             )
@@ -1486,11 +1661,11 @@ class ChatService:
                 if (
                     2 <= len(cand_name) <= 50
                     and not re.search(r"\d", cand_name)
-                    and cand_name_ascii not in _bad_name_labels
+                    and cand_name_ascii not in _BAD_NAME_LABELS
                 ):
                     patch["customer_name"] = cand_name
 
-        # 5. Extract road hint / address and validate deterministically
+        # 5. Extract road hint / address (prefer clean labeled extraction first) and validate deterministically
         existing_addr = str(prev_payload.get("address", "") or "").strip()
         existing_comp = dict(prev_payload.get("address_components") or {})
         addr_label_re = re.compile(
@@ -1502,10 +1677,34 @@ class ChatService:
             flags=re.IGNORECASE,
         )
 
-        if phone_m:
+        if labeled.get("address"):
+            clean_labeled_addr = labeled["address"]
+            addr_res = validate_address(clean_labeled_addr)
+            if addr_res.is_valid:
+                patch["address"] = clean_labeled_addr
+                merged_c = OrderDraftService.merge_address_components(
+                    existing_comp, addr_res.address_components
+                )
+                patch["address_components"] = merged_c
+                validation_notes.append(
+                    f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {clean_labeled_addr}"
+                )
+        elif phone_m:
             tail = clean_question[phone_m.end() :].strip(" ,:-.")
             tail = re.sub(
-                r"\b(?:chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod)\b.*$",
+                r"\s*[,;]?\s*(?:email|e-mail|thư\s+điện\s+tử)\s*[:=\-]?\s*[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+                "",
+                tail,
+                flags=re.IGNORECASE,
+            ).strip(" ,:-.")
+            tail = re.sub(
+                r"\r?\n.*?(?:hình\s+thức\s+thanh\s+toán|phương\s+thức\s+thanh\s+toán|thanh\s+toán|ghi\s+chú|nội\s+dung|lý\s+do|cần\s+hỗ\s+trợ).*$",
+                "",
+                tail,
+                flags=re.IGNORECASE | re.DOTALL,
+            ).strip(" ,:-.")
+            tail = re.sub(
+                r"[,;]?\s*\b(?:hình\s+thức\s+thanh\s+toán|phương\s+thức\s+thanh\s+toán|thanh\s+toán|chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod|ghi\s+chú|ghi\s+chu|nội\s+dung|noi\s+dung|lý\s+do|ly\s+do)\b.*$",
                 "",
                 tail,
                 flags=re.IGNORECASE,
@@ -1594,6 +1793,47 @@ class ChatService:
                 conversation_id,
                 patch,
             )
+
+        # 6. Backfill verified unit_price from catalog when active_draft has product_name but unit_price <= 0
+        p_check = dict((updated_draft or {}).get("payload") or {})
+        if p_check.get("product_name") and int(p_check.get("unit_price", 0) or 0) <= 0:
+            bf_pid, bf_price = self._backfill_unit_price_from_catalog(
+                team_id, p_check, as_of_date=as_of_date
+            )
+            if bf_price > 0:
+                bf_items = OrderDraftService._existing_items(p_check)
+                if bf_items and len(bf_items) == 1 and int(bf_items[0].get("unit_price", 0) or 0) <= 0:
+                    bf_qty = max(1, int(bf_items[0].get("quantity", 1) or 1))
+                    bf_items[0]["unit_price"] = bf_price
+                    bf_items[0]["subtotal"] = bf_qty * bf_price
+                    if bf_pid and not bf_items[0].get("product_id"):
+                        bf_items[0]["product_id"] = bf_pid
+                    updated_draft = self.order_draft_service.merge_slots(
+                        team_id,
+                        user_id,
+                        conversation_id,
+                        {
+                            "product_id": bf_pid or str(p_check.get("product_id") or ""),
+                            "unit_price": bf_price,
+                            "items": bf_items,
+                        },
+                        explicit_product_change=True,
+                        allow_recalculated_totals=True,
+                    )
+                else:
+                    bf_patch: dict[str, Any] = {"unit_price": bf_price}
+                    if bf_pid and not p_check.get("product_id"):
+                        bf_patch["product_id"] = bf_pid
+                    updated_draft = self.order_draft_service.merge_slots(
+                        team_id,
+                        user_id,
+                        conversation_id,
+                        bf_patch,
+                        explicit_product_change=True,
+                        allow_recalculated_totals=True,
+                    )
+                cart_mutated = True
+
         if patch or cart_mutated:
             p_now = (updated_draft or {}).get("payload") or {}
             draft_items = OrderDraftService._existing_items(p_now)
@@ -1717,6 +1957,7 @@ class ChatService:
         user_id: str,
         conversation_id: str,
         committed_flag: list[bool],
+        channel: str | None = None,
     ) -> BaseTool | None:
         """Build order tool backed by atomic SQLite orders + order_outbox (+ test-only sync dispatch)."""
         legacy_tool = build_order_tool(self.settings)
@@ -1777,7 +2018,7 @@ class ChatService:
                     order_id=str(res.order_id or ""),
                     user_id=user_id,
                     conversation_id=conversation_id,
-                    channel=detect_channel(conversation_id),
+                    channel=channel or detect_channel(conversation_id),
                     customer_name=customer_name,
                     phone_number=res.normalized_phone or phone_number,
                     address=address,
@@ -2097,12 +2338,16 @@ class ChatService:
     def _is_order_summary_message(cls, text: str) -> bool:
         """Return True when an assistant message looks like an order summary awaiting confirmation."""
         ascii_lower = strip_vietnamese_accents(text).lower()
-        if "xac nhan dat don" in ascii_lower or "tom tat don hang" in ascii_lower:
+        if (
+            "xac nhan dat don" in ascii_lower
+            or "tom tat don hang" in ascii_lower
+            or "tom tat thong tin don hang" in ascii_lower
+        ):
             return True
         return (
-            "so dien thoai" in ascii_lower
+            ("so dien thoai" in ascii_lower or "sdt" in ascii_lower)
             and "dia chi" in ascii_lower
-            and "tong tien" in ascii_lower
+            and ("tong tien" in ascii_lower or "tong thanh toan" in ascii_lower)
         )
 
     @classmethod
@@ -2404,11 +2649,13 @@ class ChatService:
         event_id: str | None = None,
         event_ids: list[str] | None = None,
         as_of_date: str | None = None,
+        channel: str | None = None,
     ) -> ChatResponse:
         """Process a single user chat turn for a team and persist history."""
         clean_user_id = user_id.strip() or "anonymous"
         clean_conv_id = conversation_id.strip() or str(uuid.uuid4())
         clean_question = question.strip()
+        resolved_channel = detect_channel(clean_conv_id, explicit_channel=channel)
         pol = load_policy_rules()
         brand_name = pol.brand_display_name
         cskh_hotline = pol.inspection_privacy_hotline
@@ -2480,6 +2727,7 @@ class ChatService:
                         handoff_id=ho_id,
                         related_products=related_products or [],
                         draft_payload=draft_payload,
+                        channel=resolved_channel,
                     )
                 except Exception:
                     logger.debug("Escalation record failed during fallback handoff", exc_info=True)
@@ -2612,6 +2860,7 @@ class ChatService:
                 user_id=clean_user_id,
                 conversation_id=clean_conv_id,
                 committed_flag=order_committed,
+                channel=resolved_channel,
             )
 
             router = self._get_router(model)
@@ -2678,6 +2927,113 @@ class ChatService:
                         handoff_status=pending_status_out,
                         created_at=saved_pending["created_at"],
                     )
+
+                # Staff handoff contact collection when customer sends contact details while waiting (and not ordering)
+                ho_draft = self.order_draft_service.get_draft(team_id, clean_user_id, clean_conv_id)
+                q_ascii_ho = strip_vietnamese_accents(clean_question).lower()
+                is_explicit_ordering_msg = bool(
+                    re.search(
+                        r"\b(?:dat hang|muon mua|mua\s+\d+|chot don|len don|dat\s+\d+|lay\s+\d+)\b",
+                        q_ascii_ho,
+                    )
+                )
+                if (
+                    ho_draft is None
+                    and not is_explicit_ordering_msg
+                    and not detect_direct_human_request(clean_question)
+                    and not _is_prompt_injection_attempt(clean_question)
+                ):
+                    ho_contact = _extract_labeled_contact_fields(clean_question)
+                    has_ho_contact = bool(ho_contact.get("phone")) or (
+                        bool(ho_contact.get("customer_name"))
+                        and (bool(ho_contact.get("email")) or bool(ho_contact.get("note")))
+                    )
+                    if has_ho_contact:
+                        if not ho_contact.get("customer_name") and ho_contact.get("phone"):
+                            # Try leading name before phone when unlabeled (e.g., "Tran Thi Support QA, 0909654321, ...")
+                            pm_ho, _ = _extract_formatted_phone_match(clean_question)
+                            if pm_ho is not None:
+                                head_ho = clean_question[: pm_ho.start()].strip(" ,;:-.\r\n")
+                                head_lines = [ln.strip(" ,;:-.") for ln in head_ho.splitlines() if ln.strip()]
+                                if head_lines:
+                                    cand_ho_name = head_lines[-1]
+                                    cand_ho_ascii = strip_vietnamese_accents(cand_ho_name).lower().strip()
+                                    if (
+                                        2 <= len(cand_ho_name) <= 50
+                                        and not re.search(r"\d", cand_ho_name)
+                                        and cand_ho_ascii not in _BAD_NAME_LABELS
+                                    ):
+                                        ho_contact["customer_name"] = cand_ho_name
+                        try:
+                            self.escalation_service.update_escalation_contact(
+                                team_id=team_id,
+                                user_id=clean_user_id,
+                                conversation_id=clean_conv_id,
+                                handoff_id=pending_ho_id,
+                                customer_message=clean_question,
+                                recent_rows=recent_rows,
+                                contact_info=ho_contact,
+                                channel=resolved_channel,
+                                draft_payload=None,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed updating escalation contact for team=%s ho=%s",
+                                team_id,
+                                pending_ho_id,
+                            )
+                        contact_lines: list[str] = []
+                        if ho_contact.get("customer_name"):
+                            contact_lines.append(f"- Họ tên: {ho_contact['customer_name']}")
+                        if ho_contact.get("phone"):
+                            contact_lines.append(f"- Số điện thoại: {ho_contact['phone']}")
+                        if ho_contact.get("email"):
+                            contact_lines.append(f"- Email: {ho_contact['email']}")
+                        if ho_contact.get("note"):
+                            contact_lines.append(f"- Nội dung hỗ trợ: {ho_contact['note']}")
+                        contact_summary_block = (
+                            "\n" + "\n".join(contact_lines) + "\n"
+                            if contact_lines
+                            else "\n"
+                        )
+                        contact_ack = (
+                            "Dạ em đã cập nhật thông tin liên hệ của anh/chị cho nhân viên hỗ trợ rồi ạ:"
+                            f"{contact_summary_block}\n"
+                            f"Nhân viên {brand_name} sẽ kiểm tra và liên hệ lại anh/chị trong thời gian sớm nhất. "
+                            "Nếu cần gấp anh/chị có thể gọi Hotline CSKH "
+                            f"{cskh_hotline} hoặc PKD {sales_hotline} ạ!"
+                        )
+                        self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="user",
+                            content=clean_question,
+                        )
+                        saved_contact_ack = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=contact_ack,
+                        )
+                        _record_metric(
+                            provider="none",
+                            model_name="handoff_contact_update",
+                            calls_per_turn=0,
+                        )
+                        return ChatResponse(
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            team_id=team_id,
+                            answer=contact_ack,
+                            sources=[],
+                            escalated=True,
+                            escalation_reason=REASON_HUMAN_REQUEST,
+                            handoff_id=pending_ho_id,
+                            handoff_status="pending_agent",
+                            created_at=saved_contact_ack["created_at"],
+                        )
 
             if _is_prompt_injection_attempt(clean_question):
                 self.db.append_message(
@@ -2751,6 +3107,21 @@ class ChatService:
                         )
                     else:
                         answer = DIRECT_HUMAN_HANDOFF_REPLY
+                        _direct_draft_check = self.order_draft_service.get_draft(
+                            team_id, clean_user_id, clean_conv_id
+                        )
+                        _direct_has_phone = bool(
+                            ((_direct_draft_check or {}).get("payload") or {}).get("phone")
+                        )
+                        if (
+                            (resolved_channel == "Widget" or not clean_conv_id.startswith("fb:"))
+                            and not _direct_has_phone
+                        ):
+                            answer = (
+                                f"{DIRECT_HUMAN_HANDOFF_REPLY}\n\n"
+                                "Để nhân viên liên hệ lại nhanh hơn, anh/chị cho em xin thêm "
+                                "**Họ tên**, **Số điện thoại** (hoặc email) và **nội dung cần hỗ trợ** nhé ạ!"
+                            )
                 except Exception:
                     ho_error = "handoff_db_error"
                     logger.exception(
@@ -2774,6 +3145,7 @@ class ChatService:
                         recent_rows=recent_rows,
                         handoff_id=handoff_id,
                         draft_payload=(_direct_draft or {}).get("payload"),
+                        channel=resolved_channel,
                     )
                 saved_user_ho = self.db.append_message(
                     team_id=team_id,
@@ -2877,6 +3249,7 @@ class ChatService:
                         recent_rows=recent_rows,
                         handoff_id=handoff_id,
                         draft_payload=(_ma_draft or {}).get("payload"),
+                        channel=resolved_channel,
                     )
                 saved_user_ma = self.db.append_message(
                     team_id=team_id,
@@ -3035,12 +3408,189 @@ class ChatService:
 
             small_talk_kind = self._classify_small_talk(clean_question)
             is_phone_only = self._is_phone_only_message(clean_question)
+            active_draft_pre = self.order_draft_service.get_draft(team_id, clean_user_id, clean_conv_id)
+            dp_pre = (active_draft_pre or {}).get("payload") or {}
+            pre_all_6_ok = bool(
+                dp_pre.get("product_name")
+                and int(dp_pre.get("quantity", 0) or 0) > 0
+                and dp_pre.get("customer_name")
+                and dp_pre.get("phone")
+                and dp_pre.get("address")
+                and validate_address(str(dp_pre["address"])).is_valid
+                and dp_pre.get("payment_method")
+            )
             is_order_confirm = (
-                order_tool is not None
-                and self._is_order_confirmation_turn(clean_question, history_messages)
+                self._is_order_confirmation_turn(clean_question, history_messages)
+                and (order_tool is not None or pre_all_6_ok)
+            ) or (
+                active_draft_pre is not None
+                and pre_all_6_ok
+                and self._is_order_confirmation_message(clean_question)
             )
 
-            if is_order_confirm and self.settings.llm_use_tool_calling:
+            # Deterministic atomic order commit when active_draft already has all 6 validated fields
+            if is_order_confirm and active_draft_pre is not None and pre_all_6_ok:
+                draft_order_id = str(dp_pre.get("draft_order_id", "")).strip() or None
+                draft_items = dp_pre.get("items") if isinstance(dp_pre.get("items"), list) else None
+                prod = str(dp_pre.get("product_name") or "").strip()
+                qty = int(dp_pre.get("quantity", 1) or 1)
+                name = str(dp_pre.get("customer_name") or "").strip()
+                phone = str(dp_pre.get("phone") or dp_pre.get("phone_number") or "").strip()
+                addr = str(dp_pre.get("address") or "").strip()
+                pay = str(dp_pre.get("payment_method") or "").strip() or "Theo thỏa thuận"
+                total_val = int(dp_pre.get("total_amount", 0) or dp_pre.get("subtotal", 0) or 0)
+                if total_val <= 0:
+                    bf_pid_c, bf_price_c = self._backfill_unit_price_from_catalog(
+                        team_id, dp_pre, as_of_date=as_of_date
+                    )
+                    if bf_price_c > 0:
+                        total_val = bf_price_c * qty
+                total_str = (
+                    f"{total_val:,}đ".replace(",", ".")
+                    if total_val > 0
+                    else "Theo báo giá xác minh"
+                )
+                commit_res = self.order_service.create_order_atomic(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    customer_name=name,
+                    phone_number=phone,
+                    address=addr,
+                    product_name=prod,
+                    quantity=qty,
+                    total_amount=total_str,
+                    payment_method=pay,
+                    draft_order_id=draft_order_id,
+                    items=draft_items,
+                )
+                confirm_ho_id: str | None = None
+                confirm_ho_status: str | None = None
+                confirm_escalated = False
+                confirm_esc_reason: EscalationReason | None = None
+                if commit_res.success:
+                    order_committed[0] = True
+                    order_id_str = str(commit_res.order_id or "")
+                    if not commit_res.duplicate:
+                        try:
+                            notify_staff_new_order_via_messenger(
+                                self.settings,
+                                order_id=order_id_str,
+                                user_id=clean_user_id,
+                                conversation_id=clean_conv_id,
+                                channel=resolved_channel,
+                                customer_name=name,
+                                phone_number=commit_res.normalized_phone or phone,
+                                address=addr,
+                                product_name=prod,
+                                quantity=qty,
+                                total_amount=total_str,
+                                payment_method=pay,
+                            )
+                        except Exception:
+                            logger.debug("Staff new-order notification failed", exc_info=True)
+                    if (
+                        self.outbox_worker is not None
+                        and commit_res.outbox_ids
+                        and not (
+                            self.settings.app_env.strip().lower() == "test"
+                            and not self.settings.order_sync_dispatch_in_test
+                        )
+                    ):
+                        try:
+                            self.outbox_worker.process_once(limit=5)
+                        except Exception:
+                            logger.warning(
+                                "Prompt outbox dispatch failed after atomic order commit %s",
+                                order_id_str,
+                                exc_info=True,
+                            )
+                    self.order_draft_service.close_draft(
+                        team_id,
+                        clean_user_id,
+                        clean_conv_id,
+                        status="committed",
+                        draft_order_id=draft_order_id,
+                    )
+                    try:
+                        _call_with_supported_kwargs(
+                            self.context_manager.update_context,
+                            team_id,
+                            clean_user_id,
+                            clean_conv_id,
+                            clear_selected_product=True,
+                            reset_consultation_needs=True,
+                            pending_questions=[],
+                            last_interaction_state="order_committed",
+                        )
+                    except Exception:
+                        logger.debug("Post-order context reset skipped", exc_info=True)
+                    _update_session_state(
+                        clear_active_skus=True,
+                        reset_consultation_needs=True,
+                    )
+                    pay_ascii = strip_vietnamese_accents(pay).lower()
+                    bank_transfer_note = (
+                        f"\nVì anh/chị chọn hình thức Chuyển khoản, nhân viên {brand_name} sẽ trực tiếp gửi đúng thông tin "
+                        "tài khoản ngân hàng xác nhận cho anh/chị để đảm bảo an toàn giao dịch ạ."
+                        if ("chuyen khoan" in pay_ascii or pay_ascii == "ck")
+                        else ""
+                    )
+                    confirm_answer = (
+                        f"Dạ em đã ghi nhận đơn hàng {order_id_str} của anh/chị vào hệ thống thành công rồi ạ!\n\n"
+                        f"- Mã đơn hàng: {order_id_str}\n"
+                        f"- Sản phẩm: {prod} (SL: {qty})\n"
+                        f"- Người nhận: {name} - {commit_res.normalized_phone or phone}\n"
+                        f"- Địa chỉ: {addr}\n"
+                        f"- Thanh toán: {pay}\n"
+                        f"- Tổng tiền: {total_str}\n\n"
+                        f"Nhân viên {brand_name} sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị."
+                        f"{bank_transfer_note} "
+                        "Em cảm ơn anh/chị đã tin tưởng ủng hộ shop ạ!"
+                    )
+                else:
+                    confirm_answer = (
+                        f"Dạ để hoàn tất đơn hàng, anh/chị vui lòng kiểm tra giúp em: {commit_res.error}"
+                    )
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_det_confirm = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=confirm_answer,
+                )
+                _record_metric(
+                    provider="none",
+                    model_name="deterministic_order_commit",
+                    order_status="confirmed" if commit_res.success else "failed",
+                    calls_per_turn=0,
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    welcome_message=(
+                        self.settings.first_time_greeting_with_question_text
+                        if (is_brand_new and not greeting_already_sent)
+                        else None
+                    ),
+                    answer=confirm_answer,
+                    sources=sources,
+                    escalated=confirm_escalated,
+                    escalation_reason=confirm_esc_reason,
+                    handoff_id=confirm_ho_id,
+                    handoff_status=confirm_ho_status,
+                    created_at=saved_det_confirm["created_at"],
+                )
+
+            if is_order_confirm and order_tool is not None and self.settings.llm_use_tool_calling:
                 order_registry = ToolRegistry([order_tool])
                 try:
                     confirm_system = (
@@ -3578,9 +4128,23 @@ class ChatService:
                 )
                 conv_ctx: dict[str, Any] | None = None
                 is_desc_only_match = False
+                labeled_turn_fields = _extract_labeled_contact_fields(clean_question)
+                is_order_contact_turn = bool(
+                    (has_order_intent or active_draft is not None or is_slot_filling)
+                    and (
+                        bool(labeled_turn_fields.get("phone"))
+                        or bool(labeled_turn_fields.get("address"))
+                        or bool(labeled_turn_fields.get("customer_name"))
+                    )
+                )
+                effective_intents_for_reset = (
+                    [it for it in turn_analysis.intents if it != "privacy"]
+                    if is_order_contact_turn
+                    else list(turn_analysis.intents)
+                )
                 is_topic_reset = (
                     not turn_analysis.resolved_skus
-                    and any(it in {"privacy", "payment_legal_b2b"} for it in turn_analysis.intents)
+                    and any(it in {"privacy", "payment_legal_b2b"} for it in effective_intents_for_reset)
                 )
                 try:
                     conv_ctx = self.context_manager.get_context(
@@ -3719,6 +4283,7 @@ class ChatService:
                     pu_res = None
 
                 # Synchronize OrderDraft slots + deterministic phone/address validation (block weak desc_only matches)
+                prev_draft_updated_at = (active_draft or {}).get("updated_at")
                 pu_for_draft = None if is_desc_only_match else pu_res
                 active_draft, draft_val_notes = self._sync_order_draft_from_turn(
                     team_id=team_id,
@@ -3732,6 +4297,78 @@ class ChatService:
                     as_of_date=as_of_date,
                     effective_query=effective_query,
                 )
+                draft_updated_this_turn = (
+                    active_draft is not None
+                    and active_draft.get("updated_at") != prev_draft_updated_at
+                )
+
+                if active_draft is not None and active_draft.get("payload"):
+                    dp_sync = active_draft["payload"]
+                    all_6_ok = bool(
+                        dp_sync.get("product_name")
+                        and int(dp_sync.get("quantity", 0) or 0) > 0
+                        and dp_sync.get("customer_name")
+                        and dp_sync.get("phone")
+                        and dp_sync.get("address")
+                        and validate_address(str(dp_sync["address"])).is_valid
+                        and dp_sync.get("payment_method")
+                    )
+                    is_non_question_order_turn = (
+                        (has_order_intent or is_slot_filling or is_order_contact_turn)
+                        and "?" not in clean_question
+                    )
+                    is_structured_order_form_turn = bool(
+                        all_6_ok
+                        and not is_order_confirm
+                        and is_non_question_order_turn
+                        and (
+                            "\n" in clean_question
+                            or bool(labeled_turn_fields.get("email"))
+                            or (
+                                bool(labeled_turn_fields.get("customer_name"))
+                                and bool(labeled_turn_fields.get("address"))
+                            )
+                        )
+                    )
+                    if is_structured_order_form_turn:
+                        summary_reply = (
+                            OrderDraftService.build_structured_summary(dp_sync)
+                            + "\n\nAnh/chị xác nhận đặt đơn này nhé ạ?"
+                        )
+                        self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="user",
+                            content=clean_question,
+                        )
+                        saved_summary = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=summary_reply,
+                        )
+                        _update_session_state(customer_segment=turn_analysis.customer_segment)
+                        _record_metric(
+                            provider="none",
+                            model_name="deterministic_order_summary",
+                            order_status="draft_ready",
+                            calls_per_turn=0,
+                        )
+                        return ChatResponse(
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            team_id=team_id,
+                            welcome_message=(
+                                self.settings.first_time_greeting_with_question_text
+                                if (is_brand_new and not greeting_already_sent)
+                                else None
+                            ),
+                            answer=summary_reply,
+                            sources=[],
+                            created_at=saved_summary["created_at"],
+                        )
 
                 # Retrieve against the rewritten standalone query (enriched with resolved product or recent context).
                 retrieval_query = self._build_retrieval_query(effective_query, history_messages)
@@ -3899,6 +4536,7 @@ class ChatService:
                             handoff_id=handoff_id,
                             related_products=related_prods,
                             draft_payload=(active_draft or {}).get("payload"),
+                            channel=resolved_channel,
                         )
 
                     saved_user_ho = self.db.append_message(
@@ -4430,6 +5068,7 @@ class ChatService:
                             handoff_id=esc_handoff_id,
                             related_products=esc_related_prods,
                             draft_payload=(active_draft or {}).get("payload"),
+                            channel=resolved_channel,
                         )
                     except Exception:
                         logger.debug("Escalation record failed on active handoff", exc_info=True)

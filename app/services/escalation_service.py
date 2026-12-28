@@ -10,7 +10,10 @@ from typing import Any
 from app.config import Settings
 from app.db import Database
 from app.schemas import EscalationReason
-from app.services.integrations.google_sheet import append_support_request_to_sheet
+from app.services.integrations.google_sheet import (
+    append_support_request_to_sheet,
+    update_support_request_in_sheet,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -277,8 +280,16 @@ def ensure_escalation_notice(answer: str, reason: EscalationReason) -> str:
 def detect_channel(conversation_id: str, explicit_channel: str | None = None) -> str:
     """Resolve support channel from explicit override or conversation ID prefix."""
     if explicit_channel and explicit_channel.strip():
-        return explicit_channel.strip()
-    return "Messenger" if (conversation_id or "").startswith("fb:") else "API"
+        cleaned = explicit_channel.strip()
+        if cleaned.lower() == "widget":
+            return "Widget"
+        return cleaned
+    conv_id = conversation_id or ""
+    if conv_id.startswith("fb:"):
+        return "Messenger"
+    if conv_id.startswith("wconv"):
+        return "Widget"
+    return "API"
 
 
 def build_escalation_summary(
@@ -289,11 +300,31 @@ def build_escalation_summary(
     handoff_id: str | None = None,
     related_products: list[dict[str, Any]] | None = None,
     draft_payload: dict[str, Any] | None = None,
+    contact_info: dict[str, str] | None = None,
 ) -> str:
-    """Build a scannable summary with customer message, product/draft context, and last 4 turns."""
+    """Build a scannable summary with customer message, contact info, product/draft context, and last 4 turns."""
     clean_question = " ".join((question or "").split())
     header = f"[{handoff_id}] Khách nhắn: {clean_question}" if handoff_id else f"Khách nhắn: {clean_question}"
     parts = [header]
+
+    if isinstance(contact_info, dict) and contact_info:
+        c_name = " ".join(str(contact_info.get("name") or contact_info.get("customer_name") or "").split())
+        c_phone = " ".join(str(contact_info.get("phone") or contact_info.get("phone_number") or "").split())
+        c_email = " ".join(str(contact_info.get("email") or "").split())
+        c_need = " ".join(
+            str(contact_info.get("need") or contact_info.get("note") or contact_info.get("inquiry") or "").split()
+        )
+        contact_bits: list[str] = []
+        if c_name:
+            contact_bits.append(f"Tên: {c_name}")
+        if c_phone:
+            contact_bits.append(f"SĐT: {c_phone}")
+        if c_email:
+            contact_bits.append(f"Email: {c_email}")
+        if c_need:
+            contact_bits.append(f"Nhu cầu: {c_need}")
+        if contact_bits:
+            parts.append("Liên hệ khách hàng: " + " | ".join(contact_bits))
 
     if related_products:
         prod_labels: list[str] = []
@@ -617,5 +648,104 @@ class EscalationService:
             "sheet_error": sheet_error,
             "messenger_notified": messenger_notified,
             "messenger_error": messenger_error,
+            "record": record,
+        }
+
+    def update_escalation_contact(
+        self,
+        *,
+        team_id: str,
+        user_id: str,
+        conversation_id: str,
+        handoff_id: str,
+        customer_message: str,
+        recent_rows: list[dict[str, Any]],
+        contact_info: dict[str, str],
+        channel: str | None = None,
+        draft_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Update an existing support escalation row with customer contact info, falling back to append."""
+        resolved_channel = detect_channel(conversation_id, explicit_channel=channel)
+        reason_label = REASON_LABELS.get(REASON_HUMAN_REQUEST, REASON_HUMAN_REQUEST)
+        summary = build_escalation_summary(
+            customer_message,
+            recent_rows,
+            handoff_id=handoff_id,
+            draft_payload=draft_payload,
+            contact_info=contact_info,
+        )
+
+        fallback_appended = False
+        try:
+            sheet_synced, sheet_err_raw = update_support_request_in_sheet(
+                self.settings,
+                handoff_id=handoff_id,
+                content_and_summary=summary,
+            )
+            sheet_error = str(sheet_err_raw or "")
+            if not sheet_synced and sheet_err_raw == "handoff_id not found in support sheet":
+                fallback_appended = True
+                sheet_synced, sheet_err_raw = append_support_request_to_sheet(
+                    self.settings,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    channel=resolved_channel,
+                    reason_label=reason_label,
+                    content_and_summary=summary,
+                )
+                sheet_error = str(sheet_err_raw or "")
+        except Exception as exc:
+            logger.exception("Unexpected error updating escalation contact in Google Sheet")
+            sheet_synced, sheet_error = False, str(exc)
+
+        updated_db = False
+        record: dict[str, Any] | None = None
+        try:
+            marker_like = f"%[{handoff_id}]%"
+            with self.db._lock:
+                conn = self.db._connect()
+                try:
+                    cur = conn.execute(
+                        """
+                        UPDATE support_escalations
+                        SET summary = ?, channel = ?, sheet_synced = ?, sheet_error = ?
+                        WHERE team_id = ? AND conversation_id = ? AND summary LIKE ?
+                        """,
+                        (
+                            summary,
+                            resolved_channel,
+                            1 if sheet_synced else 0,
+                            sheet_error,
+                            team_id,
+                            conversation_id,
+                            marker_like,
+                        ),
+                    )
+                    conn.commit()
+                    updated_db = cur.rowcount > 0
+                finally:
+                    self.db._close_conn(conn)
+            if not updated_db:
+                record = self.db.create_support_escalation(
+                    team_id=team_id,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    channel=resolved_channel,
+                    reason=REASON_HUMAN_REQUEST,
+                    customer_message=customer_message,
+                    summary=summary,
+                    sheet_synced=sheet_synced,
+                    sheet_error=sheet_error,
+                )
+        except Exception as exc:
+            logger.warning("Failed persisting updated escalation contact for handoff=%s: %s", handoff_id, exc)
+
+        return {
+            "updated": sheet_synced and not fallback_appended,
+            "fallback_appended": fallback_appended,
+            "sheet_synced": sheet_synced,
+            "sheet_error": sheet_error,
+            "channel": resolved_channel,
+            "summary": summary,
             "record": record,
         }
