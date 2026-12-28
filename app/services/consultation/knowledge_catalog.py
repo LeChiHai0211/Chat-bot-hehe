@@ -9,6 +9,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from app.db import Database, utc_now_iso
+from app.services.consultation.policy_config import load_policy_rules
 from app.services.rag_service import strip_vietnamese_accents
 
 if TYPE_CHECKING:
@@ -1007,15 +1008,19 @@ class KnowledgeCatalogService:
                     and "chưa có trong bảng" not in col_promo.lower()
                     and "không nằm trong ctkm" not in col_promo.lower()
                 ):
-                    promo_title = f"CTKM T12/2026 - {t_sku or t_name}"
+                    pw = load_policy_rules().promotion_window
+                    pw_name = str(pw.get("name") or "CTKM hiện hành")
+                    pw_vf = str(pw.get("valid_from") or "2026-12-01")
+                    pw_vt = str(pw.get("valid_to") or "2026-12-31")
+                    promo_title = f"{pw_name} - {t_sku or t_name}"
                     self.upsert_promotion(
                         team_id=team_id,
                         title=promo_title,
                         description=col_promo,
                         product_id=pid,
                         conditions=col_promo,
-                        valid_from="2026-12-01",
-                        valid_to="2026-12-31",
+                        valid_from=pw_vf,
+                        valid_to=pw_vt,
                         source_ref=source,
                     )
                     stats["promotions_processed"] = stats.get("promotions_processed", 0) + 1
@@ -1589,6 +1594,8 @@ class KnowledgeCatalogService:
                     stats=stats,
                 )
 
+            pw = load_policy_rules().promotion_window
+            pw_name = str(pw.get("name") or "CTKM T12/2026")
             if "DT-YS70" in content and any(
                 p in content
                 for p in (
@@ -1596,6 +1603,7 @@ class KnowledgeCatalogService:
                     "chưa nằm trong bảng CTKM T12/2026",
                     "chưa nằm trong CTKM T12/2026",
                     "không nằm trong CTKM T12/2026",
+                    f"không nằm trong {pw_name}",
                     "chưa áp dụng CTKM T12/2026",
                 )
             ):
@@ -1603,11 +1611,11 @@ class KnowledgeCatalogService:
                     team_id=team_id,
                     entity_type="promotion",
                     entity_ref="DT-YS70",
-                    conflict_reason="Mã sản phẩm không nằm trong CTKM T12/2026",
+                    conflict_reason=f"Mã sản phẩm không nằm trong {pw_name}",
                     source_a=source,
                     value_a="DTNest Đường phèn Nhân sâm 70ml (DT-YS70)",
                     source_b=source,
-                    value_b="Không nằm trong CTKM T12/2026",
+                    value_b=f"Không nằm trong {pw_name}",
                 )
 
         if prune_orphans:

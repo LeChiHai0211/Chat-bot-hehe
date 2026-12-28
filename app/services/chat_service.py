@@ -1349,6 +1349,8 @@ class ChatService:
             self.settings.llm_fallback_enabled,
             self.settings.llm_fallback_models,
             self.settings.llm_fallback_providers,
+            self.settings.gemini_llm_fallback_enabled,
+            self.settings.gemini_llm_model,
             self.settings.llm_max_retries,
             self.settings.llm_circuit_breaker_enabled,
         )
@@ -1418,6 +1420,7 @@ class ChatService:
                     for p in self.settings.llm_fallback_providers.split(",")
                     if p.strip()
                 ]
+                gemini_added = provider == "gemini"
                 for fb_prov in fallback_providers:
                     if fb_prov in {"openai", "openai_compatible"} and provider != "openai_compatible":
                         base_url = self.settings.openai_base_url.strip() or self.settings.normalized_llm_base_url()
@@ -1441,6 +1444,52 @@ class ChatService:
                                     model_factory=p.build_chat_model,
                                 )
                             )
+                    elif fb_prov == "gemini" and not gemini_added and self.settings.gemini_api_key.strip():
+                        p = OpenAICompatibleLLMProvider(
+                            base_url=self.settings.gemini_llm_base_url.strip(),
+                            api_key=self.settings.gemini_api_key.strip(),
+                            model=self.settings.gemini_llm_model.strip() or "gemini-2.5-flash",
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            timeout_seconds=self.settings.llm_timeout_seconds,
+                            is_paid=False,
+                            provider_name="gemini",
+                            max_retries=0,
+                        )
+                        candidates.append(
+                            LLMCandidate(
+                                provider_name=p.capabilities.provider_name,
+                                model_name=p.capabilities.model_name,
+                                capabilities=p.capabilities,
+                                model_factory=p.build_chat_model,
+                            )
+                        )
+                        gemini_added = True
+
+                if (
+                    self.settings.gemini_llm_fallback_enabled
+                    and not gemini_added
+                    and self.settings.gemini_api_key.strip()
+                ):
+                    p = OpenAICompatibleLLMProvider(
+                        base_url=self.settings.gemini_llm_base_url.strip(),
+                        api_key=self.settings.gemini_api_key.strip(),
+                        model=self.settings.gemini_llm_model.strip() or "gemini-2.5-flash",
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout_seconds=self.settings.llm_timeout_seconds,
+                        is_paid=False,
+                        provider_name="gemini",
+                        max_retries=0,
+                    )
+                    candidates.append(
+                        LLMCandidate(
+                            provider_name=p.capabilities.provider_name,
+                            model_name=p.capabilities.model_name,
+                            capabilities=p.capabilities,
+                            model_factory=p.build_chat_model,
+                        )
+                    )
 
             router = LLMRouter(
                 candidates,

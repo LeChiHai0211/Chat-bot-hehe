@@ -1239,6 +1239,24 @@ class ResponseGuardrail:
                     stripped = re.sub(r"\s{2,}", " ", stripped).strip(" :-;,.")
                 else:
                     stripped = stripped.strip()
+                # Strip leading [Document Title] citation brackets & drop empty title-only lines
+                stripped = re.sub(r"^\[[^\]]{3,160}\]\s*", "", stripped).strip()
+                if not stripped:
+                    continue
+                # Clean internal PDF references and verbose DOCX table field labels
+                stripped = re.sub(r"\bTrong\s+2\s+file\s+PDF\s+có\b", "Trong danh mục hiện hành của DT Food có", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\s+chỉ\b", "Tài liệu sản phẩm của DT Food chỉ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\s+không\s+có\b", "Hiện danh mục DT Food không có", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\s+cập\s+nhật\b", "tài liệu hiện hành của DT Food", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\b", "danh mục hiện hành của DT Food", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bfile\s+PDF\b", "tài liệu sản phẩm", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bPDF\s+chưa\b", "tài liệu hiện có chưa", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bPDF\s+chỉ\b", "tài liệu hiện có chỉ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bSản\s+phẩm\s*&\s*Mã\s*SKU:\s*", "", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s*\|\s*Thành\s+phần\s+chính\s+chi\s+tiết:\s*", "; thành phần: ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s*\|\s*Hướng\s+dẫn\s+sử\s+dụng\s*&\s*Bảo\s+quản:\s*", "; hướng dẫn: ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s*\|\s*Đối\s+tượng\s+phù\s+hợp:\s*", "; phù hợp: ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s{2,}", " ", stripped).strip()
                 stripped = cls._normalize_addressing(stripped)
                 if not stripped:
                     continue

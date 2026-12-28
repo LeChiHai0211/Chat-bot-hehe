@@ -34,7 +34,25 @@ GRAPH_MESSAGES_URL = "https://graph.facebook.com/v21.0/me/messages"
 def _parse_staff_psids(raw_psids: str) -> set[str]:
     if not raw_psids:
         return set()
-    return {p.strip() for p in raw_psids.replace(";", ",").split(",") if p.strip()}
+    psids: set[str] = set()
+    for token in raw_psids.replace(";", ",").split(","):
+        clean = token.strip()
+        if not clean:
+            continue
+        if ":" in clean:
+            logger.warning(
+                "STAFF_MESSENGER_PSIDS entry '%s' contains ':'; extracting PSID before ':' (move display names to STAFF_PSID_NAMES).",
+                clean,
+            )
+            clean = clean.split(":", 1)[0].strip()
+        if not clean or any(ch.isspace() for ch in clean) or not clean.isascii():
+            logger.warning(
+                "Ignoring invalid STAFF_MESSENGER_PSIDS token '%s' (must be ASCII PSID without spaces; put names in STAFF_PSID_NAMES).",
+                token.strip(),
+            )
+            continue
+        psids.add(clean)
+    return psids
 
 
 def _send_direct_messenger_reply(

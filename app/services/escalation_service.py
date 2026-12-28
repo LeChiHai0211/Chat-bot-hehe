@@ -397,10 +397,32 @@ def parse_staff_messenger_psids(raw_psids: str) -> list[str]:
     if not raw_psids:
         return []
     seen: list[str] = []
-    for part in re.split(r"[,;\s]+", raw_psids.strip()):
-        clean = part.strip()
-        if clean and clean not in seen:
-            seen.append(clean)
+    for raw_part in re.split(r"[,;]+", raw_psids.strip()):
+        token = raw_part.strip()
+        if not token:
+            continue
+        if ":" in token:
+            logger.warning(
+                "STAFF_MESSENGER_PSIDS entry '%s' contains ':'; extracting PSID before ':' (move display names to STAFF_PSID_NAMES).",
+                token,
+            )
+            token = token.split(":", 1)[0].strip()
+        # Handle whitespace-separated PSIDs (e.g. "123 456"), while rejecting non-ASCII/name fragments
+        sub_tokens = [s for s in token.split() if s]
+        if len(sub_tokens) > 1:
+            logger.warning(
+                "STAFF_MESSENGER_PSIDS entry '%s' contains spaces; keeping only valid ASCII PSID tokens (move display names to STAFF_PSID_NAMES).",
+                raw_part.strip(),
+            )
+        for sub in sub_tokens:
+            if not sub.isascii() or not any(ch.isdigit() for ch in sub):
+                logger.warning(
+                    "Ignoring invalid STAFF_MESSENGER_PSIDS token '%s' (must be ASCII PSID containing digits; put names in STAFF_PSID_NAMES).",
+                    sub,
+                )
+                continue
+            if sub not in seen:
+                seen.append(sub)
     return seen
 
 

@@ -164,6 +164,9 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_timeout_seconds: float = 20.0
     gemini_api_key: str = ""
+    gemini_llm_model: str = "gemini-2.5-flash"
+    gemini_llm_fallback_enabled: bool = True
+    gemini_llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     hf_token: str = ""
 
     address_validator_provider: str = "offline_vn"

@@ -103,6 +103,8 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         supports_json_mode: bool = True,
         max_context_tokens: int = 16384,
         is_paid: bool = False,
+        provider_name: str = "openai_compatible",
+        max_retries: int = 0,
     ) -> None:
         self._base_url = base_url
         self._api_key = api_key or "not-needed"
@@ -110,8 +112,9 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._timeout_seconds = timeout_seconds
+        self._max_retries = max_retries
         self._caps = LLMCapabilities(
-            provider_name="openai_compatible",
+            provider_name=provider_name,
             model_name=model,
             is_paid=is_paid,
             requires_network=True,
@@ -135,4 +138,5 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             temperature=self._temperature,
             max_tokens=self._max_tokens,
             timeout=self._timeout_seconds,
+            max_retries=self._max_retries,
         )
