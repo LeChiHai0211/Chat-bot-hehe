@@ -5066,7 +5066,7 @@ class ChatService:
                 )
                 if is_pure_slot_filling:
                     retrieved_docs = []
-                else:
+                elif prefetched_docs is None:
                     retrieved_docs = self.rag_service.search(
                         team_id,
                         retrieval_query,
