@@ -35,4 +35,8 @@ tests/unit/test_qa_response_logic_fixes.py
 tests/unit/test_qa_sheet_and_handoff_fixes.py
 tests/integration/test_qa_order_and_handoff_flow.py
 
+# Local Chè Yến conversation & order slot verification tests
+tests/unit/test_che_yen_conversation_and_order_slots.py
+tests/integration/test_che_yen_4turn_checkout_flow.py
+
 

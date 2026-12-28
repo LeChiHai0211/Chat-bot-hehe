@@ -1610,10 +1610,11 @@ class ProductUnderstandingService:
                 consultation_needs=needs_dict,
             )
 
+        max_candidates = 6 if entities.product_line else 5
         return ProductUnderstandingResult(
             status="ambiguous",
             entities=entities,
-            candidates=filtered[:5],
+            candidates=filtered[:max_candidates],
             matched_attributes=matched_attrs,
             unclear_attributes=["specific_product_or_spec"],
             confidence=0.45,
