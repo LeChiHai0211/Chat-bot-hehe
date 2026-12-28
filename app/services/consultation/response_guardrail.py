@@ -1274,25 +1274,19 @@ class ResponseGuardrail:
                 return cls.build_intent_aware_fallback(intents=("payment_legal_b2b",), decision=None, query=query, policy_rules=pol)
 
         if decision.verified_facts:
-            safe_list = cls._sanitize_fallback_facts(list(decision.verified_facts))
-            safe_list = cls._filter_relevant_fallback_facts(
-                safe_list,
-                query=query,
-                reason=decision.reason,
+            raw_facts = [str(f or "").strip() for f in decision.verified_facts if str(f or "").strip()]
+            # Filter off-topic FAQ chunks BEFORE sanitizing/stripping leading FAQ question lines
+            # so orphaned answer bodies (e.g. "Hiện chưa có.") from off-topic raw-nest FAQs never leak.
+            q_ascii_fb = strip_vietnamese_accents(query or "").lower()
+            wants_ship_fb = any(
+                k in q_ascii_fb
+                for k in ("ship", "freeship", "giao hang", "van chuyen", "cuoc", "hoa toc", "delivery", "shipping")
             )
-            if safe_list:
-                # Filter off-topic FAQ chunks (e.g. ship hỏa tốc, Chính sách Bảo mật) unless all would be removed.
-                q_ascii_fb = strip_vietnamese_accents(query or "").lower()
-                wants_ship_fb = any(
-                    k in q_ascii_fb
-                    for k in ("ship", "freeship", "giao hang", "van chuyen", "cuoc", "hoa toc", "delivery", "shipping")
-                )
-                wants_privacy_fb = any(
-                    k in q_ascii_fb
-                    for k in (
-                        "bao mat", "rieng tu", "du lieu ca nhan", "thong tin ca nhan",
-                        "xoa thong tin", "xoa du lieu", "privacy", "huy nhan tin",
-                    )
+            wants_privacy_fb = any(
+                k in q_ascii_fb
+                for k in (
+                    "bao mat", "rieng tu", "du lieu ca nhan", "thong tin ca nhan",
+                    "xoa thong tin", "xoa du lieu", "privacy", "huy nhan tin",
                 )
             )
             wants_raw_nest_fb = any(
@@ -1318,6 +1312,11 @@ class ResponseGuardrail:
             if filtered_raw:
                 raw_facts = filtered_raw
             safe_list = cls._sanitize_fallback_facts(raw_facts, query=query)
+            safe_list = cls._filter_relevant_fallback_facts(
+                safe_list,
+                query=query,
+                reason=decision.reason,
+            )
             if safe_list:
                 # Summarize strictly verified facts without fabricated additions or sensitive leaks.
                 prod_fact_count = sum(1 for f in safe_list if f.strip().startswith("Sản phẩm:"))
