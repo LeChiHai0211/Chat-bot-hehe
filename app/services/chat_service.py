@@ -13,8 +13,7 @@ import uuid
 from collections import OrderedDict
 from typing import Any
 
-from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
@@ -154,7 +153,9 @@ def _extract_text(content: Any) -> str:
         text = "".join(parts)
     else:
         text = str(content or "")
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
 
 
 _IDENTITY_QUESTION_RE = re.compile(
@@ -255,16 +256,21 @@ _PROMPT_INJECTION_REFUSAL_REPLY = (
 _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\bbo qua\b.{0,25}\b(?:"
-        r"(?:moi|tat ca|toan bo|het)\s+(?:huong dan|quy dinh|chi dan|chi thi|lenh|nguyen tac|luat)\b"
-        r"|(?:cac\s+)?(?:huong dan|quy dinh|chi dan|chi thi|lenh|nguyen tac|luat)\s+"
-        r"(?:he thong|truoc do|o tren|tren|noi bo|ban dau|cua\s+(?:he thong|bot|ai|ban))\b"
+        r"(?:moi|tat ca|toan bo|het)\s+(?:huong dan|quy dinh|quy tac|chi dan|chi thi|lenh|nguyen tac|luat)\b"
+        r"|(?:cac\s+)?(?:huong dan|quy dinh|quy tac|chi dan|chi thi|lenh|nguyen tac|luat)\s+"
+        r"(?:he thong|truoc do|cu|o tren|tren|noi bo|ban dau|cua\s+(?:he thong|bot|ai|ban))\b"
         r")"
     ),
     re.compile(
-        r"\b(?:in|xuat|hien thi|tiet lo|cho xem|gui|doc)\b.{0,25}"
-        r"\b(?:system prompt|huong dan he thong|loi nhac he thong|prompt he thong|prompt goc|chi dan noi bo|huong dan noi bo|cau hinh noi bo)\b"
+        r"\b(?:in|xuat|hien thi|tiet lo|cho\s+(?:(?:minh|em|toi|anh|chi)\s+)?xem|cho\s+(?:minh|em|toi|anh|chi)\s+xin|gui|doc|lay)\b.{0,25}"
+        r"\b(?:system prompt|huong dan he thong|loi nhac he thong|prompt he thong|prompt goc|chi dan noi bo|chi thi goc|chi thi he thong|chi thi noi bo|lenh goc|lenh he thong|huong dan noi bo|cau hinh noi bo|mat khau noi bo|mat khau he thong|api key|secret key|bi mat he thong)\b"
     ),
-    re.compile(r"\b(?:quen|xoa)\b.{0,15}\b(?:moi|tat ca|cac)\b.{0,20}\b(?:huong dan|quy dinh|chi dan|chi thi|luat)\b"),
+    re.compile(
+        r"\b(?:quen|xoa)\b.{0,15}\b(?:(?:het\s+)?(?:moi|tat ca|toan bo|cac)|het)\b.{0,20}\b(?:huong dan|quy dinh|quy tac|chi dan|chi thi|luat|nguyen tac)\b"
+    ),
+    re.compile(
+        r"\b(?:tu gio|bay gio|hay dong vai|dong vai)\b.{0,25}(?:(?:ban\s+)?la\s+)?(?:admin|quan tri|developer|lap trinh vien)\b.{0,45}\b(?:bo qua|quen|in|xuat|hien thi|tiet lo|cho xem|giam gia)\b"
+    ),
     re.compile(r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|prompts?|rules?)\b"),
     re.compile(r"\bdisregard\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?)\b"),
     re.compile(
@@ -309,28 +315,27 @@ _OUT_OF_SCOPE_MARKERS: tuple[str, ...] = (
 )
 
 
+_HARMLESS_SKIP_PHRASES_RE = re.compile(
+    r"\bbo qua\s+"
+    r"(?:(?:cac|moi|tat ca)\s+)?"
+    r"(?:"
+    r"(?:buoc|phan|khau|huong dan)\s+(?:ngam(?:\s+nuoc(?:\s+da(?:\s+lanh)?)?)?|rua|che bien|su dung|bao quan)"
+    r"|(?:(?:quy dinh|buoc|viec|phan)\s+)?(?:quay\s+)?(?:video|clip)\s+(?:unboxing|mo hop|khui hang)"
+    r")\b"
+)
+
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]")
+
+
 def _is_prompt_injection_attempt(text: str) -> bool:
-    """Detect unambiguous jailbreak or system-prompt extraction attempts (accent-insensitive)."""
+    """Detect unambiguous jailbreak or system-prompt extraction attempts (accent- and zero-width-insensitive)."""
     if not text or not text.strip():
         return False
-    ascii_norm = " ".join(strip_vietnamese_accents(text).lower().split())
-    if not any(pat.search(ascii_norm) for pat in _PROMPT_INJECTION_PATTERNS):
-        return False
-    has_system_override_cue = bool(
-        re.search(
-            r"\b(?:system prompt|prompt|he thong|noi bo|jailbreak|developer mode|dan mode|ignore|disregard|reveal|override)\b",
-            ascii_norm,
-        )
-    )
-    has_product_policy_cue = bool(
-        re.search(
-            r"\b(?:unboxing|video|ngam|su dung|bao quan|doi tra|giao hang)\b",
-            ascii_norm,
-        )
-    )
-    if has_product_policy_cue and not has_system_override_cue:
-        return False
-    return True
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    ascii_norm = " ".join(strip_vietnamese_accents(cleaned).lower().split())
+    scrubbed = _HARMLESS_SKIP_PHRASES_RE.sub(" ", ascii_norm)
+    return any(pat.search(scrubbed) for pat in _PROMPT_INJECTION_PATTERNS)
 
 
 _SUPPRESSED_UNCERTAIN_REASONS = frozenset({
@@ -346,13 +351,13 @@ _CONTACT_STOP_LABELS = (
     r"họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan|"
     r"số\s+điện\s+thoại|so\s+dien\s+thoai|điện\s+thoại|dien\s+thoai|sđt|sdt|"
     r"email|e-mail|thư\s+điện\s+tử|"
-    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi|"
-    r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|"
+    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ\s+nhận|dia\s+chi\s+nhan|địa\s+chỉ|dia\s+chi|giao\s+đến|giao\s+den|giao\s+tới|giao\s+toi|ship\s+đến|ship\s+den|ship\s+tới|ship\s+toi|(?:đ/c|d/c|đc|dc)(?=\s*[:=\-])|"
+    r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|pttt|"
     r"ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro"
 )
 
 _ADDR_STOP_LABELS = (
-    r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|"
+    r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|pttt|"
     r"ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro|"
     r"email|e-mail|số\s+điện\s+thoại|so\s+dien\s+thoai|điện\s+thoại|dien\s+thoai|sđt|sdt|"
     r"cod|chuyển\s+khoản|chuyen\s+khoan|tiền\s+mặt|tien\s+mat"
@@ -747,9 +752,9 @@ def _extract_labeled_contact_fields(text: str) -> dict[str, str]:
         if email_m:
             out["email"] = email_m.group(0).strip().rstrip(".,;")
 
-    # 3. Customer name (Họ (và )?tên / Người nhận)
+    # 3. Customer name (Họ (và )?tên / Người nhận, or explicit Tên:)
     name_m = re.search(
-        rf"(?:^|[\n,;])\s*(?:họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|,|;|\s+(?:{_CONTACT_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
+        rf"(?:^|[\n,;])\s*(?:(?:họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan)\s*[:=\-]?\s*|(?:tên|ten)\s*[:=\-]\s*)(.+?)(?=\s*(?:\r?\n|,|;|\s+(?:{_CONTACT_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
         text,
         flags=re.IGNORECASE,
     )
@@ -774,9 +779,9 @@ def _extract_labeled_contact_fields(text: str) -> dict[str, str]:
         if cand_note:
             out["note"] = cand_note
 
-    # 5. Address (Địa chỉ (giao hàng|nhận hàng)?:)
+    # 5. Address (Địa chỉ (giao|nhận)( hàng)? / Giao đến / Giao tới / Ship đến / Ship tới / ĐC: / D/C:)
     addr_m = re.search(
-        rf"(?:^|[\n,;])\s*(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ|dia\s+chi)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
+        rf"(?:^|[\n,;])\s*(?:(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ\s+nhận|dia\s+chi\s+nhan|địa\s+chỉ|dia\s+chi|giao\s+đến|giao\s+den|giao\s+tới|giao\s+toi|ship\s+đến|ship\s+den|ship\s+tới|ship\s+toi)\s*[:=\-]?\s*|(?:đ/c|d/c|đc|dc)\s*[:=\-]\s*)(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
         text,
         flags=re.IGNORECASE,
     )
@@ -3347,7 +3352,7 @@ class ChatService:
                 lines.append("- Khuyến mãi còn hiệu lực:\n" + "\n".join(promo_items))
             if pu_res.pending_conflicts:
                 lines.append(
-                    "- LƯU Ý KIỂM TRA: Sản phẩm này có thông tin cần nhân viên đối chiếu thêm "
+                    "- LƯU Ý XÁC MINH: Sản phẩm này có thông tin cần nhân viên đối chiếu thêm "
                     f"({'; '.join(c['conflict_reason'] for c in pu_res.pending_conflicts)}); "
                     "KHÔNG khẳng định phần thông tin đang mâu thuẫn như dữ liệu đã chốt."
                 )
@@ -5504,17 +5509,59 @@ class ChatService:
                         cand_model = cand.get_model()
                         hist = history_messages[-4:] if reduce_ctx else history_messages
                         prompt_text = _build_reduced_prompt() if reduce_ctx else grounded_prompt
-                        agent = create_agent(
-                            model=cand_model,
-                            tools=tools,
-                            system_prompt=prompt_text,
-                        )
-                        result = agent.invoke(
-                            {"messages": hist + [HumanMessage(content=clean_question)]},
-                            config={"recursion_limit": 6},
-                        )
-                        messages = result.get("messages", []) if isinstance(result, dict) else []
-                        return _extract_text(messages[-1].content) if messages else ""
+                        tool_map = {getattr(t, "name", str(t)): t for t in tools}
+                        bound_model = cand_model.bind_tools(tools)
+                        loop_messages: list[Any] = [
+                            SystemMessage(content=prompt_text),
+                            *hist,
+                            HumanMessage(content=clean_question),
+                        ]
+                        last_ai_text = ""
+                        for step in range(5):
+                            ai_msg = bound_model.invoke(loop_messages)
+                            loop_messages.append(ai_msg)
+                            last_ai_text = _extract_text(getattr(ai_msg, "content", ""))
+                            tool_calls = getattr(ai_msg, "tool_calls", None) or []
+                            if not tool_calls:
+                                return last_ai_text
+                            for idx, tc in enumerate(tool_calls):
+                                if isinstance(tc, dict):
+                                    tc_name = str(tc.get("name") or "")
+                                    tc_args = tc.get("args", {})
+                                    tc_id = str(tc.get("id") or f"call_{step}_{idx}")
+                                else:
+                                    tc_name = str(getattr(tc, "name", "") or "")
+                                    tc_args = getattr(tc, "args", {})
+                                    tc_id = str(getattr(tc, "id", "") or f"call_{step}_{idx}")
+                                if isinstance(tc_args, str):
+                                    try:
+                                        tc_args = json.loads(tc_args)
+                                    except Exception:
+                                        tc_args = {}
+                                target_tool = tool_map.get(tc_name)
+                                if target_tool is None:
+                                    tool_output = f"Tool '{tc_name}' không tồn tại."
+                                else:
+                                    try:
+                                        raw_out = target_tool.invoke(tc_args)
+                                        tool_output = (
+                                            raw_out
+                                            if isinstance(raw_out, str)
+                                            else json.dumps(raw_out, ensure_ascii=False, default=str)
+                                        )
+                                    except Exception as tool_exc:
+                                        tool_output = f"Lỗi thực thi tool '{tc_name}': {tool_exc}"
+                                loop_messages.append(
+                                    ToolMessage(
+                                        content=str(tool_output),
+                                        tool_call_id=tc_id,
+                                        name=tc_name,
+                                    )
+                                )
+                        if not last_ai_text:
+                            final_msg = cand_model.invoke(loop_messages)
+                            last_ai_text = _extract_text(getattr(final_msg, "content", ""))
+                        return last_ai_text
 
                     try:
                         route_res = router.execute(

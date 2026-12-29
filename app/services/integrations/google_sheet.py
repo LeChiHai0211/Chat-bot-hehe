@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,52 @@ DEFAULT_STAFF_DIRECTORY_OPTIONS = [
 ]
 
 _PROTECTED_RANGE_MARKER = "[DT-GUARD]"
+
+
+def _normalize_header(h: str) -> str:
+    """Strip Vietnamese accents, lowercase, and collapse whitespace for header matching."""
+    text = str(h or "").strip()
+    if not text:
+        return ""
+    text = text.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(stripped.lower().split())
+
+
+_ORDER_HEADER_ALIASES: dict[str, set[str]] = {
+    "timestamp": {"thoi gian", "timestamp", "ngay tao"},
+    "customer_name": {"ten khach hang", "khach hang", "ho ten", "nguoi nhan"},
+    "phone_number": {"sdt", "so dien thoai", "dien thoai"},
+    "address": {"dia chi", "dia chi giao hang"},
+    "product_name": {"san pham", "ten san pham"},
+    "quantity": {"so luong", "sl"},
+    "total_amount": {"tong tien", "tong thanh toan", "thanh tien"},
+    "payment_method": {"hinh thuc thanh toan", "phuong thuc thanh toan", "thanh toan"},
+    "status": {"trang thai"},
+    "order_id": {"madonhang", "ma don hang", "order_id"},
+    "channel": {"kenh", "channel"},
+    "staff_name": {"nhan vien xu ly", "nhan vien", "nguoi xu ly"},
+    "updated_at": {"thoi gian cap nhat", "cap nhat luc", "updated_at"},
+    "note": {"ghi chu / ly do huy", "ghi chu", "ly do huy", "note"},
+}
+
+_ORDER_FIELD_HEADERS: dict[str, str] = {
+    "timestamp": ORDER_SHEET_HEADERS[0],
+    "customer_name": ORDER_SHEET_HEADERS[1],
+    "phone_number": ORDER_SHEET_HEADERS[2],
+    "address": ORDER_SHEET_HEADERS[3],
+    "product_name": ORDER_SHEET_HEADERS[4],
+    "quantity": ORDER_SHEET_HEADERS[5],
+    "total_amount": ORDER_SHEET_HEADERS[6],
+    "payment_method": ORDER_SHEET_HEADERS[7],
+    "status": ORDER_SHEET_HEADERS[8],
+    "order_id": ORDER_SHEET_HEADERS[9],
+    "channel": ORDER_SHEET_HEADERS[10],
+    "staff_name": ORDER_SHEET_HEADERS[11],
+    "updated_at": ORDER_SHEET_HEADERS[12],
+    "note": ORDER_SHEET_HEADERS[13],
+}
 
 
 def parse_staff_psid_names(raw: str) -> dict[str, str]:
@@ -204,8 +251,73 @@ class GoogleSheetOrderSink(OrderSink):
             available = [s.title for s in sh.worksheets()]
             return None, f"Không tìm thấy tab 'DonHang' (các tab hiện có: {', '.join(available)})."
 
+    def _resolve_order_columns(
+        self,
+        worksheet: Any,
+        *,
+        add_missing: bool = False,
+        include_extended: bool = False,
+    ) -> dict[str, int] | None:
+        """Map canonical order fields to 1-based column indices from Row 1 headers."""
+        if not hasattr(worksheet, "row_values"):
+            return None
+        try:
+            raw_headers = worksheet.row_values(1)
+        except Exception:
+            return None
+        if not raw_headers:
+            return None
+
+        headers = [str(h).strip() for h in raw_headers]
+        while headers and not headers[-1]:
+            headers.pop()
+        if not headers:
+            return None
+
+        col_map: dict[str, int] = {}
+        for idx, name in enumerate(headers, start=1):
+            norm = _normalize_header(name)
+            for field, aliases in _ORDER_HEADER_ALIASES.items():
+                if norm in aliases and field not in col_map:
+                    col_map[field] = idx
+                    break
+
+        if not col_map:
+            return None
+
+        if add_missing and hasattr(worksheet, "update_cell"):
+            required_fields: list[str] = ["payment_method", "order_id"]
+            if include_extended:
+                required_fields.extend(["channel", "staff_name", "updated_at", "note"])
+            next_col = len(headers) + 1
+            for field in required_fields:
+                if field in col_map:
+                    continue
+                header_label = _ORDER_FIELD_HEADERS[field]
+                try:
+                    worksheet.update_cell(1, next_col, header_label)
+                    col_map[field] = next_col
+                    headers.append(header_label)
+                    next_col += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Could not add %s header at column %s: %s",
+                        header_label,
+                        next_col,
+                        exc,
+                    )
+        return col_map
+
     def _find_order_id_col(self, worksheet: Any) -> int | None:
-        """Return 1-based column index for MaDonHang, adding header at col 10 if safe."""
+        """Return 1-based column index for MaDonHang via dynamic header lookup."""
+        col_map = self._resolve_order_columns(
+            worksheet,
+            add_missing=True,
+            include_extended=False,
+        )
+        if col_map is not None:
+            return col_map.get("order_id")
+
         if not hasattr(worksheet, "row_values"):
             return None
         try:
@@ -214,7 +326,7 @@ class GoogleSheetOrderSink(OrderSink):
             return None
 
         for idx, name in enumerate(headers, start=1):
-            if name.lower() in {"madonhang", "order_id", "ma don hang"}:
+            if _normalize_header(name) in _ORDER_HEADER_ALIASES["order_id"]:
                 return idx
 
         if len(headers) <= 9 and hasattr(worksheet, "update_cell"):
@@ -252,7 +364,12 @@ class GoogleSheetOrderSink(OrderSink):
             if ws is None:
                 return OrderDeliveryResult(success=False, retryable=False, error=err)
 
-            col_idx = self._find_order_id_col(ws)
+            col_map = self._resolve_order_columns(
+                ws,
+                add_missing=bool(order_id),
+                include_extended=bool(order_id),
+            )
+            col_idx = col_map.get("order_id") if col_map else self._find_order_id_col(ws)
             if col_idx is not None and order_id and hasattr(ws, "col_values"):
                 existing_ids = {str(v).strip() for v in ws.col_values(col_idx)[1:]}
                 if order_id in existing_ids:
@@ -270,31 +387,88 @@ class GoogleSheetOrderSink(OrderSink):
             now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
             phone = str(order_payload.get("phone_number", "")).strip()
             initial_status = _sanitize_sheet_cell(order_payload.get("status", "")) or "Mới"
-            row_data = [
-                now_str,
-                _sanitize_sheet_cell(order_payload.get("customer_name", "")),
-                _sanitize_sheet_cell(phone),
-                _sanitize_sheet_cell(order_payload.get("address", "")),
-                _sanitize_sheet_cell(order_payload.get("product_name", "")),
-                int(order_payload.get("quantity", 1)),
-                _sanitize_sheet_cell(order_payload.get("total_amount", "")),
-                _sanitize_sheet_cell(order_payload.get("payment_method", "")) or "Chưa xác định",
-                initial_status,
-            ]
+            field_values: dict[str, Any] = {
+                "timestamp": now_str,
+                "customer_name": _sanitize_sheet_cell(order_payload.get("customer_name", "")),
+                "phone_number": _sanitize_sheet_cell(phone),
+                "address": _sanitize_sheet_cell(order_payload.get("address", "")),
+                "product_name": _sanitize_sheet_cell(order_payload.get("product_name", "")),
+                "quantity": int(order_payload.get("quantity", 1)),
+                "total_amount": _sanitize_sheet_cell(order_payload.get("total_amount", "")),
+                "payment_method": _sanitize_sheet_cell(order_payload.get("payment_method", "")) or "Chưa xác định",
+                "status": initial_status,
+            }
             if order_id:
                 channel_label = _infer_channel_label(
                     str(order_payload.get("conversation_id", "")),
                     str(order_payload.get("channel", "")),
                 )
-                row_data.extend(
-                    [
-                        order_id,
-                        _sanitize_sheet_cell(channel_label),
-                        _sanitize_sheet_cell(order_payload.get("staff_name", "")),
-                        now_str,
-                        _sanitize_sheet_cell(order_payload.get("note", "")),
-                    ]
+                field_values.update(
+                    {
+                        "order_id": order_id,
+                        "channel": _sanitize_sheet_cell(channel_label),
+                        "staff_name": _sanitize_sheet_cell(order_payload.get("staff_name", "")),
+                        "updated_at": now_str,
+                        "note": _sanitize_sheet_cell(order_payload.get("note", "")),
+                    }
                 )
+
+            base_fields = {
+                "timestamp",
+                "customer_name",
+                "phone_number",
+                "address",
+                "product_name",
+                "quantity",
+                "total_amount",
+                "payment_method",
+                "status",
+            }
+            use_col_map = bool(col_map and len(base_fields & set(col_map.keys())) >= 6)
+            if use_col_map and col_map is not None:
+                is_canonical_10 = (
+                    order_id
+                    and col_map.get("status") == 9
+                    and col_map.get("order_id") == 10
+                    and all(
+                        field not in col_map
+                        for field in ("channel", "staff_name", "updated_at", "note")
+                    )
+                )
+                effective_map = dict(col_map)
+                if is_canonical_10:
+                    effective_map["channel"] = 11
+                    effective_map["staff_name"] = 12
+                    effective_map["updated_at"] = 13
+                    effective_map["note"] = 14
+                active_cols = {f: c for f, c in effective_map.items() if f in field_values}
+                max_col = max(active_cols.values()) if active_cols else 0
+                row_data: list[Any] = [""] * max_col
+                for field, target_col in active_cols.items():
+                    if 1 <= target_col <= max_col:
+                        row_data[target_col - 1] = field_values[field]
+            else:
+                row_data = [
+                    field_values["timestamp"],
+                    field_values["customer_name"],
+                    field_values["phone_number"],
+                    field_values["address"],
+                    field_values["product_name"],
+                    field_values["quantity"],
+                    field_values["total_amount"],
+                    field_values["payment_method"],
+                    field_values["status"],
+                ]
+                if order_id:
+                    row_data.extend(
+                        [
+                            field_values["order_id"],
+                            field_values["channel"],
+                            field_values["staff_name"],
+                            field_values["updated_at"],
+                            field_values["note"],
+                        ]
+                    )
             ws.append_row(row_data, value_input_option="RAW")
             return OrderDeliveryResult(success=True, external_ref=order_id or idempotency_key)
         except Exception as exc:
@@ -576,7 +750,7 @@ def update_order_status_in_sheet(
     staff_name: str = "",
     note: str = "",
 ) -> tuple[bool, str | None]:
-    """Best-effort update of status (col 9) and staff metadata (cols 12-14) on DonHang."""
+    """Best-effort update of status and staff metadata on DonHang using dynamic Row 1 headers."""
     clean_id = (order_id or "").strip()
     if not settings.enable_google_sheet or not settings.google_sheet_id or not clean_id:
         return False, None
@@ -592,9 +766,29 @@ def update_order_status_in_sheet(
         ws, open_err = sink._open_worksheet()
         if ws is None:
             return False, open_err
-        col_idx = sink._find_order_id_col(ws)
+        col_map = sink._resolve_order_columns(ws, add_missing=False, include_extended=False)
+        col_idx = col_map.get("order_id") if col_map else sink._find_order_id_col(ws)
         if col_idx is None or not hasattr(ws, "col_values") or not hasattr(ws, "update_cell"):
             return False, "MaDonHang column unavailable"
+
+        status_col = col_map.get("status", 9) if col_map else 9
+        is_standard_layout = col_map is None or col_map.get("status") in (None, 9)
+        staff_col = (
+            col_map["staff_name"]
+            if col_map and "staff_name" in col_map
+            else (12 if is_standard_layout else None)
+        )
+        updated_col = (
+            col_map["updated_at"]
+            if col_map and "updated_at" in col_map
+            else (13 if is_standard_layout else None)
+        )
+        note_col = (
+            col_map["note"]
+            if col_map and "note" in col_map
+            else (14 if is_standard_layout else None)
+        )
+
         now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         clean_status = _sanitize_sheet_cell(new_status)
         clean_staff = _sanitize_sheet_cell(staff_name)
@@ -603,22 +797,30 @@ def update_order_status_in_sheet(
         for row_idx, val in enumerate(values[1:], start=2):
             if val == clean_id:
                 cell_updates = [
-                    {"range": f"I{row_idx}", "values": [[clean_status]]},
-                    {"range": f"M{row_idx}", "values": [[now_str]]},
+                    {"range": f"{_col_letter(status_col)}{row_idx}", "values": [[clean_status]]},
                 ]
-                if clean_staff:
-                    cell_updates.append({"range": f"L{row_idx}", "values": [[clean_staff]]})
-                if clean_note:
-                    cell_updates.append({"range": f"N{row_idx}", "values": [[clean_note]]})
+                if updated_col is not None:
+                    cell_updates.append(
+                        {"range": f"{_col_letter(updated_col)}{row_idx}", "values": [[now_str]]}
+                    )
+                if clean_staff and staff_col is not None:
+                    cell_updates.append(
+                        {"range": f"{_col_letter(staff_col)}{row_idx}", "values": [[clean_staff]]}
+                    )
+                if clean_note and note_col is not None:
+                    cell_updates.append(
+                        {"range": f"{_col_letter(note_col)}{row_idx}", "values": [[clean_note]]}
+                    )
                 if hasattr(ws, "batch_update"):
                     ws.batch_update(cell_updates, value_input_option="RAW")
                 else:
-                    ws.update_cell(row_idx, 9, clean_status)
-                    if clean_staff:
-                        _safe_update_cell(ws, row_idx, 12, clean_staff)
-                    _safe_update_cell(ws, row_idx, 13, now_str)
-                    if clean_note:
-                        _safe_update_cell(ws, row_idx, 14, clean_note)
+                    ws.update_cell(row_idx, status_col, clean_status)
+                    if clean_staff and staff_col is not None:
+                        _safe_update_cell(ws, row_idx, staff_col, clean_staff)
+                    if updated_col is not None:
+                        _safe_update_cell(ws, row_idx, updated_col, now_str)
+                    if clean_note and note_col is not None:
+                        _safe_update_cell(ws, row_idx, note_col, clean_note)
                 return True, None
         return False, "order_id not found in sheet"
     except Exception as exc:
@@ -1061,10 +1263,48 @@ def setup_staff_google_sheet_workspace(settings: Settings) -> dict[str, Any]:
         sh, gspread, title="Hỗ trợ cần xử lý", rows=1000, cols=len(SUPPORT_SHEET_HEADERS)
     )
 
-    # 1. Update headers on source tabs WITHOUT touching any existing data rows
+    # 1. Update headers on source tabs WITHOUT touching any existing data rows or relabeling custom layouts
     order_last_col = _col_letter(len(ORDER_SHEET_HEADERS))
     support_last_col = _col_letter(len(SUPPORT_SHEET_HEADERS))
-    order_ws.update(values=[ORDER_SHEET_HEADERS], range_name=f"A1:{order_last_col}1", value_input_option="RAW")
+    existing_order_headers: list[str] = []
+    has_existing_order_rows = False
+    if hasattr(order_ws, "row_values"):
+        try:
+            existing_order_headers = [str(h).strip() for h in order_ws.row_values(1)]
+            while existing_order_headers and not existing_order_headers[-1]:
+                existing_order_headers.pop()
+        except Exception:
+            existing_order_headers = []
+    if hasattr(order_ws, "col_values"):
+        try:
+            has_existing_order_rows = len(order_ws.col_values(1)) > 1
+        except Exception:
+            has_existing_order_rows = False
+
+    def _is_prefix_compatible_order_headers(curr: list[str]) -> bool:
+        if not curr:
+            return True
+        for idx, curr_name in enumerate(curr):
+            if idx >= len(ORDER_SHEET_HEADERS):
+                return False
+            expected_norm = _normalize_header(ORDER_SHEET_HEADERS[idx])
+            curr_norm = _normalize_header(curr_name)
+            matched_expected = any(
+                curr_norm in aliases and expected_norm in aliases
+                for aliases in _ORDER_HEADER_ALIASES.values()
+            )
+            if curr_norm != expected_norm and not matched_expected:
+                return False
+        return True
+
+    if has_existing_order_rows and not _is_prefix_compatible_order_headers(existing_order_headers):
+        logger.warning(
+            "DonHang already has custom header layout with data rows; appending missing headers safely without overwriting existing labels."
+        )
+        sink_helper = GoogleSheetOrderSink(sheet_id=settings.google_sheet_id)
+        sink_helper._resolve_order_columns(order_ws, add_missing=True, include_extended=True)
+    else:
+        order_ws.update(values=[ORDER_SHEET_HEADERS], range_name=f"A1:{order_last_col}1", value_input_option="RAW")
     support_ws.update(values=[SUPPORT_SHEET_HEADERS], range_name=f"A1:{support_last_col}1", value_input_option="RAW")
 
     # 2. Safely backfill column H (Mã phiếu) on existing support rows that already have [HO-...] in col F

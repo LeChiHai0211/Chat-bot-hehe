@@ -960,10 +960,11 @@ class ResponseGuardrail:
         q_ascii = strip_vietnamese_accents(query or "").lower()
         intent_set = set(intents or ())
 
+        has_standalone_stk = bool(re.search(r"(?<![a-z0-9\-])stk(?![a-z0-9\-])", q_ascii))
         if (
             "payment_legal_b2b" in intent_set
             or any(k in q_ascii for k in ("dai ly", "chiet khau", "map", "nha phan phoi", "lay si"))
-        ) and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
+        ) and not has_standalone_stk and not any(k in q_ascii for k in ("so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
             return (
                 f"Dạ hiện bảng chiết khấu bậc thang dành cho Đại lý/Nhà phân phối và quy định giá bán tối thiểu (MAP) "
                 f"của {pol.brand_display_name} hiện chưa có bảng công bố công khai trên kênh tự động ạ. "
@@ -979,11 +980,12 @@ class ResponseGuardrail:
                     q_ascii,
                 )
             )
-            and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "tai khoan"))
+            and not has_standalone_stk
+            and not any(k in q_ascii for k in ("so tai khoan", "chuyen khoan", "tai khoan"))
         )
         if (
             not is_bank_landmark_fallback
-            and any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan"))
+            and (has_standalone_stk or any(k in q_ascii for k in ("so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan")))
         ):
             return (
                 f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "
@@ -1582,12 +1584,35 @@ class ResponseGuardrail:
 
         repaired_text, label_fixed = cls._normalize_contact_labels(text)
         repaired_text, fs_fixed = cls._repair_freeship_contradiction(repaired_text, decision, query=query)
+        meta_cleaned = re.sub(
+            r"^\s*\[(?!ESCALATE:)[^\]]{1,80}\]\s*(?!\()",
+            "",
+            repaired_text,
+            flags=re.MULTILINE,
+        )
+        meta_cleaned = re.sub(
+            r"\b(?:theo|trong|tu|từ)\s+\d+\s+file\s+pdf(?:\s*,\s*|\s+)",
+            "",
+            meta_cleaned,
+            flags=re.IGNORECASE,
+        )
+        meta_cleaned = re.sub(
+            r"\b\d+\s+file\s+pdf\b",
+            "tài liệu hiện có",
+            meta_cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        meta_fixed = meta_cleaned != repaired_text
+        if meta_fixed:
+            repaired_text = meta_cleaned
         repair_note = cls._build_conflict_repair_note(repaired_text, decision)
         repair_reasons: list[str] = []
         if label_fixed:
             repair_reasons.append("normalized_pkd_hotline_label")
         if fs_fixed:
             repair_reasons.append("repaired_freeship_math_contradiction")
+        if meta_fixed:
+            repair_reasons.append("stripped_internal_doc_metadata")
         if repair_note:
             repaired_text = f"{repaired_text}\n\n{repair_note}"
             repair_reasons.append("appended_source_conflict_disclaimer")

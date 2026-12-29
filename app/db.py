@@ -834,6 +834,7 @@ class Database:
         record_id = str(uuid.uuid4())
         ts = created_at or utc_now_iso()
         synced_int = 1 if sheet_synced else 0
+        safe_sheet_error = str(sheet_error or "")
         with self._lock:
             conn = self._connect()
             try:
@@ -855,7 +856,7 @@ class Database:
                         summary,
                         status,
                         synced_int,
-                        sheet_error,
+                        safe_sheet_error,
                         ts,
                     ),
                 )
