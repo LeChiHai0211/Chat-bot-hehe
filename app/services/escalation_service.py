@@ -659,7 +659,7 @@ class EscalationService:
             customer_message=customer_message,
             summary=summary,
             sheet_synced=sheet_synced,
-            sheet_error=sheet_error,
+            sheet_error=str(sheet_error or ""),
         )
         return {
             "deduplicated": False,

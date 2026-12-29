@@ -9,6 +9,7 @@ from typing import Any, Literal
 from app.services.consultation.knowledge_catalog import BRAND_DISPLAY_NAME, KnowledgeCatalogService
 from app.services.consultation.policy_config import (
     is_promotion_active,
+    is_under_12m_infant_query,
     load_policy_rules,
     normalize_query_abbreviations,
 )
@@ -141,6 +142,8 @@ class ResponseDecisionEngine:
         "chua ho", "tri ho", "chua hen", "tri hen", "chua dau da day",
         "chua gut", "tri gout", "on dinh duong huyet", "khong len duong",
         "cam ket hieu qua", "chac chan hieu qua",
+        "bao lau thi khoi", "bao lau thi het", "khoi benh", "het benh",
+        "dut han", "chua dut", "tri dut",
     )
     _COLD_CHAIN_MARKERS = (
         "da gel", "chuoi lanh", "giu lanh", "khong thiu", "bi thiu", "bi hu",
@@ -183,36 +186,8 @@ class ResponseDecisionEngine:
 
     @classmethod
     def _is_under_12m_infant_query(cls, query_ascii: str) -> bool:
-        """Detect infant (<12 months) queries while ignoring shelf-life (HSD 6 tháng) and pregnancy (bầu 6 tháng)."""
-        q = (query_ascii or "").lower()
-        if not q:
-            return False
-        explicit_phrases = (
-            "duoi 12 thang", "duoi 1 tuoi", "duoi mot tuoi",
-            "chua du 1 tuoi", "chua toi 1 tuoi", "chua tron 1 tuoi",
-            "chua duoc 1 tuoi", "so sinh", "moi sinh", "nua tuoi", "0.5 tuoi",
-        )
-        if any(p in q for p in explicit_phrases):
-            return True
-        if re.search(r"<\s*(?:12\s*thang|1\s*tuoi)", q):
-            return True
-        if re.search(r"\b(?:[1-9]|1[01])\s*thang\s*tuoi\b", q):
-            return True
-        if re.search(
-            r"\b(?:be|tre|em\s+be|con\s+nho|con\s+em|con\s+minh)\b.{0,18}\b(?:[1-9]|1[01])\s*(?:thang|th|m)\b",
-            q,
-        ):
-            return True
-        if re.search(r"\b(?:[1-9]|1[01])\s*thang\b", q):
-            has_storage_ctx = any(
-                k in q for k in ("bao quan", "han su dung", "hsd", "de duoc", "han dung", "date")
-            )
-            has_pregnancy_ctx = any(
-                k in q for k in ("me bau", "ba bau", "mang thai", "thai ky", "bau ", "thai ")
-            )
-            if not has_storage_ctx and not has_pregnancy_ctx:
-                return True
-        return False
+        """Detect infant (<12 months) queries via shared helper (ignores HSD, pregnancy, installment months)."""
+        return is_under_12m_infant_query(query_ascii)
 
     @classmethod
     def _is_unauthorized_discount_demand(cls, query: str) -> bool:
@@ -540,8 +515,27 @@ class ResponseDecisionEngine:
             "vietcombank", "vietinbank", "techcombank", "mb bank", "mbbank",
             "bidv", "agribank", "acb", "vpbank", "tpbank", "sacombank",
         )
-        _qr_transfer_markers = (
-            "qr chuyen khoan", "ma qr", "quet qr", "qr thanh toan", "gui qr",
+        _qr_strict_transfer_markers = (
+            "qr chuyen khoan", "qr thanh toan", "gui qr", "qr ngan hang", "qr ck",
+        )
+        _qr_generic_markers = ("ma qr", "quet qr")
+        _is_qr_authenticity_check = any(
+            k in ascii_lower
+            for k in (
+                "kiem tra", "chinh hang", "hang that", "hang gia", "tren hop",
+                "tren nap", "tem", "ma vach", "barcode", "xuat xu", "truy xuat", "check",
+            )
+        )
+        _has_qr_payment_cue = any(
+            cls._wb(k, ascii_lower)
+            for k in ("chuyen khoan", "thanh toan", "ngan hang", "ck", "tra tien", "gui tien", "stk", "bank")
+        )
+        _has_qr_transfer_request = any(
+            k in ascii_lower for k in _qr_strict_transfer_markers
+        ) or (
+            any(k in ascii_lower for k in _qr_generic_markers)
+            and not _is_qr_authenticity_check
+            and _has_qr_payment_cue
         )
         is_bank_landmark = (
             (
@@ -555,12 +549,12 @@ class ResponseDecisionEngine:
                 or "nha o gan" in ascii_lower
             )
             and not has_standalone_stk
+            and not _has_qr_transfer_request
             and not any(
                 k in ascii_lower
                 for k in (
                     "so tai khoan", "tai khoan", "chuyen khoan",
                     "ck ", "chuyen vao", "chu tai khoan", "thanh toan", "gui tien",
-                    *_qr_transfer_markers,
                 )
             )
         )
@@ -568,6 +562,7 @@ class ResponseDecisionEngine:
             not is_bank_landmark
             and (
                 has_standalone_stk
+                or _has_qr_transfer_request
                 or any(
                     k in ascii_lower
                     for k in (
@@ -583,7 +578,6 @@ class ResponseDecisionEngine:
                         "ck vao",
                         "ck stk",
                         *_bank_names_for_details,
-                        *_qr_transfer_markers,
                         "chu tai khoan",
                         "bank account",
                         "transfer info",
@@ -689,13 +683,21 @@ class ResponseDecisionEngine:
             and not wants_legal_entity
             and not wants_bank_transfer_details
             and not any(k in ascii_lower for k in ("xoa thong tin", "xoa du lieu", "du lieu ca nhan", "bao mat"))
+            and not any(
+                m in ascii_lower
+                for m in (
+                    *cls._OUT_OF_SCOPE_OEM_MARKERS,
+                    *cls._OUT_OF_SCOPE_BUYBACK_MARKERS,
+                    *cls._OUT_OF_SCOPE_RECRUIT_MARKERS,
+                )
+            )
             and any(
                 cls._wb(k, ascii_lower)
                 for k in (
                     "thong tin cong ty", "thong tin ve cong ty", "gioi thieu cong ty",
                     "dia chi", "tru so", "gio lam viec", "gio mo cua",
                     "hotline", "lien he", "so dien thoai",
-                    "showroom", "chi nhanh", "van phong", "website", "trang web",
+                    "showroom", "he thong chi nhanh", "co chi nhanh", "van phong", "website", "trang web",
                     "shop o dau", "cua hang o dau", "cong ty o dau",
                 )
             )
@@ -738,12 +740,12 @@ class ResponseDecisionEngine:
                 not is_bank_landmark
                 and (
                     has_standalone_stk
+                    or _has_qr_transfer_request
                     or any(
                         k in ascii_lower
                         for k in (
                             "so tai khoan", "tai khoan", "chuyen khoan",
                             *_bank_names_for_details,
-                            *_qr_transfer_markers,
                         )
                     )
                 )
@@ -973,7 +975,7 @@ class ResponseDecisionEngine:
         _internal_excl = (
             r"(?!dt\s*food\b|dtnest\b|khanest\b|loai\s+(?:nay|kia|do|thuong)\b|"
             r"hu\b|hop\b|thung\b|loc\b|tho\b|chen\b|khay\b|goi\b|"
-            r"duong\s+phen\b|khong\s+duong\b|dong\s+trung\b|nhan\s+sam\b|tu\s+vi\b|"
+            r"(?:yen\s+(?:chung\s+)?)?(?:duong\s+phen|khong\s+duong|dong\s+trung|nhan\s+sam|tu\s+vi|tre\s+em|tuoi|sua)\b|"
             r"rong\s+nho\b|che\s+yen\b|baby\s+joy\b|yen\s+binh\s+thuong\b|binh\s+thuong\b|"
             r"mua\b|dat\b|gia\b|minh\b|em\b|ban\b)"
         )

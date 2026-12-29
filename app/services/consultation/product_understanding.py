@@ -9,7 +9,11 @@ from typing import Any
 
 from app.db import Database
 from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
-from app.services.consultation.policy_config import load_policy_rules, normalize_query_abbreviations
+from app.services.consultation.policy_config import (
+    is_under_12m_infant_query,
+    load_policy_rules,
+    normalize_query_abbreviations,
+)
 from app.services.rag_service import strip_vietnamese_accents
 
 _DEFAULT_RECOVERY_KEYWORDS: tuple[str, ...] = (
@@ -67,6 +71,12 @@ def _parse_budget_amount(num_str: str, unit_str: str) -> int | None:
 
 def _extract_budget_range(ascii_lower: str) -> tuple[int | None, int | None]:
     """Extract normalized (budget_min, budget_max) in VND without confusing weights/volumes/quantities."""
+    # Expand compact Vietnamese shorthand like '1tr2' -> '1.2tr', '2tr25' -> '2.25tr', '1tr500' -> '1.500tr'
+    ascii_lower = re.sub(
+        r"\b(\d+)\s*(?:tr|trieu)\s*(\d{1,3})\b(?!\s*(?:k|d|vnd|dong|ml|g|gr|hu|hop|tho|loc)\b)",
+        lambda m: f"{m.group(1)}.{m.group(2)}tr",
+        ascii_lower,
+    )
     amt_pat = r"(\d+(?:[.,]\d+)*)\s*(k|nghin|ngan|tr|trieu|d|vnd|dong)\b"
 
     # 1. Explicit range: "500k - 600k", "tu 200.000d den 500.000d", "khoang 300k den 500k"
@@ -374,12 +384,8 @@ class ProductEntityExtractor:
             audience_tags_list.append("trẻ em")
             recipient = recipient or "trẻ em"
 
-        # Detect infant < 12 months hard safety constraint
-        m_age_months = re.search(r"\b(\d{1,2})\s*thang(?:\s+tuoi)?\b", ascii_lower)
-        if (
-            (m_age_months and int(m_age_months.group(1)) < 12)
-            or any(k in ascii_lower for k in ("duoi 12 thang", "duoi 1 tuoi", "so sinh", "duoi mot tuoi"))
-        ):
+        # Detect infant < 12 months hard safety constraint (shared with ResponseDecisionEngine)
+        if is_under_12m_infant_query(ascii_lower):
             health_constraints_list.append("under_12m")
             if "trẻ em" not in audience_tags_list:
                 audience_tags_list.append("trẻ em")

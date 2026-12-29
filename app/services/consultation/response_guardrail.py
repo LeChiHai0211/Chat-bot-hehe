@@ -1584,12 +1584,35 @@ class ResponseGuardrail:
 
         repaired_text, label_fixed = cls._normalize_contact_labels(text)
         repaired_text, fs_fixed = cls._repair_freeship_contradiction(repaired_text, decision, query=query)
+        meta_cleaned = re.sub(
+            r"^\s*\[(?!ESCALATE:)[^\]]{1,80}\]\s*(?!\()",
+            "",
+            repaired_text,
+            flags=re.MULTILINE,
+        )
+        meta_cleaned = re.sub(
+            r"\b(?:theo|trong|tu|từ)\s+\d+\s+file\s+pdf(?:\s*,\s*|\s+)",
+            "",
+            meta_cleaned,
+            flags=re.IGNORECASE,
+        )
+        meta_cleaned = re.sub(
+            r"\b\d+\s+file\s+pdf\b",
+            "tài liệu hiện có",
+            meta_cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        meta_fixed = meta_cleaned != repaired_text
+        if meta_fixed:
+            repaired_text = meta_cleaned
         repair_note = cls._build_conflict_repair_note(repaired_text, decision)
         repair_reasons: list[str] = []
         if label_fixed:
             repair_reasons.append("normalized_pkd_hotline_label")
         if fs_fixed:
             repair_reasons.append("repaired_freeship_math_contradiction")
+        if meta_fixed:
+            repair_reasons.append("stripped_internal_doc_metadata")
         if repair_note:
             repaired_text = f"{repaired_text}\n\n{repair_note}"
             repair_reasons.append("appended_source_conflict_disclaimer")

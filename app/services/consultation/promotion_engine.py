@@ -955,20 +955,20 @@ def extract_requested_quantity(query: str) -> int | None:
     # while ignoring gift-inclusive totals such as "mua 7 tặng 1 là 8 hũ".
     if any(k in masked for k in ("cong them", "them ", "tong cong", "tong la", "tong ", "+")):
         m_total = re.search(
-            rf"\b(?:la|tong(?:\s+cong)?|thanh)\s+(?<![\d.,\-+/])(\d{{1,4}})(?![.,/]\d)\s*{unit_pat}\b",
+            rf"\b(?:la|tong(?:\s+cong)?|thanh)\s+(?<![a-z0-9.,\-+/])(\d{{1,4}})(?![.,/]\d)\s*{unit_pat}\b",
             masked,
         )
         if m_total and not re.search(r"\btang\s+\d", masked[: m_total.start()]):
             total_qty = int(m_total.group(1))
             return total_qty if total_qty > 0 else None
 
-    m_unit = re.search(rf"(?<![\d.,\-+/])(\d{{1,4}})(?![.,/]\d)\s*{unit_pat}\b", masked)
+    m_unit = re.search(rf"(?<![a-z0-9.,\-+/])(\d{{1,4}})(?![.,/]\d)\s*{unit_pat}\b", masked)
     if m_unit:
         qty = int(m_unit.group(1))
         return qty if qty > 0 else None
 
     m_buy = re.search(
-        r"\b(?:mua|dat|lay|order|buy)\s+(?<![\d.,\-+/])(\d{1,4})(?![.,/]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd|nghin|ngan|tr|trieu)\b)",
+        r"\b(?:mua|dat|lay|order|buy)\s+(?<![a-z0-9.,\-+/])(\d{1,4})(?![.,/]\d)\b(?!\s*(?:ml|g|gr|gram|kg|k|d|vnd|nghin|ngan|tr|trieu)\b)",
         masked,
     )
     if m_buy:

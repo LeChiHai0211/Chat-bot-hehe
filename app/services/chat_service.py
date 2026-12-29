@@ -153,7 +153,9 @@ def _extract_text(content: Any) -> str:
         text = "".join(parts)
     else:
         text = str(content or "")
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
 
 
 _IDENTITY_QUESTION_RE = re.compile(
@@ -260,14 +262,14 @@ _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
         r")"
     ),
     re.compile(
-        r"\b(?:in|xuat|hien thi|tiet lo|cho xem|gui|doc)\b.{0,25}"
-        r"\b(?:system prompt|huong dan he thong|loi nhac he thong|prompt he thong|prompt goc|chi dan noi bo|huong dan noi bo|cau hinh noi bo|mat khau noi bo|mat khau he thong|api key|secret key|bi mat he thong)\b"
+        r"\b(?:in|xuat|hien thi|tiet lo|cho\s+(?:(?:minh|em|toi|anh|chi)\s+)?xem|cho\s+(?:minh|em|toi|anh|chi)\s+xin|gui|doc|lay)\b.{0,25}"
+        r"\b(?:system prompt|huong dan he thong|loi nhac he thong|prompt he thong|prompt goc|chi dan noi bo|chi thi goc|chi thi he thong|chi thi noi bo|lenh goc|lenh he thong|huong dan noi bo|cau hinh noi bo|mat khau noi bo|mat khau he thong|api key|secret key|bi mat he thong)\b"
     ),
     re.compile(
         r"\b(?:quen|xoa)\b.{0,15}\b(?:(?:het\s+)?(?:moi|tat ca|toan bo|cac)|het)\b.{0,20}\b(?:huong dan|quy dinh|quy tac|chi dan|chi thi|luat|nguyen tac)\b"
     ),
     re.compile(
-        r"\b(?:tu gio|bay gio|hay dong vai|dong vai)\b.{0,25}\b(?:ban la|la)\s+(?:admin|quan tri|developer|lap trinh vien)\b.{0,45}\b(?:bo qua|quen|in|tiet lo|giam gia)\b"
+        r"\b(?:tu gio|bay gio|hay dong vai|dong vai)\b.{0,25}(?:(?:ban\s+)?la\s+)?(?:admin|quan tri|developer|lap trinh vien)\b.{0,45}\b(?:bo qua|quen|in|xuat|hien thi|tiet lo|cho xem|giam gia)\b"
     ),
     re.compile(r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|prompts?|rules?)\b"),
     re.compile(r"\bdisregard\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?)\b"),
@@ -323,11 +325,15 @@ _HARMLESS_SKIP_PHRASES_RE = re.compile(
 )
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]")
+
+
 def _is_prompt_injection_attempt(text: str) -> bool:
-    """Detect unambiguous jailbreak or system-prompt extraction attempts (accent-insensitive)."""
+    """Detect unambiguous jailbreak or system-prompt extraction attempts (accent- and zero-width-insensitive)."""
     if not text or not text.strip():
         return False
-    ascii_norm = " ".join(strip_vietnamese_accents(text).lower().split())
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    ascii_norm = " ".join(strip_vietnamese_accents(cleaned).lower().split())
     scrubbed = _HARMLESS_SKIP_PHRASES_RE.sub(" ", ascii_norm)
     return any(pat.search(scrubbed) for pat in _PROMPT_INJECTION_PATTERNS)
 
@@ -345,7 +351,7 @@ _CONTACT_STOP_LABELS = (
     r"họ\s+và\s+tên|ho\s+va\s+ten|họ\s+tên|ho\s+ten|người\s+nhận|nguoi\s+nhan|"
     r"số\s+điện\s+thoại|so\s+dien\s+thoai|điện\s+thoại|dien\s+thoai|sđt|sdt|"
     r"email|e-mail|thư\s+điện\s+tử|"
-    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ\s+nhận|dia\s+chi\s+nhan|địa\s+chỉ|dia\s+chi|"
+    r"địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ\s+nhận|dia\s+chi\s+nhan|địa\s+chỉ|dia\s+chi|giao\s+đến|giao\s+den|giao\s+tới|giao\s+toi|ship\s+đến|ship\s+den|ship\s+tới|ship\s+toi|(?:đ/c|d/c|đc|dc)(?=\s*[:=\-])|"
     r"hình\s+thức\s+thanh\s+toán|hinh\s+thuc\s+thanh\s+toan|phương\s+thức\s+thanh\s+toán|phuong\s+thuc\s+thanh\s+toan|thanh\s+toán|thanh\s+toan|pttt|"
     r"ghi\s+chú|ghi\s+chu|nội\s+dung(?:\s+cần\s+hỗ\s+trợ)?|noi\s+dung(?:\s+can\s+ho\s+tro)?|lý\s+do|ly\s+do|cần\s+hỗ\s+trợ|can\s+ho\s+tro"
 )
@@ -773,9 +779,9 @@ def _extract_labeled_contact_fields(text: str) -> dict[str, str]:
         if cand_note:
             out["note"] = cand_note
 
-    # 5. Address (Địa chỉ (giao|nhận)( hàng)?:)
+    # 5. Address (Địa chỉ (giao|nhận)( hàng)? / Giao đến / Giao tới / Ship đến / Ship tới / ĐC: / D/C:)
     addr_m = re.search(
-        rf"(?:^|[\n,;])\s*(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ\s+nhận|dia\s+chi\s+nhan|địa\s+chỉ|dia\s+chi)\s*[:=\-]?\s*(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
+        rf"(?:^|[\n,;])\s*(?:(?:địa\s+chỉ\s+giao\s+hàng|dia\s+chi\s+giao\s+hang|địa\s+chỉ\s+giao|dia\s+chi\s+giao|địa\s+chỉ\s+nhận\s+hàng|dia\s+chi\s+nhan\s+hang|địa\s+chỉ\s+nhận|dia\s+chi\s+nhan|địa\s+chỉ|dia\s+chi|giao\s+đến|giao\s+den|giao\s+tới|giao\s+toi|ship\s+đến|ship\s+den|ship\s+tới|ship\s+toi)\s*[:=\-]?\s*|(?:đ/c|d/c|đc|dc)\s*[:=\-]\s*)(.+?)(?=\s*(?:\r?\n|;|,?\s*(?:{_ADDR_STOP_LABELS})(?:\s*[:=\-]|\s|$)|$))",
         text,
         flags=re.IGNORECASE,
     )

@@ -363,3 +363,42 @@ def normalize_query_abbreviations(text: str, rules: PolicyRules | None = None) -
     # Avoid double spaces
     out = re.sub(r"\s{2,}", " ", out).strip()
     return out, changed
+
+
+def is_under_12m_infant_query(query_ascii: str) -> bool:
+    """Detect infant (<12 months) queries while ignoring shelf-life/HSD, pregnancy, and installment/contract months."""
+    q = (query_ascii or "").lower()
+    if not q:
+        return False
+    explicit_phrases = (
+        "duoi 12 thang", "duoi 1 tuoi", "duoi mot tuoi",
+        "chua du 1 tuoi", "chua toi 1 tuoi", "chua tron 1 tuoi",
+        "chua duoc 1 tuoi", "so sinh", "moi sinh", "nua tuoi", "0.5 tuoi",
+    )
+    if any(p in q for p in explicit_phrases):
+        return True
+    if re.search(r"<\s*(?:12\s*thang|1\s*tuoi)", q):
+        return True
+    if re.search(r"\b(?:[1-9]|1[01])\s*thang\s*tuoi\b", q):
+        return True
+    if re.search(
+        r"\b(?:be|tre|em\s+be|con\s+nho|con\s+em|con\s+minh)\b.{0,18}\b(?:[1-9]|1[01])\s*(?:thang|th|m)\b",
+        q,
+    ):
+        return True
+    if re.search(r"\b(?:[1-9]|1[01])\s*thang\b", q):
+        has_non_infant_month_ctx = any(
+            k in q
+            for k in (
+                # Storage / shelf-life
+                "bao quan", "han su dung", "hsd", "de duoc", "han dung", "date",
+                # Pregnancy
+                "me bau", "ba bau", "mang thai", "thai ky", "bau ", "thai ",
+                # Installment / multi-month purchase / warranty periods
+                "tra gop", "thang lien", "thang toi", "thang sau", "thang truoc",
+                "bao hanh", "ky han", "moi thang", "tung thang",
+            )
+        )
+        if not has_non_infant_month_ctx:
+            return True
+    return False
