@@ -1605,7 +1605,15 @@ class ProductUnderstandingService:
         sources = sorted({c.source_ref for c in ([matched_product] if matched_product else filtered[:4]) if c.source_ref})
 
         notes: list[str] = []
-        if matched_product and matched_product.product_kind == "finished_product" and matched_product.attributes.get("package_form") == "thố":
+        if matched_product and matched_product.product_kind == "finished_product" and (
+            matched_product.attributes.get("package_form") == "thố"
+            or bool(
+                re.search(
+                    r"\btho\b",
+                    strip_vietnamese_accents(f"{matched_product.name} {matched_product.spec_unit}").lower(),
+                )
+            )
+        ):
             notes.append("finished_product_distinct_from_raw")
 
         if matched_product is not None:

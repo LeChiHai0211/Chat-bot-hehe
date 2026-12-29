@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import logging
@@ -15,7 +16,7 @@ import time
 import unicodedata
 import uuid
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import get_close_matches
@@ -58,16 +59,16 @@ def strip_vietnamese_accents(text: str) -> str:
     return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
 
 
-def _l2_normalize(vector: list[float]) -> list[float]:
-    """Return a unit-L2-normalized copy of ``vector`` (or zeros if norm is 0)."""
-    floats = [float(v) for v in vector]
+def _l2_normalize(vector: Sequence[float]) -> array.array:
+    """Return a unit-L2-normalized float32 ``array('f')`` copy of ``vector`` (or zeros if norm is 0)."""
+    floats = array.array("f", (float(v) for v in vector))
     norm = math.sqrt(sum(v * v for v in floats))
     if norm <= 0.0:
-        return [0.0] * len(floats)
-    return [v / norm for v in floats]
+        return array.array("f", [0.0] * len(floats))
+    return array.array("f", (v / norm for v in floats))
 
 
-def _dot(vec_a: list[float], vec_b: list[float]) -> float:
+def _dot(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     """Compute dot product between two equally-sized float vectors."""
     if len(vec_a) != len(vec_b):
         return 0.0
@@ -82,13 +83,13 @@ class _SimpleVectorStore:
     def __init__(
         self,
         documents: list[Document],
-        vectors: list[list[float]],
+        vectors: Sequence[Sequence[float]],
         embedding_model: str = "",
     ) -> None:
         if len(documents) != len(vectors):
             raise ValueError("documents and vectors must have the same length")
         self.documents = documents
-        self.vectors = [_l2_normalize(vec) for vec in vectors]
+        self.vectors: list[array.array] = [_l2_normalize(vec) for vec in vectors]
         self.embedding_model = embedding_model
 
     @property
@@ -116,7 +117,7 @@ class _SimpleVectorStore:
 
     def similarity_search_with_score(
         self,
-        query_vector: list[float],
+        query_vector: Sequence[float],
         k: int = 8,
     ) -> list[tuple[Document, float]]:
         """Return top-``k`` ``(Document, cosine_similarity)`` pairs sorted descending."""
@@ -142,7 +143,7 @@ class _SimpleVectorStore:
                 {
                     "page_content": doc.page_content,
                     "metadata": dict(doc.metadata or {}),
-                    "vector": vec,
+                    "vector": vec.tolist() if isinstance(vec, array.array) else list(vec),
                 }
                 for doc, vec in zip(self.documents, self.vectors)
             ],
@@ -173,7 +174,7 @@ class _SimpleVectorStore:
         if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
             raise ValueError(f"Invalid vector index format in {index_path}")
         documents: list[Document] = []
-        vectors: list[list[float]] = []
+        vectors: list[array.array] = []
         for entry in raw["items"]:
             if not isinstance(entry, dict):
                 raise ValueError(f"Invalid vector index item in {index_path}")
@@ -183,7 +184,7 @@ class _SimpleVectorStore:
             if not isinstance(metadata, dict) or not isinstance(vector, list):
                 raise ValueError(f"Invalid vector index entry fields in {index_path}")
             documents.append(Document(page_content=page_content, metadata=dict(metadata)))
-            vectors.append([float(v) for v in vector])
+            vectors.append(array.array("f", (float(v) for v in vector)))
         return cls(
             documents=documents,
             vectors=vectors,
@@ -985,7 +986,7 @@ class RAGService:
                 for prev_doc, prev_vec in zip(active_vs.documents, active_vs.vectors):
                     ck = _chunk_cache_key(self.embedding_model, prev_doc.page_content)
                     if ck not in emb_cache:
-                        emb_cache[ck] = prev_vec
+                        emb_cache[ck] = prev_vec.tolist() if isinstance(prev_vec, array.array) else list(prev_vec)
 
             resolved_vectors: list[list[float] | None] = [None] * len(chunks)
             missing_indices: list[int] = []
@@ -1014,9 +1015,9 @@ class RAGService:
                         f"Embedding count mismatch: expected {len(missing_indices)}, got {len(new_vecs)}"
                     )
                 for idx, vec in zip(missing_indices, new_vecs):
-                    norm_vec = _l2_normalize(vec)
-                    resolved_vectors[idx] = norm_vec
-                    emb_cache[current_keys[idx]] = norm_vec
+                    norm_list = _l2_normalize(vec).tolist()
+                    resolved_vectors[idx] = norm_list
+                    emb_cache[current_keys[idx]] = norm_list
             else:
                 logger.info(
                     "RAG embedding cache for team='%s': 100%% hit (%d chunks, 0 embedding API calls).",

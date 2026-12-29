@@ -715,12 +715,57 @@ class EscalationService:
                 )
                 sheet_error = str(sheet_err_raw or "")
         except Exception as exc:
-            logger.warning("Failed updating escalation contact for handoff=%s: %s", handoff_id, exc)
+            logger.exception("Unexpected error updating escalation contact in Google Sheet")
             sheet_synced, sheet_error = False, str(exc)
 
+        updated_db = False
+        record: dict[str, Any] | None = None
+        try:
+            marker_like = f"%[{handoff_id}]%"
+            with self.db._lock:
+                conn = self.db._connect()
+                try:
+                    cur = conn.execute(
+                        """
+                        UPDATE support_escalations
+                        SET summary = ?, channel = ?, sheet_synced = ?, sheet_error = ?
+                        WHERE team_id = ? AND conversation_id = ? AND summary LIKE ?
+                        """,
+                        (
+                            summary,
+                            resolved_channel,
+                            1 if sheet_synced else 0,
+                            sheet_error,
+                            team_id,
+                            conversation_id,
+                            marker_like,
+                        ),
+                    )
+                    conn.commit()
+                    updated_db = cur.rowcount > 0
+                finally:
+                    self.db._close_conn(conn)
+            if not updated_db:
+                record = self.db.create_support_escalation(
+                    team_id=team_id,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    channel=resolved_channel,
+                    reason=REASON_HUMAN_REQUEST,
+                    customer_message=customer_message,
+                    summary=summary,
+                    sheet_synced=sheet_synced,
+                    sheet_error=sheet_error,
+                )
+        except Exception as exc:
+            logger.warning("Failed persisting updated escalation contact for handoff=%s: %s", handoff_id, exc)
+
         return {
+            "updated": sheet_synced and not fallback_appended,
+            "fallback_appended": fallback_appended,
             "sheet_synced": sheet_synced,
             "sheet_error": sheet_error,
-            "fallback_appended": fallback_appended,
+            "channel": resolved_channel,
             "summary": summary,
+            "record": record,
         }

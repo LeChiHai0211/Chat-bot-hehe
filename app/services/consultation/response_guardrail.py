@@ -960,10 +960,11 @@ class ResponseGuardrail:
         q_ascii = strip_vietnamese_accents(query or "").lower()
         intent_set = set(intents or ())
 
+        has_standalone_stk = bool(re.search(r"(?<![a-z0-9\-])stk(?![a-z0-9\-])", q_ascii))
         if (
             "payment_legal_b2b" in intent_set
             or any(k in q_ascii for k in ("dai ly", "chiet khau", "map", "nha phan phoi", "lay si"))
-        ) and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
+        ) and not has_standalone_stk and not any(k in q_ascii for k in ("so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
             return (
                 f"Dạ hiện bảng chiết khấu bậc thang dành cho Đại lý/Nhà phân phối và quy định giá bán tối thiểu (MAP) "
                 f"của {pol.brand_display_name} hiện chưa có bảng công bố công khai trên kênh tự động ạ. "
@@ -979,11 +980,12 @@ class ResponseGuardrail:
                     q_ascii,
                 )
             )
-            and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "tai khoan"))
+            and not has_standalone_stk
+            and not any(k in q_ascii for k in ("so tai khoan", "chuyen khoan", "tai khoan"))
         )
         if (
             not is_bank_landmark_fallback
-            and any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan"))
+            and (has_standalone_stk or any(k in q_ascii for k in ("so tai khoan", "chuyen khoan", "vietcombank", "vietinbank", "phap nhan")))
         ):
             return (
                 f"Dạ để đảm bảo an toàn giao dịch và chính xác thông tin tài khoản nhận thanh toán, "

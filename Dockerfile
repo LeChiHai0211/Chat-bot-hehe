@@ -34,7 +34,8 @@ RUN sed -i 's/\r$//' /app/scripts/docker-entrypoint.sh \
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PORT=8000 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX="2"
 
 EXPOSE 8000
 
