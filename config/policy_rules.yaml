@@ -46,6 +46,9 @@ refund_timelines:
 warranty:
   video_unboxing_hours: 48
 
+# Chuyển kỳ khuyến mãi hàng tháng (ví dụ sang CTKM T01/2027):
+#   Bước 1: Cập nhật name, valid_from, valid_to tại đây (không cần sửa code Python).
+#   Bước 2: Cập nhật tài liệu "Bảng giá niêm yết & CTKM..." qua Knowledge API hoặc scripts/sync_knowledge_cleanup.py.
 promotion_window:
   name: "CTKM T12/2026"
   valid_from: "2026-12-01"

@@ -270,7 +270,7 @@ def public_widget_chat(
         if "channel" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            chat_kwargs["channel"] = "Widget"
+            chat_kwargs["channel"] = "Web Widget"
     except (TypeError, ValueError):
         pass
     chat_resp = chat_service.chat(**chat_kwargs)
@@ -326,11 +326,27 @@ def get_public_widget_conversation_history(
         )
         for row in rows
     ]
+    handoff_service = getattr(request.app.state, "handoff_service", None)
+    handoff_status: str | None = None
+    handoff_taken_over = False
+    if handoff_service is not None:
+        try:
+            active_ho = handoff_service.get_active_handoff(
+                resolved_team_id, clean_user_id, conversation_id
+            )
+            if active_ho is not None:
+                handoff_status = str(active_ho.get("status") or "") or None
+                handoff_taken_over = handoff_status == "accepted"
+        except Exception:
+            handoff_status = None
+            handoff_taken_over = False
     return ConversationHistoryResponse(
         team_id=resolved_team_id,
         user_id=clean_user_id,
         conversation_id=conversation_id,
         messages=messages,
+        handoff_status=handoff_status,
+        handoff_taken_over=handoff_taken_over,
     )
 
 

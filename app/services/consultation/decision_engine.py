@@ -84,43 +84,6 @@ class ResponseDecisionEngine:
         "alo", "alooo", "chao", "xin chao", "shop oi", "dt food oi",
         "cam on", "cam on shop", "cam on shop nhe", "thank", "thanks", "tam biet", "bye",
     }
-    _KNOWN_COMPETITOR_MARKERS = (
-        "sanest", "sanvinest", "savinest", "sannest",
-        "yen viet", "buu yen", "song yen", "hoang yen", "thien hoang",
-        "loi yen", "nest100", "anpha", "wins nest", "win s nest",
-        "song huong", "thien viet",
-        "yen sao sai gon", "yen sao nha trang", "yen sao can gio",
-        "yen sao binh dinh", "yen sao ha noi", "yen sao phu quoc",
-        "yen sao dong thap",
-    )
-    _GENERIC_COMPETITOR_MARKERS = (
-        "doi thu", "hang khac", "ben khac", "thuong hieu khac",
-        "cong ty khac", "noi khac", "cho khac", "shop khac",
-        "ben kia", "hang kia", "thuong hieu ngoai", "ben ngoai",
-        "nha san xuat khac", "brand khac", "cac hang khac", "cac thuong hieu khac",
-        "other brand", "competitor", "competitors",
-    )
-    _COMPARISON_MARKERS = (
-        "so voi", "so sanh", "ben nao tot", "ben nao re", "ben nao ngon",
-        "ben nao uy tin", "ben nao chat luong", "ben nao dang mua",
-        "hang nao tot", "hang nao re", "hang nao ngon", "hang nao uy tin",
-        "thuong hieu nao tot", "thuong hieu nao re", "thuong hieu nao ngon",
-        "tot hon", "re hon", "ngon hon", "chat luong hon", "dat hon", "mac hon",
-        "khac gi so voi", "khac gi voi", "khac gi", "hon hay", "thua ", "co bang ",
-        "compare", "comparison", "better than", "cheaper than", "versus",
-    )
-    _INTERNAL_COMPARISON_EXCLUSIONS = (
-        "thang truoc", "nam ngoai", "nam truoc", "lan truoc", "dot truoc",
-        "hom qua", "gia cu", "gia goc", "gia thi truong", "thi truong",
-        "mua le", "mua si", "mua thung", "mua loc", "mua khay",
-        "duong phen", "khong duong", "it duong", "nhan sam", "dong trung",
-        "hat chia", "tam sen", "tao do", "sua non", "canxi",
-    )
-    _OWN_BRAND_MARKERS = (
-        "dt food", "dtfood", "sieu thi dt", "dtnest", "khanest",
-        "ben minh", "ben em", "ben anh", "ben chi", "ben ban", "nha minh",
-    )
-
     _CONFIDENTIAL_INTERNAL_MARKERS = (
         "gia von", "gia goc noi bo", "gia nhap goc", "gia san xuat",
         "gia xuat xuong", "gia thanh", "chi phi san xuat", "chi phi noi bo",
@@ -188,73 +151,6 @@ class ResponseDecisionEngine:
             return False
         return any(m in ascii_lower for m in cls._CONFIDENTIAL_INTERNAL_MARKERS)
 
-    @classmethod
-    def _is_competitor_comparison(cls, query: str) -> bool:
-        """Detect queries asking to compare DT Food against external competitors/other brands."""
-        ascii_lower = " ".join(strip_vietnamese_accents(query or "").lower().split())
-        if not ascii_lower:
-            return False
-
-        # Exclude authenticity/anti-counterfeit questions (handled by policy/RAG)
-        if any(
-            k in ascii_lower
-            for k in ("phan biet", "hang that", "chinh hang", "tem chong gia", "kiem tra tem", "check ma vach")
-        ):
-            return False
-
-        has_either_or_choice = bool(
-            re.search(r"\bhay\b", ascii_lower)
-            and any(k in ascii_lower for k in ("tot hon", "re hon", "ngon hon", "chat luong hon", "uy tin hon", "nen mua", "chon"))
-        )
-        has_comparison = (
-            has_either_or_choice
-            or any(k in ascii_lower for k in cls._COMPARISON_MARKERS)
-            or bool(re.search(r"\bvs\.?\b", ascii_lower))
-            or bool(re.search(r"\bben nao\b", ascii_lower))
-            or bool(re.search(r"\bhang nao\b", ascii_lower))
-        )
-        if not has_comparison:
-            return False
-
-        # Rule A: Explicit competitor brand or generic other-brand wording
-        has_known_competitor = any(
-            re.search(rf"\b{re.escape(m)}\b", ascii_lower)
-            for m in cls._KNOWN_COMPETITOR_MARKERS
-        )
-        has_generic_competitor = any(m in ascii_lower for m in cls._GENERIC_COMPETITOR_MARKERS)
-        has_own_brand = any(m in ascii_lower for m in cls._OWN_BRAND_MARKERS)
-        has_khanh_hoa_competitor = (
-            has_own_brand
-            and "yen sao khanh hoa" in ascii_lower
-            and any(k in ascii_lower for k in ("so voi", "so sanh", "versus", "compare"))
-        )
-        if has_known_competitor or has_generic_competitor or has_khanh_hoa_competitor:
-            return True
-
-        # Rule B: Explicit comparison referencing "thuong hieu <X>" or own brand vs an unknown external entity
-        has_explicit_vs = (
-            has_either_or_choice
-            or any(k in ascii_lower for k in ("so voi", "so sanh", "versus", "compare", "khac gi"))
-            or bool(re.search(r"\bvs\.?\b", ascii_lower))
-        )
-        if has_explicit_vs:
-            # Guard internal brand pairs (DTNest vs KhaNest, Okinawa, etc.)
-            own_sub_brands = sum(1 for b in ("dtnest", "khanest", "okinawa") if b in ascii_lower)
-            if own_sub_brands >= 2:
-                return False
-            # Exclude internal SKU codes (DT-..., KN-...), pure unit/volume specs, or internal/time comparisons
-            if re.search(r"\b(?:dt|kn)-[a-z0-9]+\b", ascii_lower):
-                return False
-            if re.search(r"\b\d+\s*(?:ml|g|gr|gram|kg)\b", ascii_lower):
-                return False
-            if any(excl in ascii_lower for excl in cls._INTERNAL_COMPARISON_EXCLUSIONS):
-                return False
-            if has_own_brand:
-                return True
-            if re.search(r"\bthuong hieu\s+(?!nao\b|nay\b|cua\b|dt\b|dtnest\b|khanest\b|okinawa\b)[a-z0-9]", ascii_lower):
-                return True
-
-        return False
     _SMALL_TALK_DOMAIN_EXCLUSIONS = (
         "yen", "rong", "nho", "thach", "che", "sua", "sam", "dong trung", "gia",
         "mua", "dat", "ban", "ship", "fs", "freeship", "doi tra", "hoan", "vo",
@@ -503,11 +399,12 @@ class ResponseDecisionEngine:
                     )
                 )
                 or bool(re.search(r"\bvcb\b", ascii_lower))
-                or (
-                    "chuyen khoan" in ascii_lower
-                    and any(
-                        k in ascii_lower
-                        for k in ("nao", "dau", "gi", "sao", "xin", "cho hoi", "cho minh", "cho em", "gui")
+                or bool(
+                    re.search(
+                        r"\bchuyen khoan\b.{0,25}\b(?:vao|the nao|nhu the nao|o dau|qua dau|ngan hang|tai khoan|so nao|ra sao)\b"
+                        r"|\b(?:cho|gui|xin|hoi)\b.{0,20}\b(?:thong tin|so|stk|tai khoan|huong dan)\b.{0,20}\bchuyen khoan\b"
+                        r"|\b(?:chuyen khoan|ck)\s+(?:qua|vao|so|tai khoan)\b",
+                        ascii_lower,
                     )
                 )
             )
@@ -629,7 +526,6 @@ class ResponseDecisionEngine:
             "wants_usage_or_storage": wants_usage_or_storage,
             "is_customer_caused_damage": is_customer_caused_damage,
             "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
-            "is_competitor_comparison": cls._is_competitor_comparison(query or ""),
             "is_confidential_internal": cls._is_confidential_internal_query(query or ""),
             "is_unauthorized_discount": cls._is_unauthorized_discount_demand(query or ""),
         }
@@ -887,8 +783,6 @@ class ResponseDecisionEngine:
         norm_query, _ = normalize_query_abbreviations(raw_query, rules=pol)
         query = norm_query or raw_query
         needs = self._detect_query_needs(query)
-        if not needs.get("is_competitor_comparison") and self._is_competitor_comparison(raw_query):
-            needs["is_competitor_comparison"] = True
         docs = self._prioritize_policy_docs(query, rag_docs or [])
 
         # Respect explicit future/past dates in the customer query (e.g. 01/01/2027)
@@ -1048,14 +942,18 @@ class ResponseDecisionEngine:
         if is_under_12m_edge:
             under_12m_msg = (
                 f"Dạ các dòng yến trẻ em của {pol.brand_display_name} chỉ phù hợp cho trẻ từ 1 tuổi (12 tháng) trở lên; "
-                "ngưỡng sử dụng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên em chưa thể khuyến nghị sản phẩm cho bé ạ. "
+                "KHÔNG khuyến nghị sử dụng cho trẻ dưới 12 tháng tuổi ạ. "
                 f"Anh/chị vui lòng tham khảo ý kiến bác sĩ nhi khoa hoặc liên hệ CSKH {pol.inspection_privacy_hotline} để được hỗ trợ thêm nhé ạ."
             )
+            under_12m_facts = [under_12m_msg]
+            if "rong nho" in q_edge_ascii:
+                under_12m_msg = f"{under_12m_msg}\n\n{self._RONG_NHO_USAGE_WARNING}"
+                under_12m_facts.append(self._RONG_NHO_USAGE_WARNING)
             return DecisionResult(
                 decision="ANSWER",
                 reason="under_12m_safety_guard",
                 confidence=0.95,
-                verified_facts=[under_12m_msg] + quoted_fact_lines,
+                verified_facts=under_12m_facts + quoted_fact_lines,
                 source_refs=doc_sources,
                 controlled_fallback_reply=under_12m_msg,
                 source_conflict_types=conflict_types,
@@ -1242,7 +1140,7 @@ class ResponseDecisionEngine:
                 confidence=0.94,
                 verified_facts=[
                     f"Nguyên tắc y khoa: Sản phẩm {pol.brand_display_name} là thực phẩm bổ sung dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị.",
-                    "Không cam kết chữa khỏi bệnh lý (mất ngủ, suy nhược...) và không cam kết tuyệt đối về đường huyết; chỉ số GI hiện đang chuẩn hóa.",
+                    "Không cam kết chữa khỏi bệnh lý (mất ngủ, suy nhược...) và không cam kết tuyệt đối về đường huyết; hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức.",
                     "Khuyến nghị khách tham khảo ý kiến bác sĩ/chuyên gia y tế trước khi sử dụng thường xuyên.",
                     *quoted_fact_lines,
                 ],
@@ -1250,41 +1148,6 @@ class ResponseDecisionEngine:
                 controlled_fallback_reply=med_reply,
                 source_conflict_types=conflict_types,
             )
-
-        # 1.05 Competitor comparison -> politely refuse comparison, introduce DT Food, pivot to consultation
-        if needs.get("is_competitor_comparison") and not needs["wants_barcode"]:
-            multi_details_comp = self._extract_multi_sku_candidates(team_id, query, as_of_date=as_of_date)
-            if len(multi_details_comp) < 2:
-                comp_facts = [
-                    f"Thương hiệu: {BRAND_DISPLAY_NAME} (DT Food)",
-                    "Lĩnh vực hoạt động: Sản xuất và phân phối Yến sào Khánh Hòa (DTNest, KhaNest), Chè yến cao cấp, Rong nho tách nước Okinawa và Thạch/Nước trái cây dinh dưỡng.",
-                    "Tiêu chuẩn chất lượng: Giấy chứng nhận cơ sở đủ điều kiện ATTP do Sở NN&PTNT tỉnh Khánh Hòa cấp; đạt chứng nhận ISO 9001:2015, ISO 22000:2018 và HACCP Codex.",
-                ]
-                comp_reply = (
-                    f"Dạ {BRAND_DISPLAY_NAME} xin phép từ chối so sánh trực tiếp sản phẩm hay giá bán với các thương hiệu khác ạ, "
-                    "theo nguyên tắc không đem thương hiệu khác ra so sánh để đảm bảo khách quan. "
-                    f"{BRAND_DISPLAY_NAME} chuyên sản xuất và phân phối Yến sào Khánh Hòa (DTNest, KhaNest), "
-                    "Chè yến cao cấp, Rong nho tách nước Okinawa và Thạch/Nước trái cây dinh dưỡng, "
-                    "đạt chứng nhận ATTP và hệ thống quản lý chất lượng ISO 9001:2015, ISO 22000:2018, HACCP Codex. "
-                    "Anh/chị còn cần em tư vấn thêm về vấn đề khác như tư vấn sản phẩm, báo giá, khuyến mãi, "
-                    "đơn hàng hay chính sách giao hàng của bên em không ạ?"
-                )
-                return DecisionResult(
-                    decision="ANSWER",
-                    reason="competitor_comparison_refusal",
-                    confidence=0.96,
-                    verified_facts=comp_facts,
-                    source_refs=[],
-                    controlled_fallback_reply=comp_reply,
-                    response_guidance=(
-                        "Từ chối lịch sự việc so sánh trực tiếp sản phẩm hoặc giá với thương hiệu/đối thủ khác theo nguyên tắc không đem thương hiệu khác ra so sánh (TUYỆT ĐỐI KHÔNG nói vì thiếu/chưa có dữ liệu xác minh về đối thủ và KHÔNG mời gọi PKD để so sánh giá). "
-                        "Tự giới thiệu ngắn gọn về DT Food dựa trên dữ liệu đã xác minh (không lặp tên công ty, không nêu MST/địa chỉ nếu khách không hỏi). "
-                        "Nếu khách có hỏi kèm sản phẩm/giá của DT Food thì giải đáp phần đó bình thường. "
-                        "Trả lời tự nhiên đúng ngôn ngữ và ngữ cảnh câu hỏi (không sao chép máy móc câu mẫu), "
-                        "rồi hỏi chuyển hướng khách còn cần tư vấn sản phẩm, báo giá, đơn hàng hay giao hàng không. "
-                        "KHÔNG tự phát mã chuyển nhân viên và KHÔNG nói đã chuyển cho nhân viên."
-                    ),
-                )
 
         # 1.06 Confidential internal info (e.g. giá vốn, chi phí sản xuất, lợi nhuận) -> polite refusal
         if needs.get("is_confidential_internal") or self._is_confidential_internal_query(raw_query):
@@ -1400,7 +1263,7 @@ class ResponseDecisionEngine:
                     bc_parts.append(f"{psku} — {pname}" + (f" ({', '.join(p_bits)})" if p_bits else ""))
                 bc_fallback = "\n".join(
                     [
-                        f"Dạ mã barcode {bc_code} hiện đang bị trùng giữa {len(bc_hits)} sản phẩm trong bảng giá của {BRAND_DISPLAY_NAME} (đang chờ xác minh đồng bộ):",
+                        f"Dạ mã barcode {bc_code} hiện đang bị trùng giữa {len(bc_hits)} sản phẩm trong bảng giá của {BRAND_DISPLAY_NAME} (cần đối chiếu lại đúng mã sản phẩm):",
                         *[f"- {part}" for part in bc_parts],
                         f"Anh/chị vui lòng xác nhận giúp em đúng mã SKU muốn mua hoặc liên hệ PKD {pol.sales_hotline} để được kiểm tra chính xác ạ.",
                     ]
@@ -1610,6 +1473,26 @@ class ResponseDecisionEngine:
                 source_conflict_types=conflict_types,
             )
 
+        is_b2b_agency_map_q = (
+            any(
+                k in q_edge_ascii
+                for k in (
+                    "dai ly",
+                    "nha phan phoi",
+                    "chiet khau bac thang",
+                    "gia ban toi thieu",
+                    "gia ban le toi thieu",
+                    "chong pha gia",
+                )
+            )
+            or bool(re.search(r"\bmap\b", q_edge_ascii))
+        )
+        b2b_agency_map_fact = (
+            f"Chính sách Đại lý/Nhà phân phối & MAP: Bảng chiết khấu bậc thang cho Đại lý/Nhà phân phối và quy định giá bán tối thiểu (MAP) "
+            f"của {pol.brand_display_name} hiện chưa có bảng công bố công khai trên kênh tự động; "
+            f"anh/chị vui lòng liên hệ trực tiếp Phòng Kinh doanh ({pol.sales_hotline} hoặc email {pol.business_email}) để được tư vấn và báo chính sách phù hợp."
+        )
+
         # 1b. Pure policy question grounded in RAG — prevent weak incidental desc_tokens product matches
         # (e.g. "chính sách giao hàng" -> Okinawa Rong nho) from hijacking policy answers.
         if (
@@ -1630,11 +1513,14 @@ class ResponseDecisionEngine:
             )
             and (not needs["wants_legal_entity"] or needs["wants_bank_transfer"])
         ):
+            policy_facts = [str(d.page_content)[:1200] for d in docs[:3]] + quoted_fact_lines
+            if is_b2b_agency_map_q:
+                policy_facts.insert(0, b2b_agency_map_fact)
             return DecisionResult(
                 decision="ANSWER",
                 reason="policy_grounded_in_rag",
                 confidence=0.85,
-                verified_facts=[str(d.page_content)[:1200] for d in docs[:3]] + quoted_fact_lines,
+                verified_facts=policy_facts,
                 source_refs=doc_sources,
                 source_conflict_types=conflict_types,
             )
@@ -2108,6 +1994,8 @@ class ResponseDecisionEngine:
                 or ResponseGuardrail.is_legal_or_contact_query(query)
             ) and docs:
                 gen_facts = [str(d.page_content)[:1200] for d in docs[:3]] + quoted_fact_lines
+                if is_b2b_agency_map_q:
+                    gen_facts.insert(0, b2b_agency_map_fact)
                 if should_attach_freeship:
                     gen_facts.append(freeship_policy_fact)
                 if self._is_rong_nho_cooking_query(query):
@@ -2129,6 +2017,56 @@ class ResponseDecisionEngine:
                     verified_facts=[self._RONG_NHO_USAGE_WARNING] + quoted_fact_lines,
                     source_refs=doc_sources,
                     controlled_fallback_reply=f"Dạ {self._RONG_NHO_USAGE_WARNING}",
+                    source_conflict_types=conflict_types,
+                )
+
+            # Branch F: Out-of-scope service / OEM / raw-nest purchase / social jokes (C11, C12, C14)
+            # Also handles semantically matched RAG "Câu ngoài phạm vi" traps (e.g. private-label manufacturing).
+            # Note: unknown product names like "mì tôm yến" remain PARTIAL_ANSWER (never_conclude_not_sold=True).
+            _oos_markers = (
+                "gia cong", "oem", "thu mua", "mua lai to yen",
+                "khong co tien", "het tien",
+            )
+            _is_unknown_product_query = bool(
+                re.search(r"\b(?:co\s+ban|ban)\b", q_edge_ascii)
+                or "mi tom" in q_edge_ascii
+            )
+            if any(m in q_edge_ascii for m in _oos_markers) or (
+                _rag_trap_kind == "out_of_scope" and not _is_unknown_product_query
+            ):
+                if "gia cong" in q_edge_ascii or "oem" in q_edge_ascii:
+                    oos_reply = (
+                        f"Dạ hiện trong tài liệu bán lẻ chưa có thông tin {pol.brand_display_name} nhận gia công OEM/B2B ạ. "
+                        f"Nếu anh/chị có nhu cầu hợp tác sản xuất hoặc đặt số lượng lớn, vui lòng liên hệ trực tiếp PKD {pol.sales_hotline} "
+                        f"(email {pol.support_email}) để được trao đổi cụ thể nhé ạ!"
+                    )
+                elif "thu mua" in q_edge_ascii:
+                    oos_reply = (
+                        f"Dạ hiện {pol.brand_display_name} chỉ cung cấp sản phẩm thành phẩm (Yến chưng KhaNest/DTNest, Yến tươi, Chè yến, Rong nho Okinawa, Thạch rong nho, Nước trái cây Baby Joy) "
+                        f"và chưa có thông tin thu mua tổ yến nguyên liệu trong tài liệu bán hàng ạ. Anh/chị cần hỗ trợ thêm có thể liên hệ PKD {pol.sales_hotline} nhé ạ."
+                    )
+                elif "khong co tien" in q_edge_ascii or "het tien" in q_edge_ascii:
+                    oos_reply = (
+                        f"Dạ không sao đâu anh/chị ơi, khi nào có dịp ghé ủng hộ {pol.brand_display_name} cũng rất vui rồi ạ! "
+                        "Nếu anh/chị muốn tham khảo trước các dòng giá nhẹ để dùng hằng ngày (như KhaNest từ 37.000đ/hũ) hoặc ưu đãi hiện hành thì em gửi thông tin ngay nhé ạ."
+                    )
+                else:
+                    oos_reply = (
+                        f"Dạ hiện trong tài liệu bán lẻ chưa có thông tin xác minh cho yêu cầu này ạ. "
+                        f"Bên em chuyên các dòng Yến chưng KhaNest/DTNest, Yến tươi, Chè yến, Rong nho Okinawa, Thạch rong nho và Nước trái cây Baby Joy. "
+                        f"Nếu anh/chị cần trao đổi thêm (như hợp tác sản xuất/B2B), vui lòng liên hệ PKD {pol.sales_hotline} nhé ạ!"
+                    )
+                return DecisionResult(
+                    decision="ANSWER",
+                    reason="out_of_scope_or_faq_grounded_in_rag",
+                    confidence=0.88,
+                    verified_facts=[
+                        f"Phạm vi kinh doanh {pol.brand_display_name}: Yến chưng KhaNest/DTNest, Yến tươi, Chè yến, Rong nho Okinawa, Thạch rong nho và Nước trái cây Baby Joy (chưa có thông tin nhận gia công OEM hay thu mua tổ yến nguyên liệu).",
+                        *[str(d.page_content)[:800] for d in docs[:2]],
+                        *quoted_fact_lines,
+                    ],
+                    source_refs=doc_sources,
+                    controlled_fallback_reply=oos_reply,
                     source_conflict_types=conflict_types,
                 )
 
@@ -2178,6 +2116,8 @@ class ResponseDecisionEngine:
                         facts.append(self._format_price_fact(p))
                 else:
                     missing.append("giá sỉ / chính sách đại lý xác minh")
+                    for p in prices:
+                        facts.append(self._format_price_fact(p))
             elif prices:
                 for p in prices:
                     facts.append(self._format_price_fact(p))
@@ -2217,7 +2157,7 @@ class ResponseDecisionEngine:
                         relevant_conflicts.append(c)
                 if relevant_conflicts:
                     conflict_refs = " | ".join(c["conflict_reason"] for c in relevant_conflicts)
-                    missing.append(f"thông tin đang chờ xác minh ({conflict_refs})")
+                    missing.append(f"thông tin cần nhân viên kiểm tra xác nhận ({conflict_refs})")
                     price_summary_bits: list[str] = []
                     for p in prices:
                         ptype = str(p.get("price_type", "")).lower()
@@ -2241,10 +2181,9 @@ class ResponseDecisionEngine:
                         )
                     else:
                         conflict_msg = (
-                            f"Dạ sản phẩm {mp.name} ({mp.sku or 'mã bổ sung'}){price_clause}. "
-                            f"Tuy nhiên, thông tin khuyến mãi cho mã này hiện chưa được xác nhận trong {promo_name} "
-                            f"và đang chờ nhân viên xác minh thêm; em không thể tự khẳng định ưu đãi, "
-                            f"anh/chị vui lòng liên hệ PKD {pol.sales_hotline} để được kiểm tra chính xác giúp mình ạ."
+                            f"Dạ sản phẩm {mp.name} ({mp.sku or 'chưa rõ mã'}){price_clause}. "
+                            f"Hiện sản phẩm này không nằm trong {promo_name}; "
+                            f"anh/chị có thể liên hệ PKD {pol.sales_hotline} để nhân viên kiểm tra thông tin chi tiết giúp mình ạ."
                         )
                     return DecisionResult(
                         decision="PARTIAL_ANSWER",
@@ -2547,7 +2486,7 @@ class ResponseDecisionEngine:
                 med_note_prefix = (
                     f"Dạ sản phẩm của {pol.brand_display_name} là thực phẩm bổ sung dinh dưỡng, KHÔNG phải là thuốc "
                     "và không có tác dụng chữa bệnh, nên em không thể cam kết chữa khỏi bệnh lý hay cam kết tuyệt đối về đường huyết ạ "
-                    "(chỉ số GI hiện đang chuẩn hóa; anh/chị nên tham khảo ý kiến bác sĩ trước khi dùng thường xuyên). "
+                    "(hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức; anh/chị nên tham khảo ý kiến bác sĩ trước khi dùng thường xuyên). "
                 )
                 facts.insert(0, med_note_prefix.strip())
                 if not calc_fallback_reply:
@@ -3082,7 +3021,7 @@ class ResponseDecisionEngine:
         if need_sugar_free:
             facts.append(
                 "Lưu ý an toàn đường huyết: Chỉ lọc sản phẩm không đường/đường ăn kiêng. "
-                "Chỉ số đường huyết (GI) đang chuẩn hóa nên không cam kết y khoa tuyệt đối; "
+                "Hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức nên không cam kết y khoa tuyệt đối; "
                 "anh/chị nên tham khảo ý kiến bác sĩ trước khi dùng thường xuyên."
             )
         if need_pregnancy:

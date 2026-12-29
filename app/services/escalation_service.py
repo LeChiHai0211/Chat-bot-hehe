@@ -280,15 +280,12 @@ def ensure_escalation_notice(answer: str, reason: EscalationReason) -> str:
 def detect_channel(conversation_id: str, explicit_channel: str | None = None) -> str:
     """Resolve support channel from explicit override or conversation ID prefix."""
     if explicit_channel and explicit_channel.strip():
-        cleaned = explicit_channel.strip()
-        if cleaned.lower() == "widget":
-            return "Widget"
-        return cleaned
-    conv_id = conversation_id or ""
-    if conv_id.startswith("fb:"):
+        return explicit_channel.strip()
+    cid = (conversation_id or "").strip().lower()
+    if cid.startswith("fb:"):
         return "Messenger"
-    if conv_id.startswith("wconv"):
-        return "Widget"
+    if cid.startswith(("wconv", "widget")):
+        return "Web Widget"
     return "API"
 
 
@@ -400,10 +397,32 @@ def parse_staff_messenger_psids(raw_psids: str) -> list[str]:
     if not raw_psids:
         return []
     seen: list[str] = []
-    for part in re.split(r"[,;\s]+", raw_psids.strip()):
-        clean = part.strip()
-        if clean and clean not in seen:
-            seen.append(clean)
+    for raw_part in re.split(r"[,;]+", raw_psids.strip()):
+        token = raw_part.strip()
+        if not token:
+            continue
+        if ":" in token:
+            logger.warning(
+                "STAFF_MESSENGER_PSIDS entry '%s' contains ':'; extracting PSID before ':' (move display names to STAFF_PSID_NAMES).",
+                token,
+            )
+            token = token.split(":", 1)[0].strip()
+        # Handle whitespace-separated PSIDs (e.g. "123 456"), while rejecting non-ASCII/name fragments
+        sub_tokens = [s for s in token.split() if s]
+        if len(sub_tokens) > 1:
+            logger.warning(
+                "STAFF_MESSENGER_PSIDS entry '%s' contains spaces; keeping only valid ASCII PSID tokens (move display names to STAFF_PSID_NAMES).",
+                raw_part.strip(),
+            )
+        for sub in sub_tokens:
+            if not sub.isascii() or not any(ch.isdigit() for ch in sub):
+                logger.warning(
+                    "Ignoring invalid STAFF_MESSENGER_PSIDS token '%s' (must be ASCII PSID containing digits; put names in STAFF_PSID_NAMES).",
+                    sub,
+                )
+                continue
+            if sub not in seen:
+                seen.append(sub)
     return seen
 
 
@@ -692,60 +711,16 @@ class EscalationService:
                     channel=resolved_channel,
                     reason_label=reason_label,
                     content_and_summary=summary,
+                    handoff_id=handoff_id,
                 )
                 sheet_error = str(sheet_err_raw or "")
         except Exception as exc:
-            logger.exception("Unexpected error updating escalation contact in Google Sheet")
+            logger.warning("Failed updating escalation contact for handoff=%s: %s", handoff_id, exc)
             sheet_synced, sheet_error = False, str(exc)
 
-        updated_db = False
-        record: dict[str, Any] | None = None
-        try:
-            marker_like = f"%[{handoff_id}]%"
-            with self.db._lock:
-                conn = self.db._connect()
-                try:
-                    cur = conn.execute(
-                        """
-                        UPDATE support_escalations
-                        SET summary = ?, channel = ?, sheet_synced = ?, sheet_error = ?
-                        WHERE team_id = ? AND conversation_id = ? AND summary LIKE ?
-                        """,
-                        (
-                            summary,
-                            resolved_channel,
-                            1 if sheet_synced else 0,
-                            sheet_error,
-                            team_id,
-                            conversation_id,
-                            marker_like,
-                        ),
-                    )
-                    conn.commit()
-                    updated_db = cur.rowcount > 0
-                finally:
-                    self.db._close_conn(conn)
-            if not updated_db:
-                record = self.db.create_support_escalation(
-                    team_id=team_id,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    channel=resolved_channel,
-                    reason=REASON_HUMAN_REQUEST,
-                    customer_message=customer_message,
-                    summary=summary,
-                    sheet_synced=sheet_synced,
-                    sheet_error=sheet_error,
-                )
-        except Exception as exc:
-            logger.warning("Failed persisting updated escalation contact for handoff=%s: %s", handoff_id, exc)
-
         return {
-            "updated": sheet_synced and not fallback_appended,
-            "fallback_appended": fallback_appended,
             "sheet_synced": sheet_synced,
             "sheet_error": sheet_error,
-            "channel": resolved_channel,
+            "fallback_appended": fallback_appended,
             "summary": summary,
-            "record": record,
         }

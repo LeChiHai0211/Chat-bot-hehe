@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import TeamContext, require_team_auth
 from app.core.security import TeamAPIKeyService
+from app.services.integrations.google_sheet import update_support_status_in_sheet
 
 router = APIRouter(prefix="/v1")
 
@@ -272,6 +273,14 @@ def accept_team_handoff(
         raise HTTPException(status_code=404, detail="Handoff not found")
     if err == "conflict":
         raise HTTPException(status_code=409, detail="Handoff already accepted or closed")
+    settings = getattr(request.app.state, "settings", None)
+    if settings is not None:
+        update_support_status_in_sheet(
+            settings,
+            handoff_id=handoff_id,
+            new_status="Đang xử lý",
+            staff_name=payload.staff_id,
+        )
     return ho
 
 
@@ -301,6 +310,15 @@ def close_team_handoff(
         raise HTTPException(status_code=404, detail="Handoff not found")
     if err == "already_closed":
         raise HTTPException(status_code=409, detail="Handoff already closed")
+    settings = getattr(request.app.state, "settings", None)
+    if settings is not None:
+        update_support_status_in_sheet(
+            settings,
+            handoff_id=handoff_id,
+            new_status="Đã xử lý",
+            staff_name=payload.closed_by,
+            note=payload.reason,
+        )
     return ho
 
 

@@ -825,13 +825,29 @@ class AttributeMatcher:
                 pkg_re = re.compile(r"\b(tui|goi)\b")
             else:
                 pkg_re = re.compile(rf"\b{re.escape(pkg_ascii)}\b")
-            pkg_matches = [
-                c for c in filtered
-                if c.attributes.get("package_form") == entities.package_form
-                or c.attributes.get("packaging") == entities.package_form
-                or (entities.package_form == "túi/gói" and c.attributes.get("packaging") in {"túi", "gói", "túi/gói"})
-                or pkg_re.search(strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower())
-            ]
+
+            def _matches_pkg(c: ProductCandidate) -> bool:
+                if any(r.startswith("sku:") for r in (c.matched_reasons or [])):
+                    return True
+                if (
+                    c.attributes.get("package_form") == entities.package_form
+                    or c.attributes.get("packaging") == entities.package_form
+                    or (entities.package_form == "túi/gói" and c.attributes.get("packaging") in {"túi", "gói", "túi/gói"})
+                ):
+                    return True
+                name_spec_ascii = strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower()
+                if pkg_re.search(name_spec_ascii):
+                    return True
+                # Single-jar 70ml SKUs (not multi-pack lốc/khay/hộp quà/thố) match 'hũ'
+                if (
+                    entities.package_form == "hũ"
+                    and "70ml" in name_spec_ascii
+                    and not any(k in name_spec_ascii for k in ("loc", "hop qua", "khay", "tho", "bundle", "2 tang 1"))
+                ):
+                    return True
+                return False
+
+            pkg_matches = [c for c in filtered if _matches_pkg(c)]
             if not pkg_matches:
                 unmatched_attrs.append(f"package_form={entities.package_form}")
                 filtered = []

@@ -67,7 +67,8 @@ QUY TẮC HỎI THÔNG TIN (BẮT BUỘC):
 - Chỉ trả lời sản phẩm, giá bán, công dụng và chính sách đúng trong kho kiến thức. Tuyệt đối không tự bịa đặt, không suy đoán hay tự ước lượng giá.
 - TUYỆT ĐỐI KHÔNG tự gửi số tài khoản ngân hàng (STK) hay thông tin chuyển khoản nhạy cảm; luôn chuyển nhân viên DT Food cung cấp trực tiếp.
 - Nếu không biết hoặc kho kiến thức chưa có thông tin chắc chắn, hãy nói thẳng thắn là hiện tại chưa có thông tin chắc chắn, tuyệt đối không đoán mò. Chủ động thông báo đã chuyển cho nhân viên hỗ trợ của DT Food để kiểm tra và liên hệ lại với anh/chị trong thời gian sớm nhất và kết thúc câu trả lời bằng `[ESCALATE:uncertain]`.
-- Tuyệt đối không tư vấn chữa bệnh, chẩn đoán bệnh lý, không khẳng định hay ngụ ý sản phẩm có thể chữa khỏi bệnh hoặc thay thế thuốc chữa bệnh; nếu khách hỏi về điều trị hãy từ chối lịch sự và khuyên tham khảo ý kiến bác sĩ hoặc cơ sở y tế."""
+- Tuyệt đối không tư vấn chữa bệnh, chẩn đoán bệnh lý, không khẳng định hay ngụ ý sản phẩm có thể chữa khỏi bệnh hoặc thay thế thuốc chữa bệnh; nếu khách hỏi về điều trị hãy từ chối lịch sự và khuyên tham khảo ý kiến bác sĩ hoặc cơ sở y tế.
+- Tuyệt đối không nhắc các cụm vận hành nội bộ (như "đang chuẩn hóa", "Hội đồng tư vấn", "Báo cáo chuẩn hóa", "biên lợi nhuận") trong câu trả lời gửi khách hàng."""
 
 
 _DOCX_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"

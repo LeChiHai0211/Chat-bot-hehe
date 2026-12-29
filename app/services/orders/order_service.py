@@ -191,9 +191,18 @@ class OrderService:
                     ),
                 )
 
+                cid_lower = conversation_id.strip().lower()
+                if cid_lower.startswith("fb:"):
+                    channel_label = "Messenger"
+                elif cid_lower.startswith("wconv") or cid_lower.startswith("widget"):
+                    channel_label = "Web Widget"
+                else:
+                    channel_label = "API"
                 payload = {
                     "order_id": order_id,
                     "team_id": team_id,
+                    "conversation_id": conversation_id,
+                    "channel": channel_label,
                     "customer_name": clean_name,
                     "phone_number": norm_phone,
                     "address": clean_addr,

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.text_sanitizer import sanitize_plain_text
+
 KnowledgeType = Literal["prompt", "document", "faq", "policy"]
 EscalationReason = Literal["human_request", "complaint", "uncertain"]
 WidgetPosition = Literal["bottom-right", "bottom-left"]
@@ -311,6 +312,8 @@ class ConversationHistoryResponse(BaseModel):
     user_id: str
     conversation_id: str
     messages: list[ConversationMessage]
+    handoff_status: str | None = None
+    handoff_taken_over: bool = False
 
 
 class SupportContacts(BaseModel):

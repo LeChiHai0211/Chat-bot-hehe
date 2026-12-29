@@ -64,6 +64,8 @@ class ResponseGuardrail:
         "chua duoc xac nhan",
         "chua co trong",
         "chua nam trong",
+        "khong co trong",
+        "khong nam trong",
         "cho nhan vien xac minh",
         "chua co du lieu xac minh",
         "dang xay dung",
@@ -964,7 +966,7 @@ class ResponseGuardrail:
         ) and not any(k in q_ascii for k in ("stk", "so tai khoan", "chuyen khoan", "vietcombank", "vietinbank")):
             return (
                 f"Dạ hiện bảng chiết khấu bậc thang dành cho Đại lý/Nhà phân phối và quy định giá bán tối thiểu (MAP) "
-                f"của {pol.brand_display_name} đang trong quá trình xây dựng và chuẩn hóa, chưa có số liệu chính thức ạ. "
+                f"của {pol.brand_display_name} hiện chưa có bảng công bố công khai trên kênh tự động ạ. "
                 f"Anh/chị vui lòng liên hệ trực tiếp Phòng Kinh doanh ({pol.sales_hotline} hoặc email {pol.business_email}) "
                 f"để được tư vấn chính sách đại lý phù hợp nhất nhé ạ."
             )
@@ -1023,7 +1025,7 @@ class ResponseGuardrail:
                 [
                     f"Dạ lưu ý y khoa về sản phẩm {pol.brand_display_name}:",
                     "- Sản phẩm là thực phẩm bổ sung/dinh dưỡng, không phải thuốc và không thay thế thuốc chữa bệnh.",
-                    "- Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); chỉ số đường huyết (GI) và ngưỡng dùng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên chưa có số liệu chính thức ạ.",
+                    "- Em không thể cam kết y khoa tuyệt đối (như không tăng đường huyết); hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức, và KHÔNG khuyến nghị sử dụng yến trẻ em cho trẻ dưới 12 tháng tuổi ạ.",
                     f"Anh/chị vui lòng tham khảo ý kiến bác sĩ/chuyên gia y tế trước khi sử dụng, hoặc liên hệ CSKH {pol.inspection_privacy_hotline} / PKD {pol.sales_hotline} để được hỗ trợ thêm nhé ạ.",
                 ]
             )
@@ -1237,6 +1239,24 @@ class ResponseGuardrail:
                     stripped = re.sub(r"\s{2,}", " ", stripped).strip(" :-;,.")
                 else:
                     stripped = stripped.strip()
+                # Strip leading [Document Title] citation brackets & drop empty title-only lines
+                stripped = re.sub(r"^\[[^\]]{3,160}\]\s*", "", stripped).strip()
+                if not stripped:
+                    continue
+                # Clean internal PDF references and verbose DOCX table field labels
+                stripped = re.sub(r"\bTrong\s+2\s+file\s+PDF\s+có\b", "Trong danh mục hiện hành của DT Food có", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\s+chỉ\b", "Tài liệu sản phẩm của DT Food chỉ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\s+không\s+có\b", "Hiện danh mục DT Food không có", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\s+cập\s+nhật\b", "tài liệu hiện hành của DT Food", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\b2\s+file\s+PDF\b", "danh mục hiện hành của DT Food", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bfile\s+PDF\b", "tài liệu sản phẩm", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bPDF\s+chưa\b", "tài liệu hiện có chưa", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bPDF\s+chỉ\b", "tài liệu hiện có chỉ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\bSản\s+phẩm\s*&\s*Mã\s*SKU:\s*", "", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s*\|\s*Thành\s+phần\s+chính\s+chi\s+tiết:\s*", "; thành phần: ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s*\|\s*Hướng\s+dẫn\s+sử\s+dụng\s*&\s*Bảo\s+quản:\s*", "; hướng dẫn: ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s*\|\s*Đối\s+tượng\s+phù\s+hợp:\s*", "; phù hợp: ", stripped, flags=re.IGNORECASE)
+                stripped = re.sub(r"\s{2,}", " ", stripped).strip()
                 stripped = cls._normalize_addressing(stripped)
                 if not stripped:
                     continue
@@ -1495,7 +1515,7 @@ class ResponseGuardrail:
                                 *bullets,
                                 "",
                                 "Lưu ý: sản phẩm là thực phẩm dinh dưỡng, không phải là thuốc và không có tác dụng chữa bệnh hay thay thế thuốc điều trị; "
-                                "chỉ số đường huyết (GI) hiện đang chuẩn hóa nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ.",
+                                "hiện chưa có số liệu chỉ số đường huyết (GI) công bố chính thức nên anh/chị vui lòng tham khảo ý kiến bác sĩ hoặc chuyên gia y tế trước khi sử dụng thường xuyên ạ.",
                             ]
                         )
                     else:
@@ -1515,7 +1535,7 @@ class ResponseGuardrail:
                 pol = load_policy_rules()
                 fallback_text = (
                     f"Dạ các dòng yến trẻ em của {pol.brand_display_name} chỉ phù hợp cho trẻ từ 1 tuổi (12 tháng) trở lên; "
-                    "ngưỡng sử dụng cho trẻ dưới 12 tháng hiện đang chuẩn hóa nên em chưa thể khuyến nghị sản phẩm cho bé ạ. "
+                    "KHÔNG khuyến nghị sử dụng cho trẻ dưới 12 tháng tuổi ạ. "
                     f"Anh/chị vui lòng tham khảo ý kiến bác sĩ nhi khoa hoặc liên hệ CSKH {pol.inspection_privacy_hotline} để được hỗ trợ thêm nhé ạ."
                 )
             elif "UNVERIFIED_RETURN_EXCEPTION" in violations:
