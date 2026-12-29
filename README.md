@@ -1,8 +1,8 @@
 # DT Chatbot API
 
-Multi-team RAG & AI Chatbot service powered by **FastAPI**, **LangChain**, **Groq**, **Pure-Python Vector + BM25 (RRF)**, and **SQLite**, with lightweight HTTP API embeddings (zero PyTorch/FAISS), offline Vietnamese phone/address validation, **Facebook Messenger**, **Google Sheets**, **Render Free Tier (Docker)**, and **Cloudflare Tunnel** deployment.
+Multi-team RAG & AI Chatbot service powered by **FastAPI**, **LangChain**, **Groq**, **Pure-Python Vector + BM25 (RRF)**, and **SQLite**, built for direct **Python `venv` VPS deployment** (`<= 1.2 GB` disk, `<= 200 MB` RAM RSS) with lightweight HTTP API embeddings (zero PyTorch/FAISS), offline Vietnamese phone/address validation, **Web Widget**, **Facebook Messenger**, and **Google Sheets**.
 
-Dịch vụ Chatbot AI & RAG đa nhóm (multi-team) hỗ trợ quản lý tri thức (CRUD Knowledge API), tìm kiếm lai BM25 + Vector thuần Python (RRF) dùng API embedding nhẹ (chạy mượt trên Render Free Tier 512MB RAM), xác thực SĐT & địa chỉ hành chính Việt Nam offline, lưu lịch sử hội thoại theo người dùng/phiên chat và triển khai nhanh qua Render hoặc Docker Compose + Cloudflare Tunnel.
+Dịch vụ Chatbot AI & RAG đa nhóm (multi-team) hỗ trợ quản lý tri thức (CRUD Knowledge API), tìm kiếm lai BM25 + Vector thuần Python (RRF) dùng API embedding nhẹ, xác thực SĐT & địa chỉ hành chính Việt Nam offline, lưu lịch sử hội thoại theo người dùng/phiên chat và triển khai trực tiếp bằng Python trên VPS (`<= 1.2 GB` dung lượng, `<= 200 MB` RAM RSS).
 
 ---
 
@@ -37,31 +37,21 @@ The service supports both **Groq** (`LLM_PROVIDER=groq`, default) and any **Open
 | `LLM_API_KEY` | `""` | Optional bearer key for the OpenAI-compatible server |
 | `LLM_MODEL` | `""` | Model name served by your endpoint (e.g. `Qwen3-VL-4B`) |
 | `LLM_USE_TOOL_CALLING` | `true` | `true`: LangChain tool-calling agent; `false`: direct RAG context injection |
-| `EMBEDDING_PROVIDER` | `gemini` | `gemini`, `openai_compatible` (`openai`), `huggingface` (`hf`), or `none` (`disabled`/`off`/`bm25` for BM25-only) |
-| `EMBEDDING_MODEL` | `gemini-embedding-001` | Embedding model name for the selected provider |
+| `EMBEDDING_PROVIDER` | `none` | `gemini`, `openai_compatible` (`openai`), `huggingface` (`hf`), or `none` (`disabled`/`off`/`bm25` for BM25-only fallback) |
+| `EMBEDDING_MODEL` | `""` | Provider default (`gemini-embedding-001`, `text-embedding-3-small`, etc.) when blank |
 | `GEMINI_API_KEY` | `""` | Google AI Studio API key when `EMBEDDING_PROVIDER=gemini` |
 | `EMBEDDING_API_KEY` | `""` | Generic embedding API key override (takes precedence over `GEMINI_API_KEY` / `HF_TOKEN`) |
 | `EMBEDDING_BASE_URL` | `""` | Optional custom embedding endpoint URL (e.g., self-hosted OpenAI-compatible server) |
 | `EMBEDDING_TIMEOUT_SECONDS` | `20.0` | HTTP timeout (seconds) for remote embedding API requests |
 | `HF_TOKEN` | `""` | HuggingFace Inference token when `EMBEDDING_PROVIDER=huggingface` |
 | `WARMUP_ON_STARTUP` | `true` | Preload default team BM25 corpus and existing `index.json` from disk on boot (no remote calls) |
-| `KEEPALIVE_ENABLED` | `auto` | In-app self-ping mode: `auto` (on for non-localhost URLs, off when `APP_ENV=test`), `true`, or `false` |
-| `KEEPALIVE_URL` | `""` | Optional target URL override for keep-alive pings (defaults to Render's `RENDER_EXTERNAL_URL`) |
-| `KEEPALIVE_INTERVAL_SECONDS` | `600` | Interval in seconds between in-app keep-alive pings (10 minutes; minimum `30`) |
-| `GOOGLE_CREDENTIALS_JSON` | `""` | Raw or base64-encoded Google Service Account JSON for cloud deployments (Render) |
+| `HOST` / `PORT` | `0.0.0.0` / `8000` | Listen host and port used by `scripts/run_vps.sh` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted reverse-proxy IPs forwarded to Uvicorn `--forwarded-allow-ips` |
+| `GOOGLE_CREDENTIALS_JSON` | `""` | Raw or base64-encoded Google Service Account JSON (alternative to local `credentials.json`) |
 | `CHAT_HISTORY_LIMIT` / `CHAT_HISTORY_TTL_HOURS` | `10` / `6.0` | Max recent messages & active context window (hours) passed to LLM |
 | `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `WIDGET_VISITOR_RATE_LIMIT_PER_MINUTE` | `30` | Max `/v1/widget/chat` requests per minute per `(widget_key, client_ip)` |
 | `MESSENGER_APP_SECRET` | `""` | Meta App Secret for `X-Hub-Signature-256` webhook verification |
-| `LITESTREAM_ENABLED` | `auto` | SQLite R2 replication mode: `auto` (enables when all required vars are set), `true`, or `false` |
-| `LITESTREAM_BUCKET` | `""` | Cloudflare R2 / S3-compatible bucket name for Litestream backups |
-| `LITESTREAM_ENDPOINT` | `""` | S3-compatible endpoint URL (optional if `R2_ACCOUNT_ID` is set) |
-| `R2_ACCOUNT_ID` | `""` | Raw Cloudflare Account ID only (not the full `https://...r2.cloudflarestorage.com` URL; use `LITESTREAM_ENDPOINT` for a full URL, though full R2 URLs are auto-normalized) |
-| `LITESTREAM_REGION` | `auto` | S3 region (`auto` for Cloudflare R2) |
-| `LITESTREAM_PATH` | `chatbot.db` | Replica object path inside the bucket |
-| `LITESTREAM_ACCESS_KEY_ID` | `""` | R2 / S3 API Access Key ID (Object Read & Write) |
-| `LITESTREAM_SECRET_ACCESS_KEY` | `""` | R2 / S3 API Secret Access Key |
-| `LITESTREAM_SYNC_INTERVAL` | `1s` | Interval for syncing SQLite WAL frames to R2 |
 
 ---
 
@@ -219,88 +209,97 @@ curl -X DELETE http://localhost:8000/v1/widgets/<widget_id> \
 2. Share the target Google Sheet (`GOOGLE_SHEET_ID`) as **Editor** with the `client_email` inside `credentials.json`.
 3. Create a worksheet tab named **`DonHang`** (exact spelling). Orders append 9 columns:
    `Thời gian | Họ tên | SĐT | Địa chỉ | Sản phẩm | Số lượng | Tổng tiền | Phương thức thanh toán | Trạng thái`
-4. Set `ENABLE_GOOGLE_SHEET=true` and `GOOGLE_SHEET_ID=...` in `.env` (uncomment `- "./credentials.json:/app/credentials.json:ro"` in `docker-compose.yml` for local Docker, or set `GOOGLE_CREDENTIALS_JSON` with the raw or base64-encoded JSON string on Render / cloud platforms).
+4. Set `ENABLE_GOOGLE_SHEET=true` and `GOOGLE_SHEET_ID=...` in `.env` (place `credentials.json` in the project root, or set `GOOGLE_CREDENTIALS_JSON` with the raw or base64-encoded JSON string).
 
 ---
 
-## 8. Local Development / Chạy cục bộ
+## 8. Local Development & Direct VPS Deployment / Triển khai trực tiếp trên VPS
 
-Prerequisites: Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
+### Resource Budgets
+- **Disk footprint**: `<= 1.2 GB` total workspace + `.venv` + installed Python dependencies (typically `~120–180 MB` without PyTorch/FAISS/SentenceTransformers).
+- **Memory footprint**: `<= 200 MB` process RSS at idle and during Hybrid RAG queries (always run with `--workers 1` so SQLite WAL, in-memory rate limiters, and `_rag_cache` remain single-process).
+
+### 8.1 Quick Setup (Linux VPS)
+
+Prerequisites: Python `>=3.12` (`python3`, `python3-venv`) and optionally [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# 1. Copy env template and configure GROQ_API_KEY / APP_API_KEYS
+# 1. Clone repository
+git clone <your-repo-url> chat-bot-2
+cd chat-bot-2
+
+# 2. Setup .venv and install lightweight runtime dependencies
+# Option A: Automated VPS setup script (uses uv if installed, otherwise python3 -m venv + pip)
+./scripts/setup_vps.sh
+
+# Option B: Manual standard venv + pip
+python3 -m venv .venv
+.venv/bin/pip install --no-cache-dir -e .
+
+# Option C: Manual uv (production runtime only)
+uv venv .venv && uv sync --no-dev
+```
+
+### 8.2 Configure `.env` (including Hybrid RAG)
+
+```bash
 cp .env.example .env
-
-# 2. Install dependencies
-uv sync
-
-# 3. Start API server
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
-# 4. Run test suite
-uv run pytest -v
 ```
 
-Interactive Swagger docs: `http://localhost:8000/docs`
+Key variables to configure in `.env`:
+- **LLM**: `LLM_PROVIDER=groq`, `GROQ_API_KEY=...`, `APP_API_KEYS=dtfood:your-strong-secret`
+- **Hybrid RAG (Semantic API Embedding + Okapi BM25 via RRF)**:
+  - Set `EMBEDDING_PROVIDER=gemini` and `GEMINI_API_KEY=...` (recommended), OR `EMBEDDING_PROVIDER=openai_compatible` (`EMBEDDING_API_KEY=...`), OR `EMBEDDING_PROVIDER=huggingface` (`HF_TOKEN=...`).
+  - Leave `EMBEDDING_PROVIDER=none` to run pure-Python Okapi BM25 keyword search (also activates automatically as a fallback if remote embedding API calls fail).
+- **Google Sheets / Messenger (optional)**: `ENABLE_GOOGLE_SHEET=true`, `GOOGLE_SHEET_ID=...`, `ENABLE_MESSENGER=true`, `PAGE_ACCESS_TOKEN=...`, `VERIFY_TOKEN=...`, `MESSENGER_APP_SECRET=...`.
 
----
-
-## 9. Docker Compose & Cloudflare Tunnel
+### 8.3 Launch Server
 
 ```bash
-# Build and start API + Cloudflare Quick Tunnel
-docker compose up -d --build
+# Linux VPS (binds HOST=0.0.0.0, PORT=8000, --workers 1, --proxy-headers)
+./scripts/run_vps.sh
 
-# Check container health
-docker compose ps
-
-# Named Tunnel (when CLOUDFLARE_TUNNEL_TOKEN is set in .env)
-docker compose --profile named-tunnel up -d --build api cloudflared-named
+# Cross-platform / Windows or direct Python command
+.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+# Windows PowerShell:
+# .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-Persistent SQLite DB and per-team vector indices (`index.json`) are stored in the `chatbot_storage` Docker volume mounted at `/app/storage`.
+Interactive API docs: `http://localhost:8000/docs` · Health: `http://localhost:8000/health` · Readiness: `http://localhost:8000/health/ready`
 
----
+### 8.4 Systemd Service Example (Linux VPS)
 
-## 10. Render Deployment (Free Tier / Docker)
+Create `/etc/systemd/system/chat-bot-2.service`:
 
-The repository is pre-configured for **Render Free Tier (512 MB RAM)** using lightweight HTTP API embeddings and a pure-Python cosine vector store + Okapi BM25.
+```ini
+[Unit]
+Description=DT Chatbot API (FastAPI + Hybrid RAG)
+After=network.target
 
-### Option A — Render Blueprint (`render.yaml`)
-1. Push this repository to GitHub/GitLab.
-2. In the Render Dashboard, choose **New + -> Blueprint**, select your repo, and Render will automatically detect `render.yaml` (`type: web`, `runtime: docker`, `plan: free`, `healthCheckPath: /health`).
-3. Fill in the secret environment variables marked `sync: false`:
-   - **Required for chat**: `GROQ_API_KEY`, `APP_API_KEYS` (e.g. `dtfood:your-strong-secret`)
-   - **Recommended for semantic + BM25 hybrid search**: `GEMINI_API_KEY` (default `EMBEDDING_PROVIDER=gemini`, `EMBEDDING_MODEL=gemini-embedding-001`), or switch to `EMBEDDING_PROVIDER=openai_compatible` / `huggingface` / `none` (BM25-only, no embedding key needed)
-   - **Optional (Google Sheets)**: set `ENABLE_GOOGLE_SHEET=true`, `GOOGLE_SHEET_ID`, and `GOOGLE_CREDENTIALS_JSON` (paste the raw service account JSON or its base64-encoded string — no file mount required)
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/opt/chat-bot-2
+EnvironmentFile=/opt/chat-bot-2/.env
+ExecStart=/opt/chat-bot-2/scripts/run_vps.sh
+Restart=always
+RestartSec=5
 
-### Option B — Manual Docker Web Service
-Create a **Web Service** with **Runtime: Docker**, **Instance Type: Free**, **Health Check Path: `/health`**, and configure the same environment variables above.
+[Install]
+WantedBy=multi-user.target
+```
 
-### Keep-Alive (Preventing 15-Minute Free Tier Spin-Down)
-- **Dual keep-alive**:
-  - **In-app 10-minute self-pinger**: Enabled automatically on Render (`KEEPALIVE_ENABLED=auto`, `KEEPALIVE_INTERVAL_SECONDS=600`) whenever Render injects `RENDER_EXTERNAL_URL` (or you set `KEEPALIVE_URL`). It pings `KEEPALIVE_PATH` (`/health`) after the first interval so startup is never blocked, logs each successful ping at `INFO` level, and exposes non-sensitive worker stats under `checks.keepalive` on `/health/ready` (alongside `checks.workers.keepalive_running`).
-  - **External 5-minute Cloudflare Worker Cron Trigger**: `workers/keepalive/` deploys the `chat-bot-dt-keepalive` Worker on a `*/5 * * * *` cron schedule to wake and keep the Render service warm independently of the in-app loop.
-- **Worker endpoints & manual check**:
-  - `GET /status` (or `GET /`): returns the worker metadata, configured `target_url`, cron `schedule` (`*/5 * * * *`), and available endpoints.
-  - `GET /ping` or `POST /ping`: triggers an immediate keep-alive GET to the target URL with retry and returns HTTP `200` on success (`502` on failure) with ping diagnostics.
-- **Important caveat**: Keep-alive prevents 15-minute idle spin-down (and fits within Render's 750 free hours/month for 1 web service), though Render may still periodically restart or redeploy free containers. Enabling Litestream + Cloudflare R2 (below) preserves `chatbot.db` across restarts and redeploys; without it, Render's ephemeral disk resets `/app/storage`.
+Then enable and start:
 
-### SQLite Persistence (Litestream + Cloudflare R2, 0 VND)
-1. Create a **Cloudflare R2** bucket (Free tier: 10 GB/month).
-2. Create an **R2 API Token** with **Object Read & Write** permission scoped to that bucket.
-3. Set these Render environment variables (`LITESTREAM_ENABLED=auto` is already configured in `render.yaml`, along with `LITESTREAM_REGION=auto`, `LITESTREAM_PATH=chatbot.db`, and `LITESTREAM_SYNC_INTERVAL=1s`):
-   - `LITESTREAM_BUCKET`
-   - `R2_ACCOUNT_ID` (raw Cloudflare Account ID only, not the full `https://...r2.cloudflarestorage.com` URL; use `LITESTREAM_ENDPOINT` for a full URL, though full R2 URLs in `R2_ACCOUNT_ID` are auto-normalized)
-   - `LITESTREAM_ACCESS_KEY_ID`
-   - `LITESTREAM_SECRET_ACCESS_KEY`
-4. Verify persistence in Render deploy logs and by calling `GET /health/ready` (`checks.litestream.active: true`).
-5. **Restore & local safety notes**:
-   - `RAGService` automatically rebuilds the BM25 + vector index from the restored `chatbot.db`.
-   - Local Docker Compose continues using the `chatbot_storage` volume safely (`-if-db-not-exists` never overwrites an existing local DB).
-   - Avoid writing to the DB during the brief ~2–3s zero-downtime deploy overlap when old and new Render containers run concurrently.
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now chat-bot-2
+sudo systemctl status chat-bot-2
+```
 
-### Render Runtime Notes
-- **Automatic `$PORT` binding**: Render injects `PORT` (typically `10000`). The container entrypoint (`/app/scripts/docker-entrypoint.sh`) launches Uvicorn with `--host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips '*'`, so both Render (`$PORT`) and local Docker (`8000`) work out of the box (and wraps Uvicorn via `litestream replicate` as PID 1 when Litestream is active).
-- **Low Memory Footprint (< 512 MB RAM)**: Removing `torch`, `sentence-transformers`, `faiss-cpu`, `langchain-community`, and `pandas` keeps image builds fast and runtime RAM well below Render's 512 MB limit. Startup warm-up only loads local disk files (no blocking external API calls), so `/health` passes immediately.
-- **Ephemeral Filesystem & Seeding Knowledge**: Render Free Tier has no persistent disk, and `data/` is intentionally excluded from the Docker image. With **Litestream + Cloudflare R2** enabled, `chatbot.db` persists across restarts/redeploys and `RAGService` rebuilds `index.json` + BM25 automatically. Without Litestream, `/app/storage` resets on redeploy or cold restart — re-seed knowledge via `POST /v1/knowledge` (use `?sync_index=false` for bulk uploads, then call `POST /v1/knowledge/reindex` once at the end), or attach a Render Persistent Disk mounted at `/app/storage` on a paid plan.
+### 8.5 Running Tests (Dev Environment)
+
+```bash
+uv sync --group dev
+uv run pytest -p no:cacheprovider -q
+```

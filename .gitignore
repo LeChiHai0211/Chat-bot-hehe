@@ -39,4 +39,16 @@ tests/integration/test_qa_order_and_handoff_flow.py
 tests/unit/test_che_yen_conversation_and_order_slots.py
 tests/integration/test_che_yen_4turn_checkout_flow.py
 
-
+# Temporary / generated test artifacts, logs & coverage outputs
+*.log
+*.tmp
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+pytest-results*.xml
+test-results/
+tmp_*/
+tests/**/tmp_*.py
+tests/**/test_*_tmp.py
+storage/backups/

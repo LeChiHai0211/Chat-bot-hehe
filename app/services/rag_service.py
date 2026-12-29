@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.db import Database
 from app.services.embeddings import (
@@ -72,7 +71,7 @@ def _dot(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     """Compute dot product between two equally-sized float vectors."""
     if len(vec_a) != len(vec_b):
         return 0.0
-    return sum(a * b for a, b in zip(vec_a, vec_b))
+    return float(sum(a * b for a, b in zip(vec_a, vec_b)))
 
 
 class _SimpleVectorStore:
@@ -85,6 +84,8 @@ class _SimpleVectorStore:
         documents: list[Document],
         vectors: Sequence[Sequence[float]],
         embedding_model: str = "",
+        *,
+        _pre_normalized: bool = False,
     ) -> None:
         if len(documents) != len(vectors):
             raise ValueError("documents and vectors must have the same length")
@@ -159,6 +160,7 @@ class _SimpleVectorStore:
                 delete=False,
             ) as tmp_file:
                 json.dump(payload, tmp_file, ensure_ascii=False)
+                del payload
                 tmp_file.flush()
                 tmp_path = Path(tmp_file.name)
             os.replace(tmp_path, index_path)
@@ -169,10 +171,14 @@ class _SimpleVectorStore:
 
     @classmethod
     def load(cls, index_path: Path) -> _SimpleVectorStore:
-        """Load persisted documents and vectors from ``index_path``."""
-        raw = json.loads(index_path.read_text(encoding="utf-8"))
+        """Load persisted documents and vectors from ``index_path`` with bounded memory."""
+        with index_path.open("r", encoding="utf-8") as fh:
+            raw = json.load(fh)
         if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
             raise ValueError(f"Invalid vector index format in {index_path}")
+        embedding_model = str(raw.get("embedding_model", ""))
+        items = raw.pop("items")
+        del raw
         documents: list[Document] = []
         vectors: list[array.array] = []
         for entry in raw["items"]:
@@ -188,7 +194,8 @@ class _SimpleVectorStore:
         return cls(
             documents=documents,
             vectors=vectors,
-            embedding_model=str(raw.get("embedding_model", "")),
+            embedding_model=embedding_model,
+            _pre_normalized=True,
         )
 
 
@@ -292,16 +299,40 @@ class RAGService:
         self._team_bm25_version: dict[str, int] = {}
         self._rag_cache: OrderedDict[tuple[Any, ...], tuple[float, list[Document]]] = OrderedDict()
         self._rag_cache_lock = threading.Lock()
-        self._splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=150,
-            separators=["\n\n", "\n", ". ", " ", ""],
-        )
-        self._faq_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1200,
-            chunk_overlap=150,
-            separators=["\n\n", "\n", ". ", " ", ""],
-        )
+        self._splitter_instance: Any = None
+        self._faq_splitter_instance: Any = None
+
+    @property
+    def _splitter(self) -> Any:
+        if self._splitter_instance is None:
+            from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+            self._splitter_instance = RecursiveCharacterTextSplitter(
+                chunk_size=1000,
+                chunk_overlap=150,
+                separators=["\n\n", "\n", ". ", " ", ""],
+            )
+        return self._splitter_instance
+
+    @_splitter.setter
+    def _splitter(self, value: Any) -> None:
+        self._splitter_instance = value
+
+    @property
+    def _faq_splitter(self) -> Any:
+        if self._faq_splitter_instance is None:
+            from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+            self._faq_splitter_instance = RecursiveCharacterTextSplitter(
+                chunk_size=1200,
+                chunk_overlap=150,
+                separators=["\n\n", "\n", ". ", " ", ""],
+            )
+        return self._faq_splitter_instance
+
+    @_faq_splitter.setter
+    def _faq_splitter(self, value: Any) -> None:
+        self._faq_splitter_instance = value
 
     def _get_team_lock(self, team_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -1110,6 +1141,8 @@ class RAGService:
             if prev_ver is not None:
                 keep.add(prev_ver)
             self._prune_old_versions(team_dir, keep)
+            del vectorstore
+            gc.collect()
             return len(chunks)
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)

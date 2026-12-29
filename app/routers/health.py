@@ -71,31 +71,16 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     if settings is not None:
         faiss_path = Path(settings.faiss_dir)
         checks["faiss_storage"] = {"ready": faiss_path.exists() or faiss_path.parent.exists()}
-        checks["litestream"] = settings.litestream_status()
     else:
         checks["faiss_storage"] = {"ready": False}
         ready = False
 
     outbox_worker = getattr(request.app.state, "outbox_worker", None)
     msg_worker = getattr(request.app.state, "messenger_queue_worker", None)
-    keepalive_worker = getattr(request.app.state, "keepalive_worker", None)
     checks["workers"] = {
         "outbox_running": bool(outbox_worker and outbox_worker.is_running()),
         "messenger_running": bool(msg_worker and msg_worker.is_running()),
-        "keepalive_running": bool(keepalive_worker and keepalive_worker.is_running()),
     }
-    if keepalive_worker is not None:
-        ka_status = keepalive_worker.status()
-        checks["keepalive"] = {
-            "running": ka_status["running"],
-            "configured": bool(ka_status["target_url"]),
-            "interval_seconds": ka_status["interval_seconds"],
-            "last_ping_at": ka_status["last_ping_at"],
-            "last_status_code": ka_status["last_status_code"],
-            "last_error": ka_status["last_error"],
-            "consecutive_failures": ka_status["consecutive_failures"],
-            "total_pings": ka_status["total_pings"],
-        }
 
     startup_warmup = getattr(request.app.state, "startup_warmup", None)
     if startup_warmup is not None:
