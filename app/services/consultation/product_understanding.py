@@ -9,7 +9,11 @@ from typing import Any
 
 from app.db import Database
 from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
-from app.services.consultation.policy_config import load_policy_rules, normalize_query_abbreviations
+from app.services.consultation.policy_config import (
+    is_under_12m_infant_query,
+    load_policy_rules,
+    normalize_query_abbreviations,
+)
 from app.services.rag_service import strip_vietnamese_accents
 
 _DEFAULT_RECOVERY_KEYWORDS: tuple[str, ...] = (
@@ -67,6 +71,12 @@ def _parse_budget_amount(num_str: str, unit_str: str) -> int | None:
 
 def _extract_budget_range(ascii_lower: str) -> tuple[int | None, int | None]:
     """Extract normalized (budget_min, budget_max) in VND without confusing weights/volumes/quantities."""
+    # Expand compact Vietnamese shorthand like '1tr2' -> '1.2tr', '2tr25' -> '2.25tr', '1tr500' -> '1.500tr'
+    ascii_lower = re.sub(
+        r"\b(\d+)\s*(?:tr|trieu)\s*(\d{1,3})\b(?!\s*(?:k|d|vnd|dong|ml|g|gr|hu|hop|tho|loc)\b)",
+        lambda m: f"{m.group(1)}.{m.group(2)}tr",
+        ascii_lower,
+    )
     amt_pat = r"(\d+(?:[.,]\d+)*)\s*(k|nghin|ngan|tr|trieu|d|vnd|dong)\b"
 
     # 1. Explicit range: "500k - 600k", "tu 200.000d den 500.000d", "khoang 300k den 500k"
@@ -374,12 +384,8 @@ class ProductEntityExtractor:
             audience_tags_list.append("trẻ em")
             recipient = recipient or "trẻ em"
 
-        # Detect infant < 12 months hard safety constraint
-        m_age_months = re.search(r"\b(\d{1,2})\s*thang(?:\s+tuoi)?\b", ascii_lower)
-        if (
-            (m_age_months and int(m_age_months.group(1)) < 12)
-            or any(k in ascii_lower for k in ("duoi 12 thang", "duoi 1 tuoi", "so sinh", "duoi mot tuoi"))
-        ):
+        # Detect infant < 12 months hard safety constraint (shared with ResponseDecisionEngine)
+        if is_under_12m_infant_query(ascii_lower):
             health_constraints_list.append("under_12m")
             if "trẻ em" not in audience_tags_list:
                 audience_tags_list.append("trẻ em")
@@ -825,13 +831,29 @@ class AttributeMatcher:
                 pkg_re = re.compile(r"\b(tui|goi)\b")
             else:
                 pkg_re = re.compile(rf"\b{re.escape(pkg_ascii)}\b")
-            pkg_matches = [
-                c for c in filtered
-                if c.attributes.get("package_form") == entities.package_form
-                or c.attributes.get("packaging") == entities.package_form
-                or (entities.package_form == "túi/gói" and c.attributes.get("packaging") in {"túi", "gói", "túi/gói"})
-                or pkg_re.search(strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower())
-            ]
+
+            def _matches_pkg(c: ProductCandidate) -> bool:
+                if any(r.startswith("sku:") for r in (c.matched_reasons or [])):
+                    return True
+                if (
+                    c.attributes.get("package_form") == entities.package_form
+                    or c.attributes.get("packaging") == entities.package_form
+                    or (entities.package_form == "túi/gói" and c.attributes.get("packaging") in {"túi", "gói", "túi/gói"})
+                ):
+                    return True
+                name_spec_ascii = strip_vietnamese_accents(f"{c.name} {c.spec_unit}").lower()
+                if pkg_re.search(name_spec_ascii):
+                    return True
+                # Single-jar 70ml SKUs (not multi-pack lốc/khay/hộp quà/thố) match 'hũ'
+                if (
+                    entities.package_form == "hũ"
+                    and "70ml" in name_spec_ascii
+                    and not any(k in name_spec_ascii for k in ("loc", "hop qua", "khay", "tho", "bundle", "2 tang 1"))
+                ):
+                    return True
+                return False
+
+            pkg_matches = [c for c in filtered if _matches_pkg(c)]
             if not pkg_matches:
                 unmatched_attrs.append(f"package_form={entities.package_form}")
                 filtered = []
@@ -1589,7 +1611,15 @@ class ProductUnderstandingService:
         sources = sorted({c.source_ref for c in ([matched_product] if matched_product else filtered[:4]) if c.source_ref})
 
         notes: list[str] = []
-        if matched_product and matched_product.product_kind == "finished_product" and matched_product.attributes.get("package_form") == "thố":
+        if matched_product and matched_product.product_kind == "finished_product" and (
+            matched_product.attributes.get("package_form") == "thố"
+            or bool(
+                re.search(
+                    r"\btho\b",
+                    strip_vietnamese_accents(f"{matched_product.name} {matched_product.spec_unit}").lower(),
+                )
+            )
+        ):
             notes.append("finished_product_distinct_from_raw")
 
         if matched_product is not None:

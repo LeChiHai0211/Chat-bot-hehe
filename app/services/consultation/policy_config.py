@@ -30,6 +30,18 @@ class PolicyRules:
     recovery_audience: dict[str, tuple[str, ...]] = field(default_factory=dict)
     teencode_map: dict[str, str] = field(default_factory=dict)
     guardrail: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    routing_rules: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def get_routing_markers(self, group: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+        """Merge built-in default routing markers with operator-configured YAML markers."""
+        merged: list[str] = []
+        seen: set[str] = set()
+        for item in (*defaults, *(self.routing_rules.get(group) or ())):
+            norm = str(item).strip().lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                merged.append(norm)
+        return tuple(merged)
 
     @property
     def brand_name(self) -> str:
@@ -177,6 +189,12 @@ def load_policy_rules(path: str | Path | None = None) -> PolicyRules:
         for k, v in guardrail_raw.items()
         if isinstance(v, list)
     }
+    raw_routing = raw.get("routing_rules") or {}
+    routing_rules = {
+        str(k): tuple(str(x).strip().lower() for x in v if str(x).strip())
+        for k, v in raw_routing.items()
+        if isinstance(v, list)
+    }
     banks = tuple(dict(b) for b in (raw.get("bank_accounts") or []) if isinstance(b, dict))
     recovery_raw = raw.get("recovery_audience") or {}
     recovery_audience = {
@@ -212,6 +230,7 @@ def load_policy_rules(path: str | Path | None = None) -> PolicyRules:
         recovery_audience=recovery_audience,
         teencode_map={str(k).lower(): str(v) for k, v in (raw.get("teencode_map") or {}).items()},
         guardrail=guardrail,
+        routing_rules=routing_rules,
     )
 
 
@@ -335,7 +354,7 @@ def normalize_query_abbreviations(text: str, rules: PolicyRules | None = None) -
             pattern = re.compile(r"(?<![\w\-])k(?![\w\-])", flags=re.IGNORECASE)
             new_out, n = pattern.subn(_replace_standalone_k, out)
         else:
-            pattern = re.compile(rf"(?<!\w){re.escape(short)}(?!\w)", flags=re.IGNORECASE)
+            pattern = re.compile(rf"(?<![\w\-]){re.escape(short)}(?![\w\-])", flags=re.IGNORECASE)
             new_out, n = pattern.subn(full, out)
         if n and new_out != out:
             out = new_out
@@ -344,3 +363,42 @@ def normalize_query_abbreviations(text: str, rules: PolicyRules | None = None) -
     # Avoid double spaces
     out = re.sub(r"\s{2,}", " ", out).strip()
     return out, changed
+
+
+def is_under_12m_infant_query(query_ascii: str) -> bool:
+    """Detect infant (<12 months) queries while ignoring shelf-life/HSD, pregnancy, and installment/contract months."""
+    q = (query_ascii or "").lower()
+    if not q:
+        return False
+    explicit_phrases = (
+        "duoi 12 thang", "duoi 1 tuoi", "duoi mot tuoi",
+        "chua du 1 tuoi", "chua toi 1 tuoi", "chua tron 1 tuoi",
+        "chua duoc 1 tuoi", "so sinh", "moi sinh", "nua tuoi", "0.5 tuoi",
+    )
+    if any(p in q for p in explicit_phrases):
+        return True
+    if re.search(r"<\s*(?:12\s*thang|1\s*tuoi)", q):
+        return True
+    if re.search(r"\b(?:[1-9]|1[01])\s*thang\s*tuoi\b", q):
+        return True
+    if re.search(
+        r"\b(?:be|tre|em\s+be|con\s+nho|con\s+em|con\s+minh)\b.{0,18}\b(?:[1-9]|1[01])\s*(?:thang|th|m)\b",
+        q,
+    ):
+        return True
+    if re.search(r"\b(?:[1-9]|1[01])\s*thang\b", q):
+        has_non_infant_month_ctx = any(
+            k in q
+            for k in (
+                # Storage / shelf-life
+                "bao quan", "han su dung", "hsd", "de duoc", "han dung", "date",
+                # Pregnancy
+                "me bau", "ba bau", "mang thai", "thai ky", "bau ", "thai ",
+                # Installment / multi-month purchase / warranty periods
+                "tra gop", "thang lien", "thang toi", "thang sau", "thang truoc",
+                "bao hanh", "ky han", "moi thang", "tung thang",
+            )
+        )
+        if not has_non_infant_month_ctx:
+            return True
+    return False

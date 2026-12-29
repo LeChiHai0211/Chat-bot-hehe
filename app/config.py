@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_timeout_seconds: float = 20.0
     gemini_api_key: str = ""
+    gemini_llm_model: str = "gemini-2.5-flash"
+    gemini_llm_fallback_enabled: bool = True
+    gemini_llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     hf_token: str = ""
 
     address_validator_provider: str = "offline_vn"
@@ -106,6 +109,9 @@ class Settings(BaseSettings):
     messenger_webhook_max_age_seconds: int = 300
     messenger_app_id: str = ""
     staff_messenger_psids: str = ""
+    staff_psid_names: str = ""
+    staff_directory_names: str = ""
+    staff_command_require_confirmation: bool = False
     messenger_queue_backend: str = "sqlite"
     messenger_debounce_seconds: float = 3.0
     messenger_max_wait_seconds: float = 8.0

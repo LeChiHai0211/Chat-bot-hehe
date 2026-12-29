@@ -151,7 +151,13 @@ class GeminiEmbeddings(Embeddings):
             "taskType": "RETRIEVAL_QUERY",
         }
         with httpx.Client(timeout=self.timeout) as client:
-            response = self._post_with_retry(client, url, payload, max_retries=0)
+            response = self._post_with_retry(
+                client,
+                url,
+                payload,
+                max_retries=1,
+                max_wait_seconds=5.0,
+            )
             body = response.json()
 
         embedding = body.get("embedding")

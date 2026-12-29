@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from array import array
-import gc
+import array
+import hashlib
 import json
 import logging
 import math
@@ -40,7 +40,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 VECTOR_INDEX_FILENAME = "index.json"
+EMBEDDING_CACHE_FILENAME = "embedding_cache.json"
+_MAX_EMBEDDING_CACHE_ENTRIES = 2000
 _LEGACY_INDEX_FILENAMES = ("index.faiss", "index.pkl")
+
+
+def _chunk_cache_key(embedding_model: str, text: str) -> str:
+    """Return deterministic SHA-256 cache key scoped to embedding model and chunk text."""
+    digest = hashlib.sha256(f"{embedding_model}\0{text}".encode("utf-8")).hexdigest()
+    return digest
 
 
 def strip_vietnamese_accents(text: str) -> str:
@@ -50,13 +58,13 @@ def strip_vietnamese_accents(text: str) -> str:
     return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
 
 
-def _l2_normalize(vector: Sequence[float]) -> array:
+def _l2_normalize(vector: Sequence[float]) -> array.array:
     """Return a unit-L2-normalized float32 ``array('f')`` copy of ``vector`` (or zeros if norm is 0)."""
-    floats = [float(v) for v in vector]
+    floats = array.array("f", (float(v) for v in vector))
     norm = math.sqrt(sum(v * v for v in floats))
     if norm <= 0.0:
-        return array("f", [0.0] * len(floats))
-    return array("f", (v / norm for v in floats))
+        return array.array("f", [0.0] * len(floats))
+    return array.array("f", (v / norm for v in floats))
 
 
 def _dot(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
@@ -82,11 +90,7 @@ class _SimpleVectorStore:
         if len(documents) != len(vectors):
             raise ValueError("documents and vectors must have the same length")
         self.documents = documents
-        self.vectors: list[array] = (
-            [vec if isinstance(vec, array) and vec.typecode == "f" else array("f", vec) for vec in vectors]
-            if _pre_normalized
-            else [_l2_normalize(vec) for vec in vectors]
-        )
+        self.vectors: list[array.array] = [_l2_normalize(vec) for vec in vectors]
         self.embedding_model = embedding_model
 
     @property
@@ -140,7 +144,7 @@ class _SimpleVectorStore:
                 {
                     "page_content": doc.page_content,
                     "metadata": dict(doc.metadata or {}),
-                    "vector": list(vec),
+                    "vector": vec.tolist() if isinstance(vec, array.array) else list(vec),
                 }
                 for doc, vec in zip(self.documents, self.vectors)
             ],
@@ -176,10 +180,8 @@ class _SimpleVectorStore:
         items = raw.pop("items")
         del raw
         documents: list[Document] = []
-        vectors: list[array] = []
-        for idx in range(len(items)):
-            entry = items[idx]
-            items[idx] = None
+        vectors: list[array.array] = []
+        for entry in raw["items"]:
             if not isinstance(entry, dict):
                 raise ValueError(f"Invalid vector index item in {index_path}")
             page_content = str(entry.get("page_content", ""))
@@ -188,9 +190,7 @@ class _SimpleVectorStore:
             if not isinstance(metadata, dict) or not isinstance(vector, list):
                 raise ValueError(f"Invalid vector index entry fields in {index_path}")
             documents.append(Document(page_content=page_content, metadata=dict(metadata)))
-            vectors.append(_l2_normalize(vector))
-        del items
-        gc.collect()
+            vectors.append(array.array("f", (float(v) for v in vector)))
         return cls(
             documents=documents,
             vectors=vectors,
@@ -254,6 +254,9 @@ class RAGService:
         "mac hon": ("gia", "gia ban", "don gia", "bang gia"),
         "ship": ("giao hang", "van chuyen"),
         "phi ship": ("phi giao hang", "phi van chuyen"),
+        "freeship": ("free ship", "mien phi van chuyen", "mien phi giao hang"),
+        "free ship": ("freeship", "mien phi van chuyen", "mien phi giao hang"),
+        "mien phi van chuyen": ("freeship", "mien phi giao hang"),
         "tac dung": ("cong dung", "loi ich"),
         "cong dung": ("tac dung", "loi ich"),
         "yen chung": ("yen hu", "yen chung san"),
@@ -993,11 +996,92 @@ class RAGService:
         target_dir = team_dir / f"index_v{next_ver}"
 
         try:
-            vectorstore = _SimpleVectorStore.from_documents(
+            cache_path = team_dir / EMBEDDING_CACHE_FILENAME
+            raw_cache = self._read_json(cache_path) or {}
+            emb_cache: dict[str, list[float]] = (
+                raw_cache.get("vectors", {})
+                if isinstance(raw_cache, dict) and raw_cache.get("embedding_model") == self.embedding_model and isinstance(raw_cache.get("vectors"), dict)
+                else {}
+            )
+            # Bootstrap cache from currently active vector store if its embedding_model matches
+            active_vs = self._indexes.get(team_id)
+            if active_vs is None:
+                root_index_path = team_dir / VECTOR_INDEX_FILENAME
+                if root_index_path.exists():
+                    try:
+                        active_vs = _SimpleVectorStore.load(root_index_path)
+                    except Exception:
+                        active_vs = None
+            if (
+                active_vs is not None
+                and active_vs.embedding_model == self.embedding_model
+                and len(active_vs.documents) == len(active_vs.vectors)
+            ):
+                for prev_doc, prev_vec in zip(active_vs.documents, active_vs.vectors):
+                    ck = _chunk_cache_key(self.embedding_model, prev_doc.page_content)
+                    if ck not in emb_cache:
+                        emb_cache[ck] = prev_vec.tolist() if isinstance(prev_vec, array.array) else list(prev_vec)
+
+            resolved_vectors: list[list[float] | None] = [None] * len(chunks)
+            missing_indices: list[int] = []
+            missing_texts: list[str] = []
+            current_keys: list[str] = []
+            for idx, doc in enumerate(chunks):
+                ck = _chunk_cache_key(self.embedding_model, doc.page_content)
+                current_keys.append(ck)
+                cached_vec = emb_cache.get(ck)
+                if isinstance(cached_vec, list) and cached_vec:
+                    resolved_vectors[idx] = cached_vec
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(doc.page_content)
+
+            if missing_texts:
+                logger.info(
+                    "RAG embedding cache for team='%s': %d hit, %d miss (embedding only missing chunks).",
+                    team_id,
+                    len(chunks) - len(missing_texts),
+                    len(missing_texts),
+                )
+                new_vecs = embeddings.embed_documents(missing_texts)
+                if len(new_vecs) != len(missing_indices):
+                    raise ValueError(
+                        f"Embedding count mismatch: expected {len(missing_indices)}, got {len(new_vecs)}"
+                    )
+                for idx, vec in zip(missing_indices, new_vecs):
+                    norm_list = _l2_normalize(vec).tolist()
+                    resolved_vectors[idx] = norm_list
+                    emb_cache[current_keys[idx]] = norm_list
+            else:
+                logger.info(
+                    "RAG embedding cache for team='%s': 100%% hit (%d chunks, 0 embedding API calls).",
+                    team_id,
+                    len(chunks),
+                )
+
+            final_vectors: list[list[float]] = [v for v in resolved_vectors if v is not None]
+            vectorstore = _SimpleVectorStore(
                 documents=chunks,
-                embeddings=embeddings,
+                vectors=final_vectors,
                 embedding_model=self.embedding_model,
             )
+
+            # Persist updated cache (always retain current chunk keys, cap total entries)
+            pruned_cache: dict[str, list[float]] = {ck: emb_cache[ck] for ck in current_keys if ck in emb_cache}
+            if len(pruned_cache) < _MAX_EMBEDDING_CACHE_ENTRIES:
+                for ck, vec in emb_cache.items():
+                    if ck not in pruned_cache:
+                        pruned_cache[ck] = vec
+                        if len(pruned_cache) >= _MAX_EMBEDDING_CACHE_ENTRIES:
+                            break
+            try:
+                self._atomic_write_json(
+                    cache_path,
+                    {"embedding_model": self.embedding_model, "vectors": pruned_cache},
+                )
+            except Exception as cache_exc:
+                logger.warning("Failed persisting embedding cache for team='%s': %s", team_id, cache_exc)
+
             staging_dir.mkdir(parents=True, exist_ok=True)
             staging_index_path = staging_dir / VECTOR_INDEX_FILENAME
             vectorstore.save(staging_index_path)

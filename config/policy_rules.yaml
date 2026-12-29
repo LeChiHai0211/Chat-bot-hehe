@@ -46,6 +46,9 @@ refund_timelines:
 warranty:
   video_unboxing_hours: 48
 
+# Chuyển kỳ khuyến mãi hàng tháng (ví dụ sang CTKM T01/2027):
+#   Bước 1: Cập nhật name, valid_from, valid_to tại đây (không cần sửa code Python).
+#   Bước 2: Cập nhật tài liệu "Bảng giá niêm yết & CTKM..." qua Knowledge API hoặc scripts/sync_knowledge_cleanup.py.
 promotion_window:
   name: "CTKM T12/2026"
   valid_from: "2026-12-01"
@@ -110,6 +113,9 @@ teencode_map:
   "tieu dg": "tiểu đường"
   "k dug": "không đường"
   "k duong": "không đường"
+  "ko duong": "không đường"
+  "khong duog": "không đường"
+  "khuyến mại": "khuyến mãi"
   "qy vid": "quay video"
   "bot tv": "bot tư vấn"
   "nv tv": "nhân viên tư vấn"
@@ -121,11 +127,15 @@ teencode_map:
   "fs ko": "freeship không"
   "fs": "freeship"
   "ck": "chuyển khoản"
+  "chuyen khoang": "chuyển khoản"
+  "so tk": "số tài khoản"
   "stk": "số tài khoản"
   "10th": "10 tháng"
   "ko": "không"
   "khong": "không"
   "bnhieu": "bao nhiêu"
+  "bnhiu": "bao nhiêu"
+  "nhiu tien": "bao nhiêu tiền"
   "bnh": "bao nhiêu"
   "bn": "bao nhiêu"
   "bq": "bảo quản"
@@ -243,3 +253,15 @@ guardrail:
     - "doi hang ngay"
     - "ho tro doi hang"
     - "giao lai san pham moi"
+
+# Mở rộng luật điều hướng (từ khóa không dấu, viết thường).
+# Hệ thống tự hợp nhất các mục tại đây với bộ từ khóa mặc định trong decision_engine.py,
+# giúp đội vận hành bổ sung nhanh các cách nói mới mà không cần sửa code Python.
+routing_rules:
+  handoff_human: []
+  complaint: []
+  confidential_internal: []
+  quality_cert: []
+  medical_cure: []
+  cold_chain: []
+  out_of_scope: []

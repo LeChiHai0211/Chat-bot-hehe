@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from app.config import Settings
 from app.services.integrations.google_sheet import (
+    resolve_staff_display_name,
     update_order_status_in_sheet,
     update_support_status_in_sheet,
 )
@@ -32,7 +34,25 @@ GRAPH_MESSAGES_URL = "https://graph.facebook.com/v21.0/me/messages"
 def _parse_staff_psids(raw_psids: str) -> set[str]:
     if not raw_psids:
         return set()
-    return {p.strip() for p in raw_psids.replace(";", ",").split(",") if p.strip()}
+    psids: set[str] = set()
+    for token in raw_psids.replace(";", ",").split(","):
+        clean = token.strip()
+        if not clean:
+            continue
+        if ":" in clean:
+            logger.warning(
+                "STAFF_MESSENGER_PSIDS entry '%s' contains ':'; extracting PSID before ':' (move display names to STAFF_PSID_NAMES).",
+                clean,
+            )
+            clean = clean.split(":", 1)[0].strip()
+        if not clean or any(ch.isspace() for ch in clean) or not clean.isascii():
+            logger.warning(
+                "Ignoring invalid STAFF_MESSENGER_PSIDS token '%s' (must be ASCII PSID without spaces; put names in STAFF_PSID_NAMES).",
+                token.strip(),
+            )
+            continue
+        psids.add(clean)
+    return psids
 
 
 def _send_direct_messenger_reply(
@@ -127,7 +147,13 @@ def _handle_page_inbox_echo(
                     reason="Nhân viên bật lại chatbot từ Page Inbox",
                     actor_role="staff",
                 )
-                update_support_status_in_sheet(settings, handoff_id=ho_id_close, new_status="Đã xử lý")
+                update_support_status_in_sheet(
+                    settings,
+                    handoff_id=ho_id_close,
+                    new_status="Đã xử lý",
+                    staff_name="page_inbox_staff",
+                    note="Đóng từ Page Inbox",
+                )
             return
 
         if active_ho is None:
@@ -141,12 +167,24 @@ def _handle_page_inbox_echo(
             )
             ho_id = str(ho["id"])
             handoff_service.accept_handoff(team_id, ho_id, staff_id="page_inbox_staff")
-            update_support_status_in_sheet(settings, handoff_id=ho_id, new_status="Đang xử lý")
+            update_support_status_in_sheet(
+                settings,
+                handoff_id=ho_id,
+                new_status="Đang xử lý",
+                staff_name="page_inbox_staff",
+                note="Tiếp nhận từ Page Inbox",
+            )
         else:
             ho_id = str(active_ho["id"])
             if active_ho.get("status") == "pending_agent":
                 handoff_service.accept_handoff(team_id, ho_id, staff_id="page_inbox_staff")
-                update_support_status_in_sheet(settings, handoff_id=ho_id, new_status="Đang xử lý")
+                update_support_status_in_sheet(
+                    settings,
+                    handoff_id=ho_id,
+                    new_status="Đang xử lý",
+                    staff_name="page_inbox_staff",
+                    note="Tiếp nhận từ Page Inbox",
+                )
 
         if echo_text:
             handoff_service.record_staff_message(
@@ -159,6 +197,41 @@ def _handle_page_inbox_echo(
         logger.exception("Failed handling Page Inbox human echo for recipient=%s", recipient_id)
 
 
+_STAFF_CONFIRMATION_TTL_SECONDS = 120.0
+_PENDING_STAFF_CONFIRMATIONS_LOCK = threading.Lock()
+_PENDING_STAFF_CONFIRMATIONS: dict[tuple[str, str], dict[str, Any]] = {}
+_STAFF_COMMANDS = {"/ds", "/nhan", "/tl", "/dong", "/don", "/duyet", "/huy_don", "/xacnhan", "/huy"}
+
+
+def _set_pending_staff_confirmation(
+    team_id: str,
+    staff_psid: str,
+    *,
+    action_cmd: str,
+    target_id: str,
+    extra: str = "",
+) -> None:
+    with _PENDING_STAFF_CONFIRMATIONS_LOCK:
+        _PENDING_STAFF_CONFIRMATIONS[(team_id, staff_psid)] = {
+            "cmd": action_cmd,
+            "target_id": target_id,
+            "extra": extra,
+            "expires_at": time.monotonic() + _STAFF_CONFIRMATION_TTL_SECONDS,
+        }
+
+
+def _pop_pending_staff_confirmation(team_id: str, staff_psid: str) -> tuple[dict[str, Any] | None, bool]:
+    """Return ``(pending_action, expired)`` atomically removing any entry."""
+    key = (team_id, staff_psid)
+    with _PENDING_STAFF_CONFIRMATIONS_LOCK:
+        item = _PENDING_STAFF_CONFIRMATIONS.pop(key, None)
+    if item is None:
+        return None, False
+    if time.monotonic() > float(item.get("expires_at", 0.0)):
+        return None, True
+    return item, False
+
+
 def _handle_staff_messenger_command(
     *,
     settings: Settings,
@@ -168,18 +241,70 @@ def _handle_staff_messenger_command(
     team_id: str,
     staff_psid: str,
     text: str,
+    _confirmed: bool = False,
 ) -> bool:
-    """Handle slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don) from a configured STAFF_MESSENGER_PSIDS account."""
+    """Handle staff slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don, /xacnhan, /huy)."""
     stripped = text.strip()
     if not stripped.startswith("/"):
         return False
 
     parts = stripped.split(maxsplit=2)
     cmd = parts[0].lower()
-    if cmd not in {"/ds", "/nhan", "/tl", "/dong", "/don", "/duyet", "/huy_don"}:
+    if cmd not in _STAFF_COMMANDS:
         return False
 
-    staff_tag = f"fb_staff:{staff_psid}"
+    staff_tag = resolve_staff_display_name(settings, staff_psid)
+    require_confirm = bool(getattr(settings, "staff_command_require_confirmation", False)) and not _confirmed
+
+    if cmd == "/huy":
+        pending, _ = _pop_pending_staff_confirmation(team_id, staff_psid)
+        if pending is None:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                "Hiện không có thao tác nào đang chờ xác nhận.",
+            )
+        else:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                "Đã hủy bỏ thao tác chờ xác nhận, không có dữ liệu nào bị thay đổi.",
+            )
+        return True
+
+    if cmd == "/xacnhan":
+        pending, expired = _pop_pending_staff_confirmation(team_id, staff_psid)
+        if expired:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                "Thao tác chờ xác nhận đã hết hạn (quá 2 phút). Vui lòng gửi lại lệnh nếu vẫn muốn thực hiện.",
+            )
+            return True
+        if pending is None:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                "Hiện không có thao tác nào đang chờ xác nhận.",
+            )
+            return True
+        replay_text = f"{pending['cmd']} {pending['target_id']}"
+        if pending.get("extra"):
+            replay_text = f"{replay_text} {pending['extra']}"
+        return _handle_staff_messenger_command(
+            settings=settings,
+            handoff_service=handoff_service,
+            order_service=order_service,
+            dispatcher=dispatcher,
+            team_id=team_id,
+            staff_psid=staff_psid,
+            text=replay_text,
+            _confirmed=True,
+        )
 
     if cmd == "/don":
         if order_service is None:
@@ -213,6 +338,31 @@ def _handle_staff_messenger_command(
             return True
         order_id = parts[1].strip().upper()
         if cmd == "/duyet":
+            if require_confirm:
+                existing = order_service.get_order_with_outbox(team_id, order_id)
+                if existing is None:
+                    _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
+                    return True
+                cur_st = str(existing.get("status") or "")
+                if cur_st == "confirmed":
+                    _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được duyệt trước đó.")
+                    return True
+                if cur_st == "cancelled":
+                    _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã bị hủy trước đó, không thể duyệt.")
+                    return True
+                _set_pending_staff_confirmation(team_id, staff_psid, action_cmd="/duyet", target_id=order_id)
+                _send_direct_messenger_reply(
+                    settings,
+                    dispatcher,
+                    staff_psid,
+                    (
+                        f"⚠️ XÁC NHẬN DUYỆT ĐƠN {order_id}\n"
+                        f"Khách: {existing.get('customer_name')} ({existing.get('phone_number')})\n"
+                        f"Sản phẩm: {existing.get('product_name')} x {existing.get('quantity')} | {existing.get('total_amount')}\n"
+                        "Nhắn `/xacnhan` trong 2 phút để duyệt (và báo khách), hoặc `/huy` để bỏ qua."
+                    ),
+                )
+                return True
             order, err = order_service.approve_order(team_id, order_id, approved_by=staff_tag)
             if err == "not_found":
                 _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
@@ -221,7 +371,12 @@ def _handle_staff_messenger_command(
             elif err == "cancelled":
                 _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã bị hủy trước đó, không thể duyệt.")
             else:
-                update_order_status_in_sheet(settings, order_id=order_id, new_status="Đã duyệt")
+                update_order_status_in_sheet(
+                    settings,
+                    order_id=order_id,
+                    new_status="Đã duyệt",
+                    staff_name=staff_tag,
+                )
                 conv_id = str(order.get("conversation_id") or "")
                 customer_msg_note = ""
                 if conv_id.startswith("fb:"):
@@ -247,13 +402,48 @@ def _handle_staff_messenger_command(
             return True
 
         reason = parts[2].strip() if len(parts) >= 3 else ""
+        if require_confirm:
+            existing = order_service.get_order_with_outbox(team_id, order_id)
+            if existing is None:
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
+                return True
+            if str(existing.get("status") or "") == "cancelled":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được hủy trước đó.")
+                return True
+            _set_pending_staff_confirmation(
+                team_id,
+                staff_psid,
+                action_cmd="/huy_don",
+                target_id=order_id,
+                extra=reason,
+            )
+            reason_line = f"Lý do: {reason}\n" if reason else ""
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                (
+                    f"⚠️ XÁC NHẬN HỦY ĐƠN {order_id}\n"
+                    f"Khách: {existing.get('customer_name')} ({existing.get('phone_number')})\n"
+                    f"Tổng tiền: {existing.get('total_amount')}\n"
+                    f"{reason_line}"
+                    "Nhắn `/xacnhan` trong 2 phút để hủy đơn, hoặc `/huy` để bỏ qua."
+                ),
+            )
+            return True
         order, err = order_service.cancel_order(team_id, order_id, cancelled_by=staff_tag, reason=reason)
         if err == "not_found":
             _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
         elif err == "already_cancelled":
             _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được hủy trước đó.")
         else:
-            update_order_status_in_sheet(settings, order_id=order_id, new_status="Đã hủy")
+            update_order_status_in_sheet(
+                settings,
+                order_id=order_id,
+                new_status="Đã hủy",
+                staff_name=staff_tag,
+                note=reason,
+            )
             conv_id = str(order.get("conversation_id") or "")
             customer_msg_note = ""
             if conv_id.startswith("fb:"):
@@ -318,7 +508,12 @@ def _handle_staff_messenger_command(
         elif err == "conflict":
             reply_msg = f"Phiếu {ho_id} đã được tiếp nhận hoặc đã đóng trước đó."
         else:
-            update_support_status_in_sheet(settings, handoff_id=ho_id, new_status="Đang xử lý")
+            update_support_status_in_sheet(
+                settings,
+                handoff_id=ho_id,
+                new_status="Đang xử lý",
+                staff_name=staff_tag,
+            )
             reply_msg = (
                 f"Đã tiếp nhận phiếu {ho_id} (Khách {ho['user_id']}). AI đã tạm dừng cho hội thoại này.\n"
                 f"Dùng `/tl {ho_id} <nội dung>` để trả lời khách, hoặc `/dong {ho_id}` để bật lại AI."
@@ -327,6 +522,26 @@ def _handle_staff_messenger_command(
         return True
 
     if cmd == "/dong":
+        if require_confirm:
+            existing_ho = handoff_service.get_handoff(team_id, ho_id)
+            if existing_ho is None:
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy phiếu {ho_id}.")
+                return True
+            if str(existing_ho.get("status") or "") == "closed":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Phiếu {ho_id} đã được đóng trước đó.")
+                return True
+            _set_pending_staff_confirmation(team_id, staff_psid, action_cmd="/dong", target_id=ho_id)
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                (
+                    f"⚠️ XÁC NHẬN ĐÓNG PHIẾU {ho_id} (Khách {existing_ho.get('user_id')})\n"
+                    "Bot AI sẽ được bật lại cho khách sau khi đóng.\n"
+                    "Nhắn `/xacnhan` trong 2 phút để đóng phiếu, hoặc `/huy` để bỏ qua."
+                ),
+            )
+            return True
         _, err = handoff_service.close_handoff(
             team_id,
             ho_id,
@@ -339,7 +554,13 @@ def _handle_staff_messenger_command(
         elif err == "already_closed":
             reply_msg = f"Phiếu {ho_id} đã được đóng trước đó."
         else:
-            update_support_status_in_sheet(settings, handoff_id=ho_id, new_status="Đã xử lý")
+            update_support_status_in_sheet(
+                settings,
+                handoff_id=ho_id,
+                new_status="Đã xử lý",
+                staff_name=staff_tag,
+                note="Đóng qua Messenger",
+            )
             reply_msg = f"Đã đóng phiếu {ho_id}. Chatbot AI đã được bật lại cho khách hàng."
         _send_direct_messenger_reply(settings, dispatcher, staff_psid, reply_msg)
         return True
@@ -355,7 +576,13 @@ def _handle_staff_messenger_command(
             return True
         if ho.get("status") == "pending_agent":
             handoff_service.accept_handoff(team_id, ho_id, staff_id=staff_tag)
-            update_support_status_in_sheet(settings, handoff_id=ho_id, new_status="Đang xử lý")
+            update_support_status_in_sheet(
+                settings,
+                handoff_id=ho_id,
+                new_status="Đang xử lý",
+                staff_name=staff_tag,
+                note="Trả lời trực tiếp qua /tl",
+            )
         try:
             handoff_service.record_staff_message(team_id, ho_id, staff_id=staff_tag, content=reply_content)
         except RuntimeError:
@@ -565,7 +792,7 @@ def create_messenger_router(
                 # Staff slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don) from configured STAFF_MESSENGER_PSIDS
                 if str(sender_id) in staff_psids:
                     cmd_token = message_text.split(maxsplit=1)[0].lower() if message_text.startswith("/") else ""
-                    if cmd_token in {"/ds", "/nhan", "/tl", "/dong", "/don", "/duyet", "/huy_don"}:
+                    if cmd_token in _STAFF_COMMANDS:
                         staff_key: str | None = None
                         if db is not None:
                             staff_key = _claim_webhook_event_once(
