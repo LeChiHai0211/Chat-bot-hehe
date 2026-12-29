@@ -84,9 +84,9 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
                 from langchain_huggingface import HuggingFaceEmbeddings
             except ImportError as exc:
                 raise ImportError(
-                    "Local HuggingFace embeddings require the optional 'local' extra "
-                    '(uv pip install ".[local]"). Alternatively, set EMBEDDING_PROVIDER '
-                    "to 'gemini', 'openai_compatible', 'huggingface', or 'none'."
+                    "Local HuggingFace embeddings require 'langchain-huggingface' and "
+                    "'sentence-transformers' (which are omitted in the lightweight VPS setup). "
+                    "Set EMBEDDING_PROVIDER to 'gemini', 'openai_compatible', 'huggingface', or 'none'."
                 ) from exc
 
             base = HuggingFaceEmbeddings(

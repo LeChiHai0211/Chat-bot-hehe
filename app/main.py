@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import gc
 import logging
 import threading
 from typing import Any
@@ -41,7 +42,6 @@ from app.services.consultation import (
 from app.services.embeddings import build_embeddings
 from app.services.integrations.google_sheet import GoogleSheetOrderSink, WebhookOrderSink
 from app.services.integrations.messenger import create_messenger_router
-from app.services.keepalive_service import KeepAliveWorker
 from app.services.knowledge_service import KnowledgeService
 from app.services.metrics_service import MetricsService
 from app.services.orders.order_draft import OrderDraftService
@@ -305,13 +305,6 @@ def create_app(
             dispatcher=messenger_dispatcher,
             max_concurrency=resolved_settings.messenger_max_concurrency,
         )
-        keepalive_target_url = resolved_settings.resolved_keepalive_url()
-        keepalive_worker = KeepAliveWorker(
-            target_url=keepalive_target_url,
-            interval_seconds=resolved_settings.keepalive_interval_seconds,
-            timeout_seconds=resolved_settings.keepalive_timeout_seconds,
-            retry_delay_seconds=resolved_settings.keepalive_retry_delay_seconds,
-        )
 
         startup_warmup: dict[str, Any] = {"status": "pending", "error": None}
         startup_warmup_done = threading.Event()
@@ -338,7 +331,6 @@ def create_app(
         fastapi_app.state.chat_service = chat_service
         fastapi_app.state.messenger_queue_store = messenger_queue_store
         fastapi_app.state.messenger_queue_worker = messenger_queue_worker
-        fastapi_app.state.keepalive_worker = keepalive_worker
         fastapi_app.state.startup_warmup = startup_warmup
         fastapi_app.state.startup_warmup_done = startup_warmup_done
 
@@ -374,25 +366,13 @@ def create_app(
                 startup_warmup["status"] = "failed"
                 startup_warmup["error"] = f"{type(exc).__name__}: {exc}"
             finally:
+                gc.collect()
                 startup_warmup_done.set()
 
         if resolved_settings.order_sync_enabled and order_sinks and not resolved_settings.order_sync_dispatch_in_test:
             outbox_worker.start()
         if resolved_settings.enable_messenger and not resolved_settings.messenger_sync_drain_in_test:
             messenger_queue_worker.start()
-        if resolved_settings.should_enable_keepalive():
-            keepalive_worker.start()
-            logger.info(
-                "KeepAliveWorker started: url=%s interval_seconds=%s",
-                keepalive_target_url,
-                resolved_settings.keepalive_interval_seconds,
-            )
-        elif app_env != "test":
-            logger.info(
-                "KeepAliveWorker disabled: mode=%s target_configured=%s",
-                resolved_settings.keepalive_enabled,
-                bool(keepalive_target_url),
-            )
 
         startup_thread: threading.Thread | None = None
         if app_env == "test":
@@ -408,7 +388,6 @@ def create_app(
         try:
             yield
         finally:
-            keepalive_worker.stop()
             messenger_queue_worker.stop()
             outbox_worker.stop()
             if startup_thread is not None and startup_thread.is_alive():

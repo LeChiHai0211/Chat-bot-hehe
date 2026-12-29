@@ -13,12 +13,37 @@ import uuid
 from collections import OrderedDict
 from typing import Any
 
-from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, StructuredTool, tool
-from langchain_groq import ChatGroq
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
+
+ChatGroq: Any = None
+ChatOpenAI: Any = None
+create_agent: Any = None
+
+
+def _get_chat_groq_cls() -> Any:
+    if ChatGroq is not None:
+        return ChatGroq
+    from langchain_groq import ChatGroq as _ChatGroq
+
+    return _ChatGroq
+
+
+def _get_chat_openai_cls() -> Any:
+    if ChatOpenAI is not None:
+        return ChatOpenAI
+    from langchain_openai import ChatOpenAI as _ChatOpenAI
+
+    return _ChatOpenAI
+
+
+def _get_create_agent_fn() -> Any:
+    if create_agent is not None:
+        return create_agent
+    from langchain.agents import create_agent as _create_agent
+
+    return _create_agent
 
 from app.config import Settings
 from app.db import Database, utc_now_iso
@@ -1247,7 +1272,7 @@ class ChatService:
             with self._model_lock:
                 if self._cached_model is not None and self._cached_model_key == cache_key:
                     return self._cached_model
-                self._cached_model = ChatOpenAI(
+                self._cached_model = _get_chat_openai_cls()(
                     model=model_name,
                     base_url=base_url,
                     api_key=api_key,
@@ -1264,7 +1289,7 @@ class ChatService:
         with self._model_lock:
             if self._cached_model is not None and self._cached_model_key == cache_key:
                 return self._cached_model
-            self._cached_model = ChatGroq(
+            self._cached_model = _get_chat_groq_cls()(
                 model=model_name,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -5413,7 +5438,7 @@ class ChatService:
                         cand_model = cand.get_model()
                         hist = history_messages[-4:] if reduce_ctx else history_messages
                         prompt_text = _build_reduced_prompt() if reduce_ctx else grounded_prompt
-                        agent = create_agent(
+                        agent = _get_create_agent_fn()(
                             model=cand_model,
                             tools=tools,
                             system_prompt=prompt_text,
