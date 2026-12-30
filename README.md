@@ -1,279 +1,141 @@
 # DT Chatbot API
 
-Multi-team RAG & AI Chatbot service powered by **FastAPI**, **LangChain**, **Groq**, **Pure-Python Vector + BM25 (RRF)**, and **SQLite**, built for direct **Python `venv` VPS deployment** (`<= 1.2 GB` disk, `<= 200 MB` RAM RSS) with lightweight HTTP API embeddings (zero PyTorch/FAISS), offline Vietnamese phone/address validation, **Web Widget**, **Facebook Messenger**, and **Google Sheets**.
+API chatbot AI và RAG đa nhóm (multi-team) viết bằng FastAPI, LangChain và SQLite (WAL). Hệ thống chạy trực tiếp trong Python `venv`, không cần PyTorch hay FAISS (`<= 1.2 GB` dung lượng ổ cứng, `<= 200 MB` RAM RSS), tích hợp Hybrid Search thuần Python (Okapi BM25 + Vector Cosine qua RRF), xác thực SĐT và địa chỉ hành chính Việt Nam offline, Web Chat Widget, Facebook Messenger và đồng bộ Google Sheets.
 
-Dịch vụ Chatbot AI & RAG đa nhóm (multi-team) hỗ trợ quản lý tri thức (CRUD Knowledge API), tìm kiếm lai BM25 + Vector thuần Python (RRF) dùng API embedding nhẹ, xác thực SĐT & địa chỉ hành chính Việt Nam offline, lưu lịch sử hội thoại theo người dùng/phiên chat và triển khai trực tiếp bằng Python trên VPS (`<= 1.2 GB` dung lượng, `<= 200 MB` RAM RSS).
+## Tính năng chính
 
----
+- Hybrid Search (BM25 tiếng Việt có dấu/không dấu + embedding API qua RRF), tự động hạ cấp về BM25 nếu API embedding lỗi hoặc chưa có key.
+- Quản lý tri thức theo từng `team_id` (`prompt`, `document`, `faq`, `policy`) và nạp dữ liệu từ `.docx`, `.pdf`, `.xlsx`, `.txt`, `.md`.
+- Bộ nhớ hội thoại đa tầng trong SQLite: lịch sử theo TTL, `SessionState`, `ConversationContext`, `OrderDraft`, kèm kiểm tra SĐT và địa chỉ Việt Nam offline.
+- Đa kênh: REST API (`/v1/chat`), Web Widget nhúng (`/widget/embed.js`), Facebook Messenger webhook có hàng đợi gom tin SQLite.
+- Vận hành và đồng bộ đơn hàng: ghi Google Sheets qua outbox có replay, endpoint health/readiness/providers và metrics (`p50`/`p95`).
 
-## 1. Architecture / Kiến trúc hệ thống
+## Chạy nhanh (Quick Start)
 
-- **API Layer (`app/routers/`)**:
-  - `GET /`, `GET /health`, `GET /health/ready`, `GET /health/providers` — Service info, liveness, readiness (DB/FAISS/workers), and non-sensitive provider capabilities.
-  - `/v1/knowledge` (`GET`, `POST`, `PUT`, `DELETE`, `POST /v1/knowledge/reindex`) — Team-scoped Knowledge CRUD (`prompt`, `document`, `faq`, `policy`) with optional `?sync_index=false` for batch imports.
-  - `/v1/chat`, `/v1/conversations/{conversation_id}` — Conversational RAG endpoint (with first-time `welcome_message`, history TTL, small-talk handling, and anti-echo guardrails) & history lookup.
-  - `/v1/queue/status`, `/v1/metrics`, `/v1/orders`, `/v1/orders/outbox/{id}/replay`, `/v1/auth/keys*` — Team-authenticated operations, reconciliation, metrics (`p50`/`p95`), and hashed API key management.
-  - `/webhook`, `/webhook/messenger` *(optional, `ENABLE_MESSENGER=true`)* — Facebook Messenger webhook with `X-Hub-Signature-256` HMAC verification (`MESSENGER_APP_SECRET`) backed by SQLite persistent queue (`messenger_queue`).
-- **Enterprise & Local-First Guide:** See [docs/ENTERPRISE_UPGRADE.md](docs/ENTERPRISE_UPGRADE.md) for local-first setup, backup/restore, worker operations, SQLite single-instance limits, and paid provider/PostgreSQL/Redis migration paths.
-- **Core Services (`app/services/`)**:
-  - `Database` (`app/db.py`) — Thread-safe SQLite (WAL mode) storing `knowledge_items` and `chat_messages` isolated by `team_id`, with TTL filtering (`CHAT_HISTORY_TTL_HOURS`).
-  - `Embeddings` (`app/services/embeddings.py`) — Lightweight `httpx`-based embedding clients supporting **Gemini** (`gemini-embedding-001`), **OpenAI-compatible** (`/v1/embeddings`), **HuggingFace Inference**, or **BM25-only fallback** (`EMBEDDING_PROVIDER=none` or when no API key is configured) — zero PyTorch, Sentence-Transformers, or FAISS dependencies.
-  - `RAGService` (`app/services/rag_service.py`) — Per-team hybrid search combining pure-Python Okapi **BM25** (accented + accent-stripped Vietnamese) and a lightweight pure-Python persistent cosine-similarity vector store (`index.json`) via **Reciprocal Rank Fusion (RRF)**, phonetic/fuzzy typo correction, automatic BM25 fallback if embedding APIs fail, lazy index rebuild, and non-blocking disk warm-up (`WARMUP_ON_STARTUP=true`).
-  - `KnowledgeService` (`app/services/knowledge_service.py`) — Knowledge CRUD, structure-aware DOCX table extraction, PDF parsing via `pypdf`, per-row `.xlsx` FAQ ingestion via `openpyxl`, automatic index sync, and startup seeding from `data/` for `DEFAULT_TEAM_ID`.
-  - `Validators` (`app/services/validators.py`) — Offline Vietnamese mobile carrier phone validator (`validate_phone_number`) and 63/34-province administrative address validator (`validate_address`) backed by `app/data/vn_admin_divisions.json.gz`, exposed as `validate_order_info`.
-  - `ChatService` (`app/services/chat_service.py`) — Combines active team `prompt` entries, query rewriting for follow-ups, hybrid RAG, `validate_order_info`, optional Google Sheets order tool (`ENABLE_GOOGLE_SHEET=true`), Groq or OpenAI-compatible LLM backend, and per-conversation locking/history.
+Yêu cầu: Python `>= 3.12`.
 
----
-
-## 2. LLM, Embedding & Behavior Config / Cấu hình hệ thống
-
-The service supports both **Groq** (`LLM_PROVIDER=groq`, default) and any **OpenAI-compatible `/v1/chat/completions`** server (`LLM_PROVIDER=openai_compatible`, e.g., vLLM, SGLang, Ollama, LM Studio):
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `LLM_PROVIDER` | `groq` | `groq` or `openai_compatible` (`openai` alias) |
-| `GROQ_API_KEY` / `GROQ_MODEL` | `""` / `qwen/qwen3.8-27b` | Groq API credentials & model (when `LLM_PROVIDER=groq`) |
-| `LLM_BASE_URL` | `""` | Endpoint URL, e.g. `http://your-vps:8000/v1` or `http://your-vps:8000/v1/chat/completions` |
-| `LLM_API_KEY` | `""` | Optional bearer key for the OpenAI-compatible server |
-| `LLM_MODEL` | `""` | Model name served by your endpoint (e.g. `Qwen3-VL-4B`) |
-| `LLM_USE_TOOL_CALLING` | `true` | `true`: LangChain tool-calling agent; `false`: direct RAG context injection |
-| `EMBEDDING_PROVIDER` | `none` | `gemini`, `openai_compatible` (`openai`), `huggingface` (`hf`), or `none` (`disabled`/`off`/`bm25` for BM25-only fallback) |
-| `EMBEDDING_MODEL` | `""` | Provider default (`gemini-embedding-001`, `text-embedding-3-small`, etc.) when blank |
-| `GEMINI_API_KEY` | `""` | Google AI Studio API key when `EMBEDDING_PROVIDER=gemini` |
-| `EMBEDDING_API_KEY` | `""` | Generic embedding API key override (takes precedence over `GEMINI_API_KEY` / `HF_TOKEN`) |
-| `EMBEDDING_BASE_URL` | `""` | Optional custom embedding endpoint URL (e.g., self-hosted OpenAI-compatible server) |
-| `EMBEDDING_TIMEOUT_SECONDS` | `20.0` | HTTP timeout (seconds) for remote embedding API requests |
-| `HF_TOKEN` | `""` | HuggingFace Inference token when `EMBEDDING_PROVIDER=huggingface` |
-| `WARMUP_ON_STARTUP` | `true` | Preload default team BM25 corpus and existing `index.json` from disk on boot (no remote calls) |
-| `HOST` / `PORT` | `0.0.0.0` / `8000` | Listen host and port used by `scripts/run_vps.sh` |
-| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted reverse-proxy IPs forwarded to Uvicorn `--forwarded-allow-ips` |
-| `GOOGLE_CREDENTIALS_JSON` | `""` | Raw or base64-encoded Google Service Account JSON (alternative to local `credentials.json`) |
-| `CHAT_HISTORY_LIMIT` / `CHAT_HISTORY_TTL_HOURS` | `10` / `6.0` | Max recent messages & active context window (hours) passed to LLM |
-| `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
-| `WIDGET_VISITOR_RATE_LIMIT_PER_MINUTE` | `30` | Max `/v1/widget/chat` requests per minute per `(widget_key, client_ip)` |
-| `MESSENGER_APP_SECRET` | `""` | Meta App Secret for `X-Hub-Signature-256` webhook verification |
-
----
-
-## 3. Team App Key Authentication / Xác thực theo Team
-
-Configure `APP_API_KEYS` in `.env` using either format:
-
-- Comma-separated: `APP_API_KEYS=dtfood:dtfood-app-key-2026,team2:team2-key`
-- JSON object: `APP_API_KEYS={"dtfood":"dtfood-app-key-2026"}`
-
-Clients pass the team key via `Authorization: Bearer <app_api_key>` or `X-API-Key: <app_api_key>` (also supported via the **Authorize** button in Swagger UI `/docs`):
-
-- `/v1/knowledge*` **always requires** a valid team API key (`401` if missing, `403` if invalid).
-- `/v1/chat` and `/v1/conversations/{id}` use the authenticated team if a key is provided; if omitted and `REQUIRE_AUTH_FOR_CHAT=false` (default), requests route to `DEFAULT_TEAM_ID`.
-
----
-
-## 4. Knowledge CRUD API (`/v1/knowledge`)
-
-Supported `item_type` values: `prompt`, `document`, `faq`, `policy`.
-- Items with `item_type: "prompt"` are injected into the team's system prompt.
-- Items with `item_type` in `["document", "faq", "policy"]` are indexed into the team's pure-Python vector (`index.json`) + BM25 store. Pass `?sync_index=false` on bulk `POST`/`PUT`/`DELETE` calls and run `POST /v1/knowledge/reindex` once at the end.
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `GET` | `/v1/knowledge` | List team items (`item_type`, `search`, `is_active`, `limit`, `offset`) |
-| `POST` | `/v1/knowledge` | Create a knowledge item (`201 Created`, optional `?sync_index=true\|false`) |
-| `POST` | `/v1/knowledge/reindex` | Rebuild team vector + BM25 index from SQLite |
-| `GET` | `/v1/knowledge/{knowledge_id}` | Get a single item by ID |
-| `PUT` | `/v1/knowledge/{knowledge_id}` | Update item fields (`?sync_index=true\|false`) |
-| `DELETE` | `/v1/knowledge/{knowledge_id}` | Delete item (`?sync_index=true\|false`) |
-
----
-
-## 5. Chat API (`/v1/chat`)
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `POST` | `/v1/chat` | Send a question and receive RAG + LLM answer with `welcome_message` (turn 1) and `sources` |
-| `GET` | `/v1/conversations/{conversation_id}?user_id=...` | Fetch saved conversation history |
-
----
-
-## 6. Web Popup Chat Widget (`/widget/embed.js`)
-
-Embed a Shadow DOM floating chat popup onto any website with a single `<script>` tag (zero external CSS/JS dependencies, mobile responsive, conversation persistence in `localStorage`, quick replies, markdown links, and escalation support contacts).
-
-> [!NOTE]
-> No demo HTML page is bundled on the server. To test locally, create any local `.html` file containing the `<script>` tag below (or paste it into your target site / browser console) pointing at your running server.
-
-### Single-Line Embed Snippets
-
-**Production mode (recommended — team-scoped `widget_key` + origin allowlist):**
-
-```html
-<script src="https://your-api-domain.com/widget/embed.js" data-widget-key="wgt_your_public_widget_key" defer></script>
-```
-
-**Quick `dtfood` default mode (when `REQUIRE_AUTH_FOR_CHAT=false`):**
-
-```html
-<script src="http://localhost:8000/widget/embed.js" defer></script>
-```
-
-*(You may also pass `data-widget-key="default"` explicitly.)*
-
-### Supported `data-*` Attributes
-
-Config precedence is: `DEFAULTS` -> `GET /v1/widget/config` -> `window.DTChatWidgetConfig` -> `data-*` script attributes.
-
-| Attribute | Description | Default |
-| --- | --- | --- |
-| `data-widget-key` | Public `wgt_...` key (or `"default"` / omitted for `DEFAULT_TEAM_ID`) | `""` |
-| `data-api-base` | Override API base URL (auto-detected from the script `src` origin) | Script origin |
-| `data-title` | Header title | `"Siêu Thị DT"` |
-| `data-subtitle` | Header subtitle | `"Trợ lý AI hỗ trợ 24/7"` |
-| `data-primary-color` | 6-digit hex accent color (`#RRGGBB`) | `"#0F766E"` |
-| `data-position` | Launcher position: `bottom-right` or `bottom-left` | `"bottom-right"` |
-| `data-avatar-url` | Optional `http://` or `https://` avatar image URL | `""` |
-| `data-welcome-message` | Initial greeting bubble shown when opening a fresh chat | Team/system greeting |
-| `data-teaser-text` | Teaser tooltip next to launcher (set `""` to disable) | `"Cần tư vấn sản phẩm? Nhắn em ngay nhé!"` |
-| `data-placeholder` | Composer input placeholder | `"Nhập câu hỏi của bạn..."` |
-| `data-open` | Auto-open popup on load (`"true"` / `"false"`) | `"false"` |
-| `data-show-sources` | Show RAG source chips under assistant replies (`"true"` / `"false"`) | `"false"` |
-
-### `window.DTChatWidget` JavaScript API
-
-| Method / Property | Description |
-| --- | --- |
-| `DTChatWidget.open()` | Open the chat popup window |
-| `DTChatWidget.close()` | Close the chat popup window |
-| `DTChatWidget.toggle()` | Toggle open/closed state |
-| `DTChatWidget.reset()` | Clear saved widget conversation ID and start a fresh session |
-| `DTChatWidget.send(text)` | Open the widget if closed and send a message programmatically (returns a `Promise`) |
-| `DTChatWidget.isOpen()` | Return `true` if the popup is currently open, else `false` |
-| `DTChatWidget.destroy()` | Unmount the widget DOM and clean up listeners |
-| `DTChatWidget.version` | Widget script version string (`"1.0.0"`) |
-
-### Widget Management API (`/v1/widgets`)
-
-All `/v1/widgets*` endpoints require a team API key (`Authorization: Bearer <app_api_key>` or `X-API-Key: <app_api_key>`).
+1. Cài đặt thư viện:
 
 ```bash
-# 1. Create a widget (returns id and public widget_key starting with wgt_)
-curl -X POST http://localhost:8000/v1/widgets \
-  -H "Authorization: Bearer dtfood-app-key-2026" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "Main Storefront",
-    "allowed_origins": ["https://shop.vn", "https://*.shop.vn"],
-    "title": "Siêu Thị DT",
-    "primary_color": "#0F766E",
-    "position": "bottom-right",
-    "quick_replies": ["Tư vấn sản phẩm nổi bật", "Phí giao hàng"],
-    "support_contacts": {
-      "hotline": "0909123456",
-      "zalo_url": "https://zalo.me/dtfood"
-    }
-  }'
-
-# 2. List team widgets
-curl http://localhost:8000/v1/widgets \
-  -H "Authorization: Bearer dtfood-app-key-2026"
-
-# 3. Get one widget by ID
-curl http://localhost:8000/v1/widgets/<widget_id> \
-  -H "Authorization: Bearer dtfood-app-key-2026"
-
-# 4. Partial update
-curl -X PUT http://localhost:8000/v1/widgets/<widget_id> \
-  -H "Authorization: Bearer dtfood-app-key-2026" \
-  -H "Content-Type: application/json" \
-  -d '{"primary_color": "#1D4ED8", "is_active": true}'
-
-# 5. Rotate public widget_key (immediately invalidates the old wgt_ key)
-curl -X POST http://localhost:8000/v1/widgets/<widget_id>/rotate-key \
-  -H "Authorization: Bearer dtfood-app-key-2026"
-
-# 6. Delete a widget
-curl -X DELETE http://localhost:8000/v1/widgets/<widget_id> \
-  -H "Authorization: Bearer dtfood-app-key-2026"
-```
-
-### Security Guidance
-
-- **Keep `APP_API_KEYS` secret; `widget_key` is public**: Never put an `APP_API_KEYS` secret in HTML or frontend JavaScript. A `widget_key` (`wgt_...`) is designed to be embedded in client HTML and is strictly isolated — it can only call `/v1/widget/config`, `/v1/widget/chat`, and `/v1/widget/conversations/{id}`, and is rejected (`403`) on `/v1/knowledge`, `/v1/orders`, `/v1/metrics`, `/v1/auth/keys`, and `/v1/widgets`.
-- **Configure `allowed_origins`**: For production widgets, set `allowed_origins` to exact origins (`"https://shop.vn"`) or subdomain wildcards (`"https://*.shop.vn"`). Leave empty (`[]`) or `["*"]` only for development or open embeds.
-- **Public config sanitization & rate limits**: `GET /v1/widget/config` never exposes `team_id`, `id`, or `allowed_origins`, and `POST /v1/widget/chat` enforces per-visitor rate limiting (`WIDGET_VISITOR_RATE_LIMIT_PER_MINUTE=30`).
-
----
-
-## 7. Google Sheets Order Integration / Ghi đơn hàng vào Google Sheet
-
-1. Copy `credentials.json.example` to `credentials.json` and replace its placeholder fields with your real **Google Cloud Service Account JSON key** (from a project with **Google Sheets API** enabled).
-2. Share the target Google Sheet (`GOOGLE_SHEET_ID`) as **Editor** with the `client_email` inside `credentials.json`.
-3. Create a worksheet tab named **`DonHang`** (exact spelling). Orders append 9 columns:
-   `Thời gian | Họ tên | SĐT | Địa chỉ | Sản phẩm | Số lượng | Tổng tiền | Phương thức thanh toán | Trạng thái`
-4. Set `ENABLE_GOOGLE_SHEET=true` and `GOOGLE_SHEET_ID=...` in `.env` (place `credentials.json` in the project root, or set `GOOGLE_CREDENTIALS_JSON` with the raw or base64-encoded JSON string).
-
----
-
-## 8. Local Development & Direct VPS Deployment / Triển khai trực tiếp trên VPS
-
-### Resource Budgets
-- **Disk footprint**: `<= 1.2 GB` total workspace + `.venv` + installed Python dependencies (typically `~120–180 MB` without PyTorch/FAISS/SentenceTransformers).
-- **Memory footprint**: `<= 200 MB` process RSS at idle and during Hybrid RAG queries (always run with `--workers 1` so SQLite WAL, in-memory rate limiters, and `_rag_cache` remain single-process).
-
-### 8.1 Quick Setup (Linux VPS)
-
-Prerequisites: Python `>=3.12` (`python3`, `python3-venv`) and optionally [`uv`](https://docs.astral.sh/uv/).
-
-```bash
-# 1. Clone repository
-git clone <your-repo-url> chat-bot-2
-cd chat-bot-2
-
-# 2. Setup .venv and install lightweight runtime dependencies
-# Option A: Automated VPS setup script (uses uv if installed, otherwise python3 -m venv + pip)
+# Linux VPS (tự chọn uv hoặc python3 -m venv + pip)
 ./scripts/setup_vps.sh
 
-# Option B: Manual standard venv + pip
+# Hoặc cài thủ công bằng pip
 python3 -m venv .venv
 .venv/bin/pip install --no-cache-dir -e .
 
-# Option C: Manual uv (production runtime only)
+# Hoặc dùng uv
 uv venv .venv && uv sync --no-dev
 ```
 
-### 8.2 Configure `.env` (including Hybrid RAG)
+2. Tạo file cấu hình `.env` từ mẫu:
 
 ```bash
 cp .env.example .env
 ```
 
-Key variables to configure in `.env`:
-- **LLM**: `LLM_PROVIDER=groq`, `GROQ_API_KEY=...`, `APP_API_KEYS=dtfood:your-strong-secret`
-- **Hybrid RAG (Semantic API Embedding + Okapi BM25 via RRF)**:
-  - Set `EMBEDDING_PROVIDER=gemini` and `GEMINI_API_KEY=...` (recommended), OR `EMBEDDING_PROVIDER=openai_compatible` (`EMBEDDING_API_KEY=...`), OR `EMBEDDING_PROVIDER=huggingface` (`HF_TOKEN=...`).
-  - Leave `EMBEDDING_PROVIDER=none` to run pure-Python Okapi BM25 keyword search (also activates automatically as a fallback if remote embedding API calls fail).
-- **Google Sheets / Messenger (optional)**: `ENABLE_GOOGLE_SHEET=true`, `GOOGLE_SHEET_ID=...`, `ENABLE_MESSENGER=true`, `PAGE_ACCESS_TOKEN=...`, `VERIFY_TOKEN=...`, `MESSENGER_APP_SECRET=...`.
+Điền tối thiểu `APP_API_KEYS` và `GROQ_API_KEY`. Để bật Hybrid Search bằng `gemini-embedding-2`, cấu hình thêm:
 
-### 8.3 Launch Server
-
-```bash
-# Linux VPS (binds HOST=0.0.0.0, PORT=8000, --workers 1, --proxy-headers)
-./scripts/run_vps.sh
-
-# Cross-platform / Windows or direct Python command
-.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
-# Windows PowerShell:
-# .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```env
+EMBEDDING_PROVIDER=gemini
+EMBEDDING_MODEL=gemini-embedding-2
+EMBEDDING_OUTPUT_DIMENSIONALITY=768
+GEMINI_API_KEY=your_gemini_api_key
 ```
 
-Interactive API docs: `http://localhost:8000/docs` · Health: `http://localhost:8000/health` · Readiness: `http://localhost:8000/health/ready`
+3. Khởi chạy server:
 
-### 8.4 Systemd Service Example (Linux VPS)
+```bash
+# Linux VPS (mặc định 0.0.0.0:8000, --workers 1, --proxy-headers)
+./scripts/run_vps.sh
 
-Create `/etc/systemd/system/chat-bot-2.service`:
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+Sau khi chạy:
+- Tài liệu và giao diện thử API: `http://localhost:8000/docs`
+- Trạng thái hệ thống: `http://localhost:8000/health`, `/health/ready`, `/health/providers`
+
+## Cấu trúc dự án
+
+```text
+app/routers/     # Endpoint API (chat, knowledge, ops, widget, health, docs)
+app/services/    # RAGService, Embedding clients, ChatService, Consultation, Integrations
+app/db.py        # Lớp lưu trữ SQLite (WAL) tách dữ liệu theo team_id
+config/          # Quy tắc chính sách (policy_rules.yaml)
+data/            # Tài liệu mẫu nạp tự động khi khởi tạo lần đầu
+scripts/         # Script cài đặt/chạy VPS và cấu hình Google Sheets
+storage/         # Database SQLite và chỉ mục vector theo phiên bản (index.json)
+tests/           # Unit test, integration test và kịch bản đánh giá
+```
+
+## Cấu hình chính (`.env`)
+
+Xem danh sách đầy đủ và giải thích từng biến trong [.env.example](.env.example). Các biến thường dùng:
+
+| Biến | Mặc định | Mục đích |
+| --- | --- | --- |
+| `APP_API_KEYS` | `""` | Danh sách API key theo team (`team:key` hoặc JSON `{"team":"key"}`) |
+| `REQUIRE_AUTH_FOR_CHAT` | `true` | Bắt buộc API key cho `/v1/chat` |
+| `LLM_PROVIDER` | `groq` | `groq` hoặc `openai_compatible` (`openai`) |
+| `GROQ_API_KEY` / `GROQ_MODEL` | `""` / `qwen/qwen3.8-27b` | API key và model khi dùng Groq |
+| `LLM_BASE_URL` / `LLM_MODEL` | `""` / `""` | Địa chỉ và tên model cho server tương thích OpenAI (vLLM, Ollama, LM Studio) |
+| `EMBEDDING_PROVIDER` | `none` | `gemini`, `openai_compatible`, `huggingface`, `huggingface_local`, hoặc `none` (BM25-only) |
+| `EMBEDDING_MODEL` | `""` | Model mặc định theo provider (`gemini-embedding-2`, `text-embedding-3-small`, ...) |
+| `EMBEDDING_OUTPUT_DIMENSIONALITY` | `None` | Số chiều vector đầu ra (MRL) cho `gemini-embedding-2` (khuyên dùng `768`, `1536`, `3072`) |
+| `GEMINI_API_KEY` | `""` | API key Google AI Studio cho embedding và LLM dự phòng |
+| `CHAT_HISTORY_LIMIT` / `CHAT_HISTORY_TTL_HOURS` | `10` / `6.0` | Số tin nhắn tối đa và thời gian lưu ngữ cảnh (giờ) gửi cho LLM |
+| `ENABLE_GOOGLE_SHEET` / `GOOGLE_SHEET_ID` | `false` / `""` | Bật đồng bộ đơn hàng và phiếu hỗ trợ sang Google Sheets |
+| `ENABLE_MESSENGER` / `MESSENGER_APP_SECRET` | `false` / `""` | Bật webhook Facebook Messenger và xác minh chữ ký `X-Hub-Signature-256` |
+
+## Xác thực và API chính
+
+Gửi key của team qua header `Authorization: Bearer <app_api_key>` hoặc `X-API-Key: <app_api_key>` (hoặc nhập trực tiếp trong `/docs`).
+
+| Nhóm | Endpoint | Mô tả |
+| --- | --- | --- |
+| Hệ thống | `GET /health`, `/health/ready`, `/health/providers` | Kiểm tra sống, sẵn sàng và trạng thái provider |
+| Chat | `POST /v1/chat` | Gửi tin nhắn tư vấn, nhận câu trả lời và nguồn RAG |
+| Hội thoại | `GET /v1/conversations/{conversation_id}?user_id=...` | Lấy lịch sử hội thoại đã lưu |
+| Tri thức | `GET/POST/PUT/DELETE /v1/knowledge` | CRUD `prompt`, `document`, `faq`, `policy` (hỗ trợ `?sync_index=false` khi nạp hàng loạt) |
+| Chỉ mục | `POST /v1/knowledge/reindex` | Rebuild lại chỉ mục vector và BM25 cho team |
+| Đơn hàng & Ops | `GET /v1/orders`, `POST /v1/orders/outbox/{id}/replay`, `GET /v1/metrics`, `GET /v1/queue/status` | Theo dõi đơn hàng, gửi lại bản ghi outbox lỗi, xem metrics và hàng đợi |
+| Widget | `POST/GET/PUT/DELETE /v1/widgets`, `GET /widget/embed.js` | Quản lý cấu hình widget và nhúng popup chat |
+| Messenger | `GET/POST /webhook`, `/webhook/messenger` | Xác minh và nhận sự kiện từ Facebook Messenger |
+
+## Web Widget và Google Sheets
+
+### Web Widget
+
+Tạo widget bằng `POST /v1/widgets` (kèm `allowed_origins` khi chạy production) để lấy `widget_key` dạng `wgt_...`, sau đó nhúng vào website:
+
+```html
+<script src="https://your-api-domain.com/widget/embed.js" data-widget-key="wgt_your_public_widget_key" defer></script>
+```
+
+Không đặt `APP_API_KEYS` trong HTML hoặc JavaScript phía trình duyệt. `widget_key` chỉ có quyền gọi các endpoint công khai của widget (`/v1/widget/*`). Giao diện lập trình trên trình duyệt (`window.DTChatWidget`) hỗ trợ: `open()`, `close()`, `toggle()`, `reset()`, `send(text)`, `isOpen()` và `destroy()`.
+
+### Google Sheets
+
+1. Sao chép `credentials.json.example` thành `credentials.json` và điền khóa Service Account (hoặc đặt JSON/base64 vào biến `GOOGLE_CREDENTIALS_JSON`).
+2. Chia sẻ file Google Sheet (`GOOGLE_SHEET_ID`) với quyền **Editor** cho `client_email` trong file key.
+3. Đặt `ENABLE_GOOGLE_SHEET=true` và `GOOGLE_SHEET_ID=...` trong `.env`.
+4. Chạy helper để tự cấu hình hai tab `DonHang` và `Cần hỗ trợ` cùng các cột cần thiết:
+
+```bash
+.venv/bin/python scripts/setup_google_sheet.py
+```
+
+## Triển khai VPS và kiểm thử
+
+Luôn chạy với `--workers 1` để SQLite WAL, rate limiter trong bộ nhớ và cache RAG dùng chung trong một tiến trình.
+
+Ví dụ unit file `systemd` (`/etc/systemd/system/chat-bot-2.service`):
 
 ```ini
 [Unit]
-Description=DT Chatbot API (FastAPI + Hybrid RAG)
+Description=DT Chatbot API
 After=network.target
 
 [Service]
@@ -289,7 +151,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-Then enable and start:
+Kích hoạt dịch vụ:
 
 ```bash
 sudo systemctl daemon-reload
@@ -297,9 +159,13 @@ sudo systemctl enable --now chat-bot-2
 sudo systemctl status chat-bot-2
 ```
 
-### 8.5 Running Tests (Dev Environment)
+Chạy bộ kiểm thử:
 
 ```bash
-uv sync --group dev
-uv run pytest -p no:cacheprovider -q
+# Windows PowerShell
+.\.venv\Scripts\pytest.exe -q
+
+# Linux / uv
+.venv/bin/pytest -q
+# hoặc: uv run pytest -q
 ```
