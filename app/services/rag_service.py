@@ -91,7 +91,15 @@ class _SimpleVectorStore:
         if len(documents) != len(vectors):
             raise ValueError("documents and vectors must have the same length")
         self.documents = documents
-        self.vectors: list[array.array] = [_l2_normalize(vec) for vec in vectors]
+        if _pre_normalized:
+            self.vectors: list[array.array] = [
+                vec
+                if isinstance(vec, array.array) and vec.typecode == "f"
+                else array.array("f", (float(v) for v in vec))
+                for vec in vectors
+            ]
+        else:
+            self.vectors = [_l2_normalize(vec) for vec in vectors]
         self.embedding_model = embedding_model
 
     @property
