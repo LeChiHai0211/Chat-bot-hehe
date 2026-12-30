@@ -147,6 +147,8 @@ def make_settings(tmp_path: Path, sample_data_dir: Path):
             "require_auth_for_chat": False,
             "groq_api_key": "fake-groq-key",
             "embedding_provider": "none",
+            "embedding_model": "",
+            "embedding_output_dimensionality": None,
             "embedding_api_key": "",
             "embedding_base_url": "",
             "gemini_api_key": "",

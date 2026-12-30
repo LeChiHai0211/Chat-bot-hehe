@@ -1079,6 +1079,55 @@ def test_gemini_embeddings_batching_headers_and_query(monkeypatch) -> None:
     assert calls[2]["json"]["content"] == {"parts": [{"text": "hạt điều"}]}
 
 
+def test_gemini_embedding_2_omits_task_type_and_sends_output_dimensionality(
+    monkeypatch, make_settings
+) -> None:
+    from app.services.embeddings import GeminiEmbeddings, build_embeddings
+
+    def handler(call: dict[str, object]) -> _FakeHttpxResponse:
+        url = str(call["url"])
+        payload = call["json"]
+        if url.endswith(":batchEmbedContents"):
+            reqs = payload["requests"]
+            return _FakeHttpxResponse(
+                {"embeddings": [{"values": [0.1] * 4} for _ in reqs]}
+            )
+        if url.endswith(":embedContent"):
+            return _FakeHttpxResponse({"embedding": {"values": [0.2] * 4}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    calls = _install_fake_httpx_client(monkeypatch, handler)
+
+    emb = GeminiEmbeddings(
+        api_key="gem-k",
+        model="gemini-embedding-2",
+        output_dimensionality=768,
+    )
+    emb.embed_documents(["tài liệu 1", "tài liệu 2"])
+    emb.embed_query("câu hỏi")
+
+    assert len(calls) == 2
+    assert calls[0]["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents"
+    for req in calls[0]["json"]["requests"]:
+        assert "taskType" not in req
+        assert req["outputDimensionality"] == 768
+
+    assert calls[1]["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent"
+    assert "taskType" not in calls[1]["json"]
+    assert calls[1]["json"]["outputDimensionality"] == 768
+
+    built = build_embeddings(
+        make_settings(
+            embedding_provider="gemini",
+            gemini_api_key="gem-k",
+            embedding_output_dimensionality=768,
+        )
+    )
+    assert isinstance(built, GeminiEmbeddings)
+    assert built.model == "gemini-embedding-2"
+    assert built.output_dimensionality == 768
+
+
 def test_openai_compatible_embeddings_normalization_batching_and_sorting(monkeypatch) -> None:
     from app.services.embeddings import OpenAICompatibleEmbeddings
 
@@ -1205,7 +1254,7 @@ def test_build_embeddings_providers_aliases_and_missing_key_fallback(make_settin
     )
     assert isinstance(gem, GeminiEmbeddings)
     assert gem.api_key == "gem-1"
-    assert gem.model == "gemini-embedding-001"
+    assert gem.model == "gemini-embedding-2"
 
     gem_override = build_embeddings(
         make_settings(

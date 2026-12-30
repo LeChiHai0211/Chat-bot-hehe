@@ -224,3 +224,41 @@ def test_e5_prefixes_applied_on_build_and_query(tmp_path: Path) -> None:
         assert any(q.startswith("query: ") for q in rec.query_calls)
     finally:
         db.close()
+
+
+def test_model_or_dimension_mismatch_triggers_auto_rebuild(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "test.db"))
+    faiss_dir = tmp_path / "faiss"
+    try:
+        db.create_knowledge_item(
+            team_id="dtfood",
+            title="Yến sào",
+            content="Yến sào chưng sẵn 70ml giá 60000đ",
+            item_type="document",
+        )
+        old_rag = RAGService(
+            db=db,
+            faiss_dir=str(faiss_dir),
+            embedding_model="old-model",
+            embeddings=FakeDeterministicEmbeddings(dimension=64),
+        )
+        assert old_rag.rebuild_team_index("dtfood") == 1
+
+        new_rag = RAGService(
+            db=db,
+            faiss_dir=str(faiss_dir),
+            embedding_model="gemini-embedding-2",
+            embeddings=FakeDeterministicEmbeddings(dimension=128),
+        )
+        docs = new_rag.search("dtfood", "Yến sào")
+        assert any("Yến sào" in d.page_content for d in docs)
+
+        team_dir = faiss_dir / "dtfood"
+        pointer = json.loads((team_dir / "current.json").read_text(encoding="utf-8"))
+        assert pointer["active_version"] == 2
+
+        meta = json.loads((team_dir / "index_v2" / "meta.json").read_text(encoding="utf-8"))
+        assert meta["model"] == "gemini-embedding-2"
+        assert meta["dimension"] == 128
+    finally:
+        db.close()

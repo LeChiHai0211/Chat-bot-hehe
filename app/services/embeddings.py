@@ -42,15 +42,27 @@ class GeminiEmbeddings(Embeddings):
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-embedding-001",
+        model: str = "gemini-embedding-2",
         base_url: str = "",
         timeout: float = 20.0,
+        output_dimensionality: int | None = None,
     ) -> None:
         self.api_key = api_key.strip()
-        raw_model = (model or "gemini-embedding-001").strip()
+        raw_model = (model or "gemini-embedding-2").strip()
         self.model = raw_model[len("models/") :] if raw_model.startswith("models/") else raw_model
         self.base_url = (base_url.strip() or self.DEFAULT_BASE_URL).rstrip("/")
         self.timeout = float(timeout)
+        if output_dimensionality is not None:
+            dim = int(output_dimensionality)
+            if dim <= 0:
+                raise ValueError("output_dimensionality must be a positive integer")
+            self.output_dimensionality: int | None = dim
+        else:
+            self.output_dimensionality = None
+
+    def _supports_task_type(self) -> bool:
+        """Gemini Embedding 2 does not accept API-level taskType; legacy models do."""
+        return not self.model.lower().startswith("gemini-embedding-2")
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -109,18 +121,21 @@ class GeminiEmbeddings(Embeddings):
         vectors: list[list[float]] = []
 
         with httpx.Client(timeout=self.timeout) as client:
+            supports_task_type = self._supports_task_type()
             for start in range(0, len(texts), self.MAX_BATCH_SIZE):
                 batch = texts[start : start + self.MAX_BATCH_SIZE]
-                payload = {
-                    "requests": [
-                        {
-                            "model": f"models/{self.model}",
-                            "content": {"parts": [{"text": text}]},
-                            "taskType": "RETRIEVAL_DOCUMENT",
-                        }
-                        for text in batch
-                    ]
-                }
+                requests_payload: list[dict[str, Any]] = []
+                for text in batch:
+                    req: dict[str, Any] = {
+                        "model": f"models/{self.model}",
+                        "content": {"parts": [{"text": text}]},
+                    }
+                    if supports_task_type:
+                        req["taskType"] = "RETRIEVAL_DOCUMENT"
+                    if self.output_dimensionality is not None:
+                        req["outputDimensionality"] = self.output_dimensionality
+                    requests_payload.append(req)
+                payload = {"requests": requests_payload}
                 response = self._post_with_retry(
                     client,
                     url,
@@ -145,11 +160,14 @@ class GeminiEmbeddings(Embeddings):
 
     def embed_query(self, text: str) -> list[float]:
         url = f"{self.base_url}/models/{self.model}:embedContent"
-        payload = {
+        payload: dict[str, Any] = {
             "model": f"models/{self.model}",
             "content": {"parts": [{"text": text}]},
-            "taskType": "RETRIEVAL_QUERY",
         }
+        if self._supports_task_type():
+            payload["taskType"] = "RETRIEVAL_QUERY"
+        if self.output_dimensionality is not None:
+            payload["outputDimensionality"] = self.output_dimensionality
         with httpx.Client(timeout=self.timeout) as client:
             response = self._post_with_retry(
                 client,
@@ -376,6 +394,7 @@ def build_embeddings(settings: Settings) -> Embeddings | None:
             model=model,
             base_url=base_url,
             timeout=timeout,
+            output_dimensionality=settings.embedding_output_dimensionality,
         )
 
     if provider == "openai_compatible":
