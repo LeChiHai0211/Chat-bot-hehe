@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import gc
 import hashlib
 import json
 import logging
@@ -90,7 +91,15 @@ class _SimpleVectorStore:
         if len(documents) != len(vectors):
             raise ValueError("documents and vectors must have the same length")
         self.documents = documents
-        self.vectors: list[array.array] = [_l2_normalize(vec) for vec in vectors]
+        if _pre_normalized:
+            self.vectors: list[array.array] = [
+                vec
+                if isinstance(vec, array.array) and vec.typecode == "f"
+                else array.array("f", (float(v) for v in vec))
+                for vec in vectors
+            ]
+        else:
+            self.vectors = [_l2_normalize(vec) for vec in vectors]
         self.embedding_model = embedding_model
 
     @property
@@ -181,7 +190,7 @@ class _SimpleVectorStore:
         del raw
         documents: list[Document] = []
         vectors: list[array.array] = []
-        for entry in raw["items"]:
+        for entry in items:
             if not isinstance(entry, dict):
                 raise ValueError(f"Invalid vector index item in {index_path}")
             page_content = str(entry.get("page_content", ""))
