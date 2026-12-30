@@ -58,6 +58,7 @@ class Settings(BaseSettings):
 
     embedding_provider: str = "none"
     embedding_model: str = ""
+    embedding_output_dimensionality: int | None = None
     embedding_api_key: str = ""
     embedding_base_url: str = ""
     embedding_timeout_seconds: float = 20.0
@@ -158,6 +159,22 @@ class Settings(BaseSettings):
             raise ValueError("MESSENGER_WEBHOOK_MAX_AGE_SECONDS must be >= 0.")
         return value
 
+    @field_validator("embedding_output_dimensionality", mode="before")
+    @classmethod
+    def validate_embedding_output_dimensionality(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            parsed = int(stripped)
+        else:
+            parsed = int(value)  # type: ignore[arg-type]
+        if parsed <= 0:
+            raise ValueError("EMBEDDING_OUTPUT_DIMENSIONALITY must be a positive integer.")
+        return parsed
+
     @field_validator("embedding_provider")
     @classmethod
     def normalize_embedding_provider(cls, value: str) -> str:
@@ -189,7 +206,7 @@ class Settings(BaseSettings):
     def resolved_embedding_model(self) -> str:
         """Return the effective embedding model name for the configured provider."""
         provider_defaults = {
-            "gemini": "gemini-embedding-001",
+            "gemini": "gemini-embedding-2",
             "openai_compatible": "text-embedding-3-small",
             "huggingface": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
             "huggingface_local": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",

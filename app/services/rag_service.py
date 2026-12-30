@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import gc
 import hashlib
 import json
 import logging
@@ -181,7 +182,7 @@ class _SimpleVectorStore:
         del raw
         documents: list[Document] = []
         vectors: list[array.array] = []
-        for entry in raw["items"]:
+        for entry in items:
             if not isinstance(entry, dict):
                 raise ValueError(f"Invalid vector index item in {index_path}")
             page_content = str(entry.get("page_content", ""))
@@ -391,9 +392,16 @@ class RAGService:
         return {
             "provider": provider,
             "model": self.embedding_model or getattr(emb, "model", ""),
-            "dimension": None,
+            "dimension": getattr(emb, "output_dimensionality", None),
             "normalize_embeddings": True,
         }
+
+    def _cache_model_key(self) -> str:
+        """Return embedding cache scope key incorporating configured dimension when set."""
+        dim = self._embedding_metadata().get("dimension")
+        if dim is not None:
+            return f"{self.embedding_model}:dim={int(dim)}"
+        return self.embedding_model
 
     def _cleanup_orphaned_staging(self, team_dir: Path) -> None:
         if not team_dir.exists():
@@ -996,14 +1004,16 @@ class RAGService:
         target_dir = team_dir / f"index_v{next_ver}"
 
         try:
+            cache_model_key = self._cache_model_key()
+            configured_dim_for_cache = self._embedding_metadata().get("dimension")
             cache_path = team_dir / EMBEDDING_CACHE_FILENAME
             raw_cache = self._read_json(cache_path) or {}
             emb_cache: dict[str, list[float]] = (
                 raw_cache.get("vectors", {})
-                if isinstance(raw_cache, dict) and raw_cache.get("embedding_model") == self.embedding_model and isinstance(raw_cache.get("vectors"), dict)
+                if isinstance(raw_cache, dict) and raw_cache.get("embedding_model") == cache_model_key and isinstance(raw_cache.get("vectors"), dict)
                 else {}
             )
-            # Bootstrap cache from currently active vector store if its embedding_model matches
+            # Bootstrap cache from currently active vector store if its embedding_model and dimension match
             active_vs = self._indexes.get(team_id)
             if active_vs is None:
                 root_index_path = team_dir / VECTOR_INDEX_FILENAME
@@ -1015,10 +1025,14 @@ class RAGService:
             if (
                 active_vs is not None
                 and active_vs.embedding_model == self.embedding_model
+                and (
+                    configured_dim_for_cache is None
+                    or active_vs.dimension == int(configured_dim_for_cache)
+                )
                 and len(active_vs.documents) == len(active_vs.vectors)
             ):
                 for prev_doc, prev_vec in zip(active_vs.documents, active_vs.vectors):
-                    ck = _chunk_cache_key(self.embedding_model, prev_doc.page_content)
+                    ck = _chunk_cache_key(cache_model_key, prev_doc.page_content)
                     if ck not in emb_cache:
                         emb_cache[ck] = prev_vec.tolist() if isinstance(prev_vec, array.array) else list(prev_vec)
 
@@ -1027,7 +1041,7 @@ class RAGService:
             missing_texts: list[str] = []
             current_keys: list[str] = []
             for idx, doc in enumerate(chunks):
-                ck = _chunk_cache_key(self.embedding_model, doc.page_content)
+                ck = _chunk_cache_key(cache_model_key, doc.page_content)
                 current_keys.append(ck)
                 cached_vec = emb_cache.get(ck)
                 if isinstance(cached_vec, list) and cached_vec:
@@ -1077,7 +1091,7 @@ class RAGService:
             try:
                 self._atomic_write_json(
                     cache_path,
-                    {"embedding_model": self.embedding_model, "vectors": pruned_cache},
+                    {"embedding_model": cache_model_key, "vectors": pruned_cache},
                 )
             except Exception as cache_exc:
                 logger.warning("Failed persisting embedding cache for team='%s': %s", team_id, cache_exc)
@@ -1235,12 +1249,23 @@ class RAGService:
                             exc,
                         )
                         vectorstore = None
-            elif (
+            if (
                 embeddings is not None
+                and vectorstore is not None
                 and not loaded_meta.get("legacy")
-                and int(loaded_meta.get("knowledge_version", 0)) < knowledge_version
+                and (
+                    int(loaded_meta.get("knowledge_version", 0)) < knowledge_version
+                    or (
+                        bool(self.embedding_model)
+                        and vectorstore.embedding_model != self.embedding_model
+                    )
+                    or (
+                        (configured_dim := self._embedding_metadata().get("dimension")) is not None
+                        and vectorstore.dimension != int(configured_dim)
+                    )
+                )
             ):
-                # Avoid serving stale versioned index when knowledge_version moved ahead.
+                # Avoid serving stale/mismatched versioned index when knowledge_version, model, or dimension changed.
                 try:
                     rebuilt = self._rebuild_team_index_unlocked(team_id)
                     if rebuilt <= 0:

@@ -136,6 +136,7 @@ def providers_health(request: Request) -> dict[str, Any]:
             "embedding": {
                 "provider": settings.embedding_provider,
                 "model": settings.resolved_embedding_model(),
+                "output_dimensionality": settings.embedding_output_dimensionality,
                 "configured": (
                     settings.embedding_provider == "none"
                     or bool(settings.resolved_embedding_api_key())
